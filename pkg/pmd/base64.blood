@@ -1,0 +1,56 @@
+namespace pmd
+
+priv const NOT_BASE64: u8 = 0xff
+
+/// The 6-bit value of a byte, or `NOT_BASE64`.
+priv fn base64_value(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b - 'A' }
+    if b >= 'a' && b <= 'z' { return b - 'a' + 26 }
+    if b >= '0' && b <= '9' { return b - '0' + 52 }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    NOT_BASE64
+}
+
+/// Decodes padded standard base64, ignoring line breaks.
+///
+/// On failure returns the byte offset of the first invalid byte, or the input
+/// length when the padding or final bits are wrong.
+priv fn decode_base64(s: str) -> Result<Vec<u8>, u64> {
+    let bytes: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() / 4 * 3 + 3)
+    let quad: u32 = 0
+    let symbols: u64 = 0
+    let pads: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let value = base64_value(b)
+        if value == NOT_BASE64 {
+            if b == '\n' { continue }
+            if b != '=' { return .Err(i) }
+            pads += 1
+            continue
+        }
+        if pads > 0 { return .Err(i) }
+        quad = quad << 6 | value.to_u32()
+        symbols += 1
+        if symbols == 4 {
+            out.push((quad >> 16).to_u8())
+            out.push((quad >> 8).to_u8())
+            out.push(quad.to_u8())
+            quad = 0
+            symbols = 0
+        }
+    }
+    if symbols == 0 && pads == 0 { return .Ok(out) }
+    if symbols == 2 && pads == 2 && quad & 0xf == 0 {
+        out.push((quad >> 4).to_u8())
+        return .Ok(out)
+    }
+    if symbols == 3 && pads == 1 && quad & 0x3 == 0 {
+        out.push((quad >> 10).to_u8())
+        out.push((quad >> 2).to_u8())
+        return .Ok(out)
+    }
+    .Err(bytes.len())
+}

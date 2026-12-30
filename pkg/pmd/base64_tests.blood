@@ -1,0 +1,17 @@
+namespace pmd
+
+test "base64 decodes with padding and line breaks" {
+    assert decode_base64("aGVsbG8=") == .Ok(b"hello")
+    assert decode_base64("aGVs\nbG8h\n") == .Ok(b"hello!")
+    assert decode_base64("") == .Ok([])
+}
+
+test "base64 rejects malformed input" {
+    assert decode_base64("aGV$$bG8=") == .Err(3)
+    // Missing padding.
+    assert decode_base64("aGVsbG8") == .Err(7)
+    // Trailing bits that are not zero.
+    assert decode_base64("aGVsbG9=") == .Err(8)
+    // Data after the padding.
+    assert decode_base64("aG=sbG8=") == .Err(3)
+}
