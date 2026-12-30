@@ -1,0 +1,333 @@
+/// The small tables that the rules of a font are made of: which glyphs a rule
+/// is about, and which class each glyph has.
+///
+/// All places count from the start of the layout table, `GSUB` for example. A
+/// small table that is not there, or not wholly before the end of the layout
+/// table, has no glyphs.
+///
+/// Glyphs and offsets have two bytes in most tables. That is too little for a
+/// font with very many glyphs, so there are wide tables, where they have three.
+namespace pmd.shape
+
+/// How many bytes a glyph or an offset has in most tables, and in wide ones.
+priv const NARROW_SIZE: u64 = 2
+priv const WIDE_SIZE: u64 = 3
+
+/// The number in the two bytes at `at`, or `None` past the end.
+@inline
+priv fn number_at(table: [u8], at: u64) -> Option<u64> {
+    if at + 2 > table.len() { return .None }
+    .Some(std.bytes.load_u16_be(table, at).to_u64())
+}
+
+/// The number in the two, three or four bytes at `at`, which must be there.
+@inline
+priv fn number_of_size(table: [u8], at: u64, size: u64) -> u32 {
+    if size == 2 { return std.bytes.load_u16_be(table, at).to_u32() }
+    if size == 3 { return std.bytes.load_u24_be(table, at) }
+    std.bytes.load_u32_be(table, at)
+}
+
+/// The place that the offset at `at` gives, counted from `from`. An offset of
+/// 0 gives none.
+@inline
+priv fn place_at(table: [u8], from: u64, at: u64) -> Option<u64> {
+    place_by_offset(table, from, at, 2)
+}
+
+/// Does the same for an offset of `size` bytes.
+@inline
+priv fn place_by_offset(table: [u8], from: u64, at: u64, size: u64) -> Option<u64> {
+    if at + size > table.len() { return .None }
+    let offset = number_of_size(table, at, size).to_u64()
+    if offset == 0 || from + offset > table.len() { .None } else { .Some(from + offset) }
+}
+
+/// How the glyphs of a small table are listed.
+@derive(Copy, Eq, Show)
+priv enum GlyphListKind {
+    /// There is no table that can be read.
+    Missing
+    /// One by one: in a coverage the glyphs, in a table of classes the classes
+    /// of the glyphs from the first one on.
+    Single
+    /// From one glyph to another, with the number of the first or the class of
+    /// all.
+    Ranges
+    /// The same in a wide table.
+    WideSingle
+    WideRanges
+}
+
+/// Coverages and tables of classes tell in the same way how they are written.
+priv fn list_kind(format: u64) -> GlyphListKind {
+    match format { 1 => .Single, 2 => .Ranges, 3 => .WideSingle, 4 => .WideRanges, _ => .Missing }
+}
+
+/// How many bytes the glyphs of a list have.
+priv fn glyph_size(kind: GlyphListKind) -> u64 {
+    if kind is .WideSingle | .WideRanges { WIDE_SIZE } else { NARROW_SIZE }
+}
+
+priv fn has_ranges(kind: GlyphListKind) -> bool { kind is .Ranges | .WideRanges }
+
+/// The glyphs that a rule is about. Each of them has a number.
+@derive(Copy, Eq, Show, Default)
+priv struct Coverage {
+    kind: GlyphListKind = .Missing
+    /// Where the list starts.
+    at: u32 = 0
+    count: u32 = 0
+}
+
+/// The coverage at `at`. One whose list is not whole has no glyphs.
+priv fn coverage_at(table: [u8], at: u64) -> Coverage {
+    let kind = list_kind(number_at(table, at) ?? 0)
+    let size = glyph_size(kind)
+    let list = at + 2 + size
+    if kind is .Missing || list > table.len() { return Coverage.default() }
+    let count = number_of_size(table, at + 2, size).to_u64()
+    let part_len = part_of_coverage(kind)
+    Coverage { kind, at: list.to_u32(), count: whole_list(table, list, count, part_len) }
+}
+
+/// How long a part of a coverage is: a glyph, or the first and the last one of
+/// a range with the number of the first.
+priv fn part_of_coverage(kind: GlyphListKind) -> u64 {
+    if has_ranges(kind) { 3 * glyph_size(kind) } else { glyph_size(kind) }
+}
+
+/// The first and the last glyph of a part of a coverage.
+@inline
+priv fn glyphs_of_part(table: [u8], coverage: Coverage, i: u64) -> (u32, u32) {
+    let size = glyph_size(coverage.kind)
+    let part = coverage.at.to_u64() + part_of_coverage(coverage.kind) * i
+    let first = number_of_size(table, part, size)
+    if !has_ranges(coverage.kind) { return (first, first) }
+    (first, number_of_size(table, part + size, size))
+}
+
+/// The count of a list of parts of `size` bytes, which is 0 if the table ends
+/// before the list.
+priv fn whole_list(table: [u8], list: u64, count: u64, size: u64) -> u32 {
+    if list + count * size > table.len() { 0 } else { count.to_u32() }
+}
+
+/// The coverage at the place that the offset of `size` bytes at `at` gives.
+priv fn coverage_of_offset(table: [u8], from: u64, at: u64, size: u64) -> Coverage {
+    let .Some(place) = place_by_offset(table, from, at, size) else { return Coverage.default() }
+    coverage_at(table, place)
+}
+
+/// The number that a glyph has in a coverage, or `None` if it is not in it.
+priv fn coverage_index(table: [u8], coverage: Coverage, glyph: u32) -> Option<u64> {
+    let at = coverage.at.to_u64()
+    let count = coverage.count.to_u64()
+    match coverage.kind {
+        .Missing => .None
+        .Single => place_among_glyphs(table, at, count, 2, NARROW_SIZE, glyph)
+        .Ranges => index_among_ranges(table, at, count, NARROW_SIZE, glyph)
+        .WideSingle => place_among_glyphs(table, at, count, 3, WIDE_SIZE, glyph)
+        .WideRanges => index_among_ranges(table, at, count, WIDE_SIZE, glyph)
+    }
+}
+
+priv fn covers(table: [u8], coverage: Coverage, glyph: u32) -> bool {
+    coverage_index(table, coverage, glyph).is_some()
+}
+
+/// Which of the `count` parts of the sorted list at `at` starts with `glyph`.
+/// Each part has `part_len` bytes, and `size` of them are its glyph.
+///
+/// A list that is not sorted, or that has a glyph twice, gives what this way to
+/// halve it comes upon. Other shapers halve it in the same way.
+@inline
+priv fn place_among_glyphs(
+    table: [u8],
+    at: u64,
+    count: u64,
+    part_len: u64,
+    size: u64,
+    glyph: u32,
+) -> Option<u64> {
+    if count == 0 { return .None }
+    let low: u64 = 0
+    let rest = count
+    while rest > 1 {
+        let half = rest / 2
+        if number_of_size(table, at + part_len * (low + half), size) <= glyph { low += half }
+        rest -= half
+    }
+    if number_of_size(table, at + part_len * low, size) == glyph { .Some(low) } else { .None }
+}
+
+/// The number of a glyph in a coverage that has the `count` ranges at `at`.
+@inline
+priv fn index_among_ranges(
+    table: [u8],
+    at: u64,
+    count: u64,
+    size: u64,
+    glyph: u32,
+) -> Option<u64> {
+    let range = place_among_ranges(table, at, count, 3 * size, size, glyph)?
+    let first = number_of_size(table, range, size)
+    let index = number_of_size(table, range + 2 * size, size) + (glyph - first)
+    let most: u32 = if size == NARROW_SIZE { 0xffff } else { 0xff_ffff }
+    if index > most { .None } else { .Some(index.to_u64()) }
+}
+
+/// Where the range is that has `glyph`, among the `count` sorted ranges of the
+/// list at `at`. A range has `range_len` bytes. It starts with its first and its
+/// last glyph, of `size` bytes each.
+@inline
+priv fn place_among_ranges(
+    table: [u8],
+    at: u64,
+    count: u64,
+    range_len: u64,
+    size: u64,
+    glyph: u32,
+) -> Option<u64> {
+    if count == 0 { return .None }
+    let low = at
+    let rest = count
+    while rest > 1 {
+        let half = rest / 2
+        let middle = low + range_len * half
+        let is_past = number_of_size(table, middle, size) > glyph
+            && number_of_size(table, middle + size, size) >= glyph
+        if !is_past { low = middle }
+        rest -= half
+    }
+    let has_glyph = number_of_size(table, low, size) <= glyph
+        && number_of_size(table, low + size, size) >= glyph
+    if has_glyph { .Some(low) } else { .None }
+}
+
+/// The class of each glyph. Those that are not listed have the class 0.
+@derive(Copy, Eq, Show, Default)
+priv struct GlyphClasses {
+    kind: GlyphListKind = .Missing
+    /// The first glyph of those that are listed one by one.
+    first: u32 = 0
+    /// Where the list starts.
+    at: u32 = 0
+    count: u32 = 0
+}
+
+/// The table of classes at `at`.
+priv fn classes_at(table: [u8], at: u64) -> GlyphClasses {
+    let kind = list_kind(number_at(table, at) ?? 0)
+    let size = glyph_size(kind)
+    // Before a list of single classes comes the glyph that has the first one.
+    let count_at = at + if has_ranges(kind) { 2 } else { 2 + size }
+    let list = count_at + size
+    if kind is .Missing || list > table.len() { return GlyphClasses.default() }
+    let count = number_of_size(table, count_at, size).to_u64()
+    GlyphClasses {
+        kind
+        first: if has_ranges(kind) { 0 } else { number_of_size(table, at + 2, size) }
+        at: list.to_u32()
+        count: whole_list(table, list, count, part_of_classes(kind))
+    }
+}
+
+/// How long a part of a table of classes is: a class, or the first and the last
+/// glyph of a range with their class, which has two bytes also in a wide table.
+priv fn part_of_classes(kind: GlyphListKind) -> u64 {
+    if has_ranges(kind) { 2 * glyph_size(kind) + 2 } else { glyph_size(kind) }
+}
+
+/// The table of classes at the place that the offset of `size` bytes at `at`
+/// gives.
+priv fn classes_of_offset(table: [u8], from: u64, at: u64, size: u64) -> GlyphClasses {
+    let .Some(place) = place_by_offset(table, from, at, size) else { return GlyphClasses.default() }
+    classes_at(table, place)
+}
+
+priv fn class_of_glyph(table: [u8], classes: GlyphClasses, glyph: u32) -> u32 {
+    match classes.kind {
+        .Missing => 0
+        .Single => listed_class(table, classes, NARROW_SIZE, glyph)
+        .Ranges => class_among_ranges(table, classes, NARROW_SIZE, glyph)
+        .WideSingle => listed_class(table, classes, WIDE_SIZE, glyph)
+        .WideRanges => class_among_ranges(table, classes, WIDE_SIZE, glyph)
+    }
+}
+
+/// The class of a glyph in a list of single classes, of `size` bytes each.
+@inline
+priv fn listed_class(table: [u8], classes: GlyphClasses, size: u64, glyph: u32) -> u32 {
+    if glyph < classes.first || glyph - classes.first >= classes.count { return 0 }
+    number_of_size(table, classes.at.to_u64() + size * (glyph - classes.first).to_u64(), size)
+}
+
+/// The class of the range that has a glyph.
+@inline
+priv fn class_among_ranges(table: [u8], classes: GlyphClasses, size: u64, glyph: u32) -> u32 {
+    let at = classes.at.to_u64()
+    let count = classes.count.to_u64()
+    let range = place_among_ranges(table, at, count, 2 * size + 2, size, glyph)
+    if range is .Some(range) { number_of_size(table, range + 2 * size, 2) } else { 0 }
+}
+
+/// A rough note of which glyphs are in a set. A glyph that the note does not
+/// have is not in the set. Most rules are about few glyphs, so this saves most
+/// searches.
+@derive(Copy, Eq, Show, Default)
+priv struct GlyphNote {
+    /// One bit for each rest of the glyph by 64, and by 64 after a division.
+    by_one: u64 = 0
+    by_sixteen: u64 = 0
+    by_many: u64 = 0
+}
+
+@inline
+priv fn may_have_glyph(note: GlyphNote, glyph: u32) -> bool {
+    note.by_one >> (glyph & 63) & (note.by_sixteen >> (glyph >> 4 & 63))
+        & (note.by_many >> (glyph >> 9 & 63)) & 1 != 0
+}
+
+/// The note of all glyphs that are in one of two sets.
+priv fn joined_notes(a: GlyphNote, b: GlyphNote) -> GlyphNote {
+    GlyphNote {
+        by_one: a.by_one | b.by_one
+        by_sixteen: a.by_sixteen | b.by_sixteen
+        by_many: a.by_many | b.by_many
+    }
+}
+
+priv fn note_with_glyph(note: GlyphNote, glyph: u32) -> GlyphNote {
+    let one: u64 = 1
+    GlyphNote {
+        by_one: note.by_one | one << (glyph & 63)
+        by_sixteen: note.by_sixteen | one << (glyph >> 4 & 63)
+        by_many: note.by_many | one << (glyph >> 9 & 63)
+    }
+}
+
+/// Whether two sets may have a glyph in common.
+priv fn do_notes_meet(a: GlyphNote, b: GlyphNote) -> bool {
+    a.by_one & b.by_one != 0 && a.by_sixteen & b.by_sixteen != 0 && a.by_many & b.by_many != 0
+}
+
+priv fn note_of_coverage(table: [u8], coverage: Coverage) -> GlyphNote {
+    let note = GlyphNote.default()
+    for i in 0..coverage.count.to_u64() {
+        let (first, last) = glyphs_of_part(table, coverage, i)
+        if last < first { continue }
+        note.by_one |= bits_between(first, last)
+        note.by_sixteen |= bits_between(first >> 4, last >> 4)
+        note.by_many |= bits_between(first >> 9, last >> 9)
+    }
+    note
+}
+
+/// The bits for the rests by 64 of the numbers from `first` to `last`.
+priv fn bits_between(first: u32, last: u32) -> u64 {
+    if last - first >= 63 { return std.u64.MAX }
+    let from: u64 = std.u64.MAX << (first & 63)
+    let to: u64 = std.u64.MAX >> (63 - (last & 63))
+    if first & 63 <= last & 63 { from & to } else { from | to }
+}

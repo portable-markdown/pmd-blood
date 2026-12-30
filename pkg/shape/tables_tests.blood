@@ -1,0 +1,151 @@
+namespace pmd.shape
+
+/// The numbers of a made table, written as a text: tags as they are, and
+/// numbers of two bytes, or of as many as stand after a colon. A bar parts them
+/// for the eye, and what follows it starts at an even place.
+priv fn words_of(text: str) -> Vec<u32> {
+    let bytes = std.bytes.Bytes.new()
+    for part in "$text |".split(" ") {
+        if part == "|" {
+            if bytes.len() % 2 == 1 { bytes.push_byte(0) }
+            continue
+        }
+        let halves = part.split(":")
+        let size = if halves.len() == 2 { halves[1].clone() } else { "2" }
+        let n = std.num.parse_i64(halves[0]) ?? std.i64.MAX
+        if n == std.i64.MAX {
+            bytes.push_u32_be(std.bytes.load_u32_be(part, 0))
+            continue
+        }
+        match size {
+            "3" => bytes.push_u24_be(n.to_u32())
+            "4" => bytes.push_u32_be(n.to_u32())
+            _ => bytes.push_u16_be(n.to_u16())
+        }
+    }
+    let view: [u8] = bytes.view_of()
+    [std.bytes.load_u16_be(view, 2 * i).to_u32() for i in 0..view.len() / 2]
+}
+
+/// The numbers that the glyphs have in a coverage, -1 for those not in it.
+priv fn numbers_in_coverage(table: [u8], coverage: Coverage, glyphs: [u32]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for glyph in glyphs {
+        let at = coverage_index(table, coverage, glyph)
+        out.push(if at is .Some(at) { at.to_i64() } else { -1 })
+    }
+    out
+}
+
+test "a coverage lists its glyphs one by one" {
+    let table = table_words([1, 4, 3, 7, 8, 20])
+    let coverage = coverage_at(table, 0)
+    assert coverage == Coverage { kind: .Single, at: 4, count: 4 }
+    let numbers = numbers_in_coverage(table, coverage, [2, 3, 6, 7, 8, 9, 20, 21, 65539])
+    assert numbers == [-1, 0, -1, 1, 2, -1, 3, -1, -1]
+}
+
+test "a coverage lists its glyphs as ranges" {
+    let table = table_words([2, 3, 3, 5, 0, 9, 9, 3, 12, 14, 0xfffe])
+    let coverage = coverage_at(table, 0)
+    let numbers = numbers_in_coverage(table, coverage, [2, 3, 5, 6, 8, 9, 10, 12, 13, 14, 65545])
+    // The number of the last glyph is too large.
+    assert numbers == [-1, 0, 2, -1, -1, 3, -1, 65534, 65535, -1, -1]
+}
+
+test "a wide coverage has glyphs of three bytes" {
+    let table = table_words(words_of("3 3:3 7:3 65541:3 70000:3"))
+    let coverage = coverage_at(table, 0)
+    assert coverage == Coverage { kind: .WideSingle, at: 5, count: 3 }
+    assert numbers_in_coverage(table, coverage, [5, 7, 65541, 70000, 70001]) == [-1, 0, 1, 2, -1]
+
+    table = table_words(words_of("4 2:3 65530:3 65540:3 0:3 70000:3 70002:3 16777214:3"))
+    coverage = coverage_at(table, 0)
+    assert coverage == Coverage { kind: .WideRanges, at: 5, count: 2 }
+    let numbers = numbers_in_coverage(table, coverage, [65529, 65530, 65540, 65541, 70001, 70002])
+    // The number of the last glyph is too large.
+    assert numbers == [-1, 0, 10, -1, 16777215, -1]
+    let note = note_of_coverage(table, coverage)
+    assert may_have_glyph(note, 65536) && may_have_glyph(note, 70002) && !may_have_glyph(note, 64)
+}
+
+test "a coverage that ends too soon has no glyphs" {
+    let cut = table_words([1, 3, 3, 7])
+    assert coverage_at(cut, 0) == Coverage { kind: .Single, at: 4, count: 0 }
+    assert !covers(cut, coverage_at(cut, 0), 3)
+    assert coverage_at(table_words([2, 1, 3, 4]), 0) == Coverage { kind: .Ranges, at: 4, count: 0 }
+    let wide = table_words(words_of("3 2:3 7:3"))
+    assert coverage_at(wide, 0) == Coverage { kind: .WideSingle, at: 5, count: 0 }
+    assert coverage_at(table_words([3, 0]), 0) == Coverage.default()
+    assert coverage_at(table_words([1]), 0) == Coverage.default()
+    assert coverage_at(table_words([5, 1, 3, 4]), 0) == Coverage.default()
+    assert coverage_at(cut, 90) == Coverage.default()
+}
+
+test "an offset of zero or past the end gives no table" {
+    let table = table_words([0, 6, 90, 1, 1, 12])
+    assert coverage_of_offset(table, 0, 0, 2) == Coverage.default()
+    assert coverage_of_offset(table, 0, 4, 2) == Coverage.default()
+    assert coverage_of_offset(table, 0, 11, 2) == Coverage.default()
+    assert covers(table, coverage_of_offset(table, 0, 2, 2), 12)
+    assert classes_of_offset(table, 0, 0, 2) == GlyphClasses.default()
+    assert classes_of_offset(table, 0, 4, 2) == GlyphClasses.default()
+}
+
+test "a table of classes has the classes one by one or as ranges" {
+    let one = table_words([1, 5, 3, 2, 0, 9])
+    let classes = classes_at(one, 0)
+    let glyphs: Vec<u32> = [4, 5, 6, 7, 8, 9]
+    let found: Vec<u32> = [class_of_glyph(one, classes, g) for g in glyphs]
+    assert found == [0, 2, 0, 9, 0, 0]
+
+    let ranges = table_words([2, 2, 5, 6, 2, 8, 8, 1])
+    classes = classes_at(ranges, 0)
+    found = [class_of_glyph(ranges, classes, g) for g in glyphs]
+    assert found == [0, 2, 2, 0, 1, 0]
+}
+
+test "a wide table of classes has glyphs of three bytes" {
+    let one = table_words(words_of("3 65540:3 3:3 2:3 0:3 65539:3"))
+    let classes = classes_at(one, 0)
+    let glyphs: Vec<u32> = [4, 65539, 65540, 65541, 65542, 65543]
+    let found: Vec<u32> = [class_of_glyph(one, classes, g) for g in glyphs]
+    assert found == [0, 0, 2, 0, 65539, 0]
+
+    // A class has two bytes here.
+    let ranges = table_words(words_of("4 2:3 4:3 65540:3 2 65542:3 65542:3 1"))
+    classes = classes_at(ranges, 0)
+    found = [class_of_glyph(ranges, classes, g) for g in glyphs]
+    assert found == [2, 2, 2, 0, 1, 0]
+}
+
+test "a table of classes that ends too soon has no glyphs" {
+    let cut = table_words([1, 5, 3, 2, 0])
+    assert class_of_glyph(cut, classes_at(cut, 0), 5) == 0
+    assert classes_at(cut, 0).kind is .Single
+    assert classes_at(table_words([1, 5]), 0) == GlyphClasses.default()
+    assert classes_at(table_words([3, 0, 5]), 0) == GlyphClasses.default()
+    assert classes_at(table_words([2]), 0) == GlyphClasses.default()
+    assert classes_at(table_words([7, 0, 0, 0]), 0) == GlyphClasses.default()
+}
+
+test "a list that is not sorted is searched as if it were" {
+    let table = table_words([1, 5, 9, 4, 6, 4, 2])
+    assert numbers_in_coverage(table, coverage_at(table, 0), [2, 4, 6, 9]) == [-1, 1, -1, -1]
+    let twice = table_words([2, 3, 1, 9, 0, 4, 6, 20, 5, 5, 40])
+    assert numbers_in_coverage(twice, coverage_at(twice, 0), [1, 4, 5, 7]) == [0, 20, 40, -1]
+}
+
+test "a note has all glyphs of its coverage" {
+    let table = table_words([2, 3, 3, 5, 0, 60, 70, 3, 600, 1500, 14])
+    let coverage = coverage_at(table, 0)
+    let note = note_of_coverage(table, coverage)
+    let last: u32 = 2000
+    for glyph in 0..last { assert !covers(table, coverage, glyph) || may_have_glyph(note, glyph) }
+
+    let few = table_words([1, 2, 3, 700])
+    note = joined_notes(note_of_coverage(few, coverage_at(few, 0)), GlyphNote.default())
+    let found: Vec<u32> = [g for g in 0..last if may_have_glyph(note, g)]
+    assert found == [3, 700]
+    assert !may_have_glyph(GlyphNote.default(), 0)
+}
