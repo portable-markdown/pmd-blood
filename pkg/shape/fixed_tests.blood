@@ -1,0 +1,46 @@
+namespace pmd.shape
+
+test "a product is rounded away from zero" {
+    let half = FIXED_ONE / 2
+    assert fixed_mul(3 * FIXED_ONE, half) == 98304
+    assert fixed_mul(3, half) == 2
+    assert fixed_mul(-3, half) == -2
+    assert fixed_mul(1, half - 1) == 0
+    assert fixed_mul(-1, half - 1) == 0
+}
+
+test "a product that is too large loses its highest bits" {
+    assert fixed_mul(200 * FIXED_ONE, 200 * FIXED_ONE) == (40000 - 65536) * FIXED_ONE
+    assert fixed_mul(std.i32.MIN, std.i32.MIN) == 0
+}
+
+test "a quotient is rounded" {
+    assert fixed_div(FIXED_ONE, 3 * FIXED_ONE) == 21845
+    assert fixed_div(2, 3) == 43691
+    assert fixed_div(-2, 3) == -43691
+    assert fixed_div(2, -3) == -43691
+    assert fixed_div(-2, -3) == 43691
+    assert fixed_mul_div(7, 5, 2) == 18
+    assert fixed_mul_div(std.i32.MIN, 3, 3) == std.i32.MIN
+}
+
+test "divided by zero a number gives the largest one" {
+    assert fixed_div(1, 0) == std.i32.MAX
+    assert fixed_div(-1, 0) == -std.i32.MAX
+}
+
+test "a square root is as close as it can be" {
+    assert fixed_sqrt(4 * FIXED_ONE) == 2 * FIXED_ONE
+    assert fixed_sqrt(2 * FIXED_ONE) == 92682
+    assert fixed_sqrt(FIXED_ONE / 4) == FIXED_ONE / 2
+    assert fixed_sqrt(std.i32.MAX) == 11863283
+    assert fixed_sqrt(1) == 256
+    assert fixed_sqrt(0) == 0
+    assert fixed_sqrt(-FIXED_ONE) == 0
+}
+
+test "the smallest number has no opposite" {
+    assert fixed_abs(-5) == 5
+    assert fixed_abs(5) == 5
+    assert fixed_abs(std.i32.MIN) == std.i32.MIN
+}

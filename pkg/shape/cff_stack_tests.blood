@@ -1,0 +1,75 @@
+namespace pmd.shape
+
+/// A stack with these whole numbers.
+priv fn stack_with(numbers: [i32]) -> CffStack {
+    let stack = CffStack.default()
+    for bits in numbers {
+        let _ = push_cff_number(mut stack, CffNumber { bits })
+    }
+    stack
+}
+
+/// The numbers of a stack that has only whole ones, from the bottom.
+priv fn whole_numbers(stack: CffStack) -> Vec<i32> {
+    [cff_whole_at(stack, i) ?? std.i32.MIN for i in 0..stack.len]
+}
+
+test "a number is a whole one or counts parts" {
+    let stack = stack_with([7])
+    push_cff_fixed(mut stack, 7).get()?
+    push_cff_answer(mut stack, true).get()?
+    assert cff_fixed_at(stack, 0) == 7 * FIXED_ONE
+    assert cff_fixed_at(stack, 1) == 7
+    assert cff_whole_at(stack, 0) == .Some(7)
+    assert cff_whole_at(stack, 1) == .None
+    assert pop_cff_whole(mut stack) == .Some(1)
+    assert pop_cff_whole(mut stack) == .None
+    assert pop_cff_fixed(mut stack) == 7 * FIXED_ONE
+    assert stack.len == 0
+}
+
+test "a number that was taken off stays readable" {
+    let stack = stack_with([1, 2, 3])
+    stack.len = 0
+    assert cff_whole_at(stack, 2) == .Some(3)
+    assert cff_whole_at(stack, 3) == .Some(0)
+    push_cff_number(mut stack, CffNumber { bits: 9 }).get()?
+    assert cff_whole_at(stack, 0) == .Some(9)
+    assert cff_whole_at(stack, 1) == .Some(2)
+    // Below the bottom there is the lowest number.
+    assert pop_cff_whole(mut stack) == .Some(9)
+    assert pop_cff_whole(mut stack) == .Some(9)
+}
+
+test "a stack has room for 513 numbers" {
+    let stack = stack_with([i.to_i32() for i in 0..513])
+    assert stack.len == 513
+    assert push_cff_fixed(mut stack, 1).is_none()
+    assert stack.len == 513
+}
+
+test "the two numbers on top change places" {
+    let stack = stack_with([1, 2, 3])
+    swap_cff_numbers(mut stack).get()?
+    assert whole_numbers(stack) == [1, 3, 2]
+    let single = stack_with([1])
+    assert swap_cff_numbers(mut single).is_none()
+}
+
+/// The numbers from 1 to 5 after a roll.
+priv fn rolled(count: i32, shift: i32) -> Vec<i32> {
+    let stack = stack_with([1, 2, 3, 4, 5])
+    if roll_cff_numbers(mut stack, count, shift).is_none() { return [] }
+    whole_numbers(stack)
+}
+
+test "numbers roll" {
+    assert rolled(3, 1) == [1, 2, 5, 3, 4]
+    assert rolled(3, -1) == [1, 2, 4, 5, 3]
+    assert rolled(5, 7) == [4, 5, 1, 2, 3]
+    assert rolled(2, 4) == [1, 2, 3, 4, 5]
+    // Fewer than two numbers have nowhere to go.
+    assert rolled(1, 3) == [1, 2, 3, 4, 5]
+    assert rolled(-3, 1) == [1, 2, 3, 4, 5]
+    assert rolled(6, 1) == []
+}

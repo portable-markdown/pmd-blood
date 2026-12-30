@@ -1,0 +1,40 @@
+/// Arithmetic with numbers of 32 bits that count 65536ths, which fonts use for
+/// what needs fractions. A result that is too large loses its highest bits.
+namespace pmd.shape
+
+priv const FIXED_ONE: i32 = 0x1_0000
+
+/// The product of two numbers, rounded.
+@inline
+priv fn fixed_mul(a: i32, b: i32) -> i32 {
+    let product = a.to_i64() * b.to_i64()
+    ((product + 0x8000 - if product < 0 { 1 } else { 0 }) >> 16).to_i32()
+}
+
+/// The quotient of two numbers, rounded. Divided by zero, a number gives the
+/// largest one there is.
+priv fn fixed_div(a: i32, b: i32) -> i32 { fixed_mul_div(a, FIXED_ONE, b) }
+
+/// The product of `a` and `b`, divided by `c`. Only the end result is rounded.
+priv fn fixed_mul_div(a: i32, b: i32, c: i32) -> i32 {
+    let product = a.unsigned_abs().to_u64() * b.unsigned_abs().to_u64()
+    let divisor = c.unsigned_abs().to_u64()
+    let size: u64 = if divisor == 0 { 0x7fff_ffff } else { (product + (divisor >> 1)) / divisor }
+    if (a ^ b ^ c) < 0 { size.to_i32().wrapping_neg() } else { size.to_i32() }
+}
+
+/// The size of a number without its sign. The smallest number stays as it is,
+/// because there is none of its size.
+priv fn fixed_abs(x: i32) -> i32 { if x < 0 { x.wrapping_neg() } else { x } }
+
+/// The square root of a number, or zero if it has none.
+priv fn fixed_sqrt(x: i32) -> i32 {
+    if x <= 0 { return 0 }
+    let root = if x < 10 { x } else { x >> 1 }
+    while true {
+        let next = (root + fixed_div(x, root) + 1) >> 1
+        if next == root { break }
+        root = next
+    }
+    root
+}

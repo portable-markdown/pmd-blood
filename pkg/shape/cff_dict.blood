@@ -1,0 +1,344 @@
+/// Reads the lists of the table `CFF ` that say what a font is like, which are
+/// called DICT. An entry is an operator with its numbers before it.
+namespace pmd.shape
+
+/// What an entry says, as far as something here needs it.
+@derive(Copy, Eq, Show)
+priv enum DictEntry {
+    Other
+    /// The entry makes no sense.
+    Broken
+    /// Where the programs are that draw the glyphs.
+    Programs(u64)
+    /// Where the DICT is that belongs to the programs.
+    Private(TableRange)
+    /// Where the programs are that others call, counted from the start of the
+    /// DICT with this entry.
+    Subrs(u64)
+    /// Where the names of the glyphs are.
+    Charset(u64)
+    /// The glyphs have numbers instead of names.
+    Numbered
+    /// Where the DICTs of the fonts are that this font is made of.
+    Fonts(u64)
+    /// Where it says which glyph is of which of these fonts.
+    FontChoice(u64)
+    Matrix(ScaledMatrix)
+    /// The lowest and the highest place that glyphs reach, in 65536ths.
+    Reach(i32, i32)
+    /// In 65536ths, as the next one.
+    UnderlinePosition(i32)
+    UnderlineThickness(i32)
+}
+
+/// How far a DICT was read.
+@derive(Default)
+priv struct DictReader {
+    at: u64 = 0
+    /// Where the last entry ended whose operator is known.
+    start: u64 = 0
+    stack: CffStack
+}
+
+/// The next entry of `dict`, or `None` at its end.
+priv fn next_dict_entry(dict: [u8], mut reader: DictReader) -> Option<DictEntry> {
+    while reader.at < dict.len() {
+        let first = dict[reader.at]
+        reader.at += 1
+        if first >= 28 && first != 31 && first != 255 {
+            let .Some(number) = dict_number(dict, mut reader.at, first) else {
+                return .Some(.Broken)
+            }
+            if push_cff_number(mut reader.stack, number).is_none() { return .Some(.Broken) }
+            continue
+        }
+        let operator = first.to_u64()
+        if first == 12 {
+            // The number of the operator has a second byte.
+            if reader.at == dict.len() { return .Some(.Broken) }
+            operator = 0x0c00 + dict[reader.at].to_u64()
+            reader.at += 1
+        }
+        if !is_dict_operator(operator) {
+            reader.stack.len = 0
+            continue
+        }
+        if operator == 0x0c07 {
+            // `FontMatrix`: its numbers are so small that they are read again,
+            // each with its own power of ten.
+            reader.stack.len = 0
+            if scaled_matrix(dict, reader.start) is .Some(matrix) {
+                return .Some(.Matrix(matrix))
+            }
+            continue
+        }
+        // Only a font with variations can have these two.
+        if operator == 22 || operator == 23 { return .Some(.Broken) }
+        let entry = dict_entry(operator, mut reader.stack) ?? .Broken
+        reader.stack.len = 0
+        reader.start = reader.at
+        return .Some(entry)
+    }
+    .None
+}
+
+/// Reads the rest of the number that starts with the byte `first`. Moves `at`
+/// behind it.
+priv fn dict_number(dict: [u8], mut at: u64, first: u8) -> Option<CffNumber> {
+    if first != 30 { return .Some(CffNumber { bits: read_whole_number(dict, mut at, first)? }) }
+    .Some(CffNumber { bits: decimal_value(read_decimal(dict, mut at)?), is_fixed: true })
+}
+
+priv fn is_dict_operator(operator: u64) -> bool {
+    if operator < 0x0c00 { return operator <= 24 }
+    let second = operator - 0x0c00
+    second <= 14 || (second >= 17 && second <= 23) || (second >= 30 && second <= 38)
+}
+
+/// What an operator says with the numbers on the stack, or `None` if they do
+/// not fit it.
+priv fn dict_entry(operator: u64, mut stack: CffStack) -> Option<DictEntry> {
+    match operator {
+        // `FontBBox`
+        5 => .Some(.Reach(cff_fixed_at(stack, 1), cff_fixed_at(stack, 3)))
+        // `Charset`
+        15 => .Some(.Charset(pop_cff_whole(mut stack)?.to_u64()))
+        // `CharStrings`
+        17 => .Some(.Programs(pop_cff_whole(mut stack)?.to_u64()))
+        // `Private`
+        18 => {
+            let len = cff_whole_at(stack, 0)?.to_u64()
+            let start = cff_whole_at(stack, 1)?.to_u64()
+            if start > std.u64.MAX - len { return .None }
+            .Some(.Private(TableRange { start, end: start + len }))
+        }
+        // `Subrs`
+        19 => .Some(.Subrs(pop_cff_whole(mut stack)?.to_u64()))
+        // `UnderlinePosition`
+        0x0c03 => .Some(.UnderlinePosition(pop_cff_fixed(mut stack)))
+        // `UnderlineThickness`
+        0x0c04 => .Some(.UnderlineThickness(pop_cff_fixed(mut stack)))
+        // `ROS`
+        0x0c1e => {
+            cff_whole_at(stack, 0)?
+            cff_whole_at(stack, 1)?
+            .Some(.Numbered)
+        }
+        // `FDArray`
+        0x0c24 => .Some(.Fonts(pop_cff_whole(mut stack)?.to_u64()))
+        // `FDSelect`
+        0x0c25 => .Some(.FontChoice(pop_cff_whole(mut stack)?.to_u64()))
+        // The other operators that need a whole number.
+        0
+        | 1
+        | 2
+        | 3
+        | 4
+        | 13
+        | 16
+        | 24
+        | 0x0c00
+        | 0x0c01
+        | 0x0c05
+        | 0x0c06
+        | 0x0c0e
+        | 0x0c11
+        | 0x0c13
+        | 0x0c14
+        | 0x0c15
+        | 0x0c16
+        | 0x0c21
+        | 0x0c22
+        | 0x0c23
+        | 0x0c26 => {
+            pop_cff_whole(mut stack)?
+            .Some(.Other)
+        }
+        _ => .Some(.Other)
+    }
+}
+
+/// Reads the rest of the whole number that starts with the byte `first`. Moves
+/// `at` behind it.
+@inline
+priv fn read_whole_number(bytes: [u8], mut at: u64, first: u8) -> Option<i32> {
+    if first >= 32 && first <= 246 { return .Some(first.to_i32() - 139) }
+    let start = at
+    let len: u64 = match first {
+        28 => 2
+        29 => 4
+        _ => 1
+    }
+    at = std.num.min(start + len, bytes.len())
+    if start + len > bytes.len() { return .None }
+    .Some(match first {
+        28 => std.bytes.load_i16_be(bytes, start).to_i32()
+        29 => std.bytes.load_i32_be(bytes, start)
+        247 | 248 | 249 | 250 => (first.to_i32() - 247) * 256 + bytes[start].to_i32() + 108
+        _ => (251 - first.to_i32()) * 256 - bytes[start].to_i32() - 108
+    })
+}
+
+/// A number that is written out in decimal, with half a byte for each digit.
+@derive(Copy)
+priv struct Decimal {
+    /// Its first digits without the point.
+    digits: i32 = 0
+    is_negative: bool = false
+    /// How many of the digits are before the point, and how many after it.
+    whole_len: i32 = 0
+    fraction_len: i32 = 0
+    /// The power of ten to multiply with.
+    power: i32 = 0
+    /// What the number is if its power is out of reach, in 65536ths.
+    limit: Option<i32> = .None
+}
+
+/// The part of a decimal number that is being read.
+@derive(Copy, Eq)
+priv enum DecimalPart { Whole, Fraction, Power }
+
+/// With this many digits or more, the next ones no longer fit into 32 bits.
+priv const MANY_DIGITS: i32 = 0x0ccc_cccc
+
+priv const LARGEST_WHOLE: i32 = 0x7fff
+
+priv const POWERS_OF_TEN: [i32; 10] =
+    [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000]
+
+/// Reads the digits of a decimal number. Moves `at` behind them.
+priv fn read_decimal(dict: [u8], mut at: u64) -> Option<Decimal> {
+    let number = Decimal {}
+    let part = DecimalPart.Whole
+    // Zeros before the first digit and digits that are left out move the point.
+    let moved: i32 = 0
+    let is_power_negative = false
+    let is_out_of_reach = false
+    while at < dict.len() {
+        let byte = dict[at]
+        at += 1
+        for half in [byte >> 4, byte & 15] {
+            if half < 10 {
+                let digit = half.to_i32()
+                match part {
+                    .Whole => if number.digits >= MANY_DIGITS {
+                        moved += 1
+                    } else if digit != 0 || number.digits != 0 {
+                        number.digits = number.digits * 10 + digit
+                        number.whole_len += 1
+                    }
+                    .Fraction => if digit == 0 && number.digits == 0 {
+                        moved -= 1
+                    } else if number.digits < MANY_DIGITS && number.fraction_len < 9 {
+                        number.digits = number.digits * 10 + digit
+                        number.fraction_len += 1
+                    }
+                    .Power => if number.power > 1000 {
+                        is_out_of_reach = true
+                    } else {
+                        number.power = number.power * 10 + digit
+                    }
+                }
+            } else if half == 10 && part == .Whole {
+                part = .Fraction
+            } else if (half == 11 || half == 12) && part != .Power {
+                part = .Power
+                is_power_negative = half == 12
+            } else if half == 14 && part == .Whole {
+                number.is_negative = true
+            } else {
+                if is_out_of_reach && number.digits != 0 {
+                    number.limit = .Some(if is_power_negative {
+                        0
+                    } else if number.is_negative {
+                        -std.i32.MAX
+                    } else {
+                        std.i32.MAX
+                    })
+                }
+                number.power = moved + if is_power_negative { -number.power } else { number.power }
+                return .Some(number)
+            }
+        }
+    }
+    .None
+}
+
+/// A decimal number in 65536ths.
+priv fn decimal_value(number: Decimal) -> i32 {
+    if number.limit is .Some(limit) { return limit }
+    let digits = number.digits
+    if digits == 0 { return 0 }
+    let whole_len = number.whole_len + number.power
+    let fraction_len = number.fraction_len - number.power
+    if whole_len > 5 { return std.i32.MAX }
+    if whole_len < -5 { return 0 }
+    if whole_len < 0 {
+        // The last digits are too small to matter.
+        digits /= POWERS_OF_TEN[(-whole_len).to_u64()]
+        fraction_len += whole_len
+    }
+    if fraction_len == 10 {
+        digits /= 10
+        fraction_len = 9
+    }
+    let size: i32 = 0
+    if fraction_len > 0 {
+        let ones = POWERS_OF_TEN[fraction_len.to_u64()]
+        if digits / ones <= LARGEST_WHOLE { size = fixed_div(digits, ones) }
+    } else {
+        digits *= POWERS_OF_TEN[(-fraction_len).to_u64()]
+        if digits > LARGEST_WHOLE { return std.i32.MAX }
+        size = digits << 16
+    }
+    if number.is_negative { size.wrapping_neg() } else { size }
+}
+
+/// A decimal number in 65536ths of a power of ten, and that power: the one
+/// that keeps the most digits.
+priv fn scaled_decimal(number: Decimal) -> (i32, i32) {
+    if number.limit is .Some(limit) { return (limit, 0) }
+    let digits = number.digits
+    if digits == 0 { return (0, 0) }
+    let len = number.whole_len + number.fraction_len
+    let power = number.power + number.whole_len
+    let size: i32 = 0
+    if len > 5 {
+        let kept = if digits / POWERS_OF_TEN[(len - 5).to_u64()] > LARGEST_WHOLE { 4 } else { 5 }
+        size = fixed_div(digits, POWERS_OF_TEN[(len - kept).to_u64()])
+        power -= kept
+    } else if digits > LARGEST_WHOLE {
+        size = fixed_div(digits, 10)
+        power += 1 - len
+    } else {
+        let wanted = std.num.min(power, 5)
+        if wanted > len {
+            power -= wanted
+            digits *= POWERS_OF_TEN[(wanted - len).to_u64()]
+            if digits > LARGEST_WHOLE {
+                digits /= 10
+                power += 1
+            }
+        } else {
+            power -= len
+        }
+        size = digits << 16
+    }
+    (if number.is_negative { size.wrapping_neg() } else { size }, power)
+}
+
+/// Reads a number of a matrix as [[scaled_decimal]] gives it. Moves `at`
+/// behind it.
+priv fn read_scaled_number(dict: [u8], mut at: u64) -> Option<(i32, i32)> {
+    if at >= dict.len() { return .None }
+    let first = dict[at]
+    at += 1
+    if first == 30 { return .Some(scaled_decimal(read_decimal(dict, mut at)?)) }
+    if first < 28 || first == 31 || first == 255 { return .None }
+    let number = read_whole_number(dict, mut at, first)?
+    if number <= LARGEST_WHOLE { return .Some((number << 16, 0)) }
+    let len: u64 = 5
+    while len < 10 && number >= POWERS_OF_TEN[len] { len += 1 }
+    let power = len - if number - POWERS_OF_TEN[len - 5] > LARGEST_WHOLE { 4 } else { 5 }
+    .Some((fixed_div(number, POWERS_OF_TEN[power]), power.to_i32()))
+}

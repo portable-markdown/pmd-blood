@@ -564,13 +564,6 @@ priv fn scale_length(a: i32, b: i32) -> i32 {
     long + ((3 * short) >> 3)
 }
 
-/// The product of two numbers that count 65536ths, rounded.
-@inline
-priv fn fixed_mul(a: i32, b: i32) -> i32 {
-    let product = a.to_i64() * b.to_i64()
-    ((product + 0x8000 - if product < 0 { 1 } else { 0 }) >> 16).to_i32()
-}
-
 /// Writes the contours that end at the points `ends`, up to the first one that
 /// makes no sense.
 priv fn push_contours(mut path: std.text.Builder, points: [GlyphPoint], ends: [u64]) {

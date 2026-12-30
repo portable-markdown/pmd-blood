@@ -1,0 +1,54 @@
+namespace pmd.shape
+
+/// The matrix with these numbers, written out in decimal.
+priv fn matrix_of(numbers: str) -> Option<ScaledMatrix> { scaled_matrix(made_dict(numbers), 0) }
+
+test "a matrix has an em of its own" {
+    let one = FIXED_ONE
+    let usual = ScaledMatrix { numbers: [one, 0, 0, one, 0, 0], units_per_em: 1000 }
+    assert matrix_of("0.001 0 0 0.001 0 0") == .Some(usual)
+    // The digits of 1/2048 need ten million units, which come back to 2048 as
+    // the height is made to be one.
+    let large = matrix_of("0.00048828125 0 0 0.00048828125 0 0").get()?
+    assert large.units_per_em == 10_000_000
+    assert large.numbers[0] == 320_000_000
+    let normal = normal_matrix(large)
+    assert normal == ScaledMatrix { numbers: [one, 0, 0, one, 0, 0], units_per_em: 2048 }
+}
+
+test "all numbers of a matrix have the same power of ten" {
+    let slanted = matrix_of("0.001 0 0.000212 0.001 5 -20.5").get()?
+    assert slanted.units_per_em == 1
+    assert slanted.numbers == [66, 0, 14, 66, 5 * FIXED_ONE, -20 * FIXED_ONE - FIXED_ONE / 2]
+    let slanted = normal_matrix(matrix_of("0.001 0 0.000212 0.001 0 0").get()?)
+    assert slanted.units_per_em == 1000
+    assert slanted.numbers == [FIXED_ONE, 0, 13894, FIXED_ONE, 0, 0]
+}
+
+test "a matrix that shows nothing is left out" {
+    assert matrix_of("0 0 0 0 0 0").is_none()
+    assert matrix_of("0.001 0 0 0 0 0").is_none()
+    // Both sides have the same direction.
+    assert matrix_of("0.001 0.001 0.001 0.001 0 0").is_none()
+    // Its numbers are too large, too small, or too far apart.
+    assert matrix_of("1E5 0 0 1E5 0 0").is_none()
+    assert matrix_of("1E-10 0 0 1E-10 0 0").is_none()
+    assert matrix_of("1 0 0 1E-10 0 0").is_none()
+    // A number is missing.
+    assert matrix_of("0.001 0 0 0.001 0").is_none()
+}
+
+test "two matrices make one" {
+    let usual = matrix_of("0.001 0 0 0.001 0 0").get()?
+    let nothing = matrix_of("1 0 0 1 0 0").get()?
+    assert combined_matrix(usual, nothing) == usual
+    assert combined_matrix(nothing, usual) == usual
+    // A thousandth is 66 of the parts that these numbers count.
+    let both = combined_matrix(usual, usual)
+    assert both.numbers == usual.numbers
+    assert both.units_per_em == 992_970
+    // What the inner matrix moves goes through the outer one.
+    let turned = matrix_of("0 1 -1 0 0 0").get()?
+    let moved = matrix_of("1 0 0 1 30 -4").get()?
+    assert combined_matrix(turned, moved).numbers == [0, FIXED_ONE, -FIXED_ONE, 0, 4, 30]
+}

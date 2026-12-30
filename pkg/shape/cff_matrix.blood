@@ -1,0 +1,106 @@
+/// The matrices of the table `CFF `. They say how what a program draws becomes
+/// font units.
+namespace pmd.shape
+
+/// A matrix with an em of its own.
+@derive(Copy, Eq, Show)
+priv struct ScaledMatrix {
+    /// The numbers xx, yx, xy, yy, dx and dy in 65536ths. They take the point
+    /// (x, y) to (xx x + xy y + dx, yx x + yy y + dy).
+    numbers: [i32; 6]
+    /// How many units the em has. A matrix is written with numbers divided by
+    /// it.
+    units_per_em: i32
+}
+
+/// Reads the six numbers that start at `start`. Gives `None` if they make no
+/// matrix that can be drawn with.
+priv fn scaled_matrix(dict: [u8], start: u64) -> Option<ScaledMatrix> {
+    let at = start
+    let numbers: [i32; 6] = [0; 6]
+    let powers: [i32; 6] = [0; 6]
+    let largest = std.i32.MIN
+    let smallest = std.i32.MAX
+    for i in 0..6 {
+        let (number, power) = read_scaled_number(dict, mut at)?
+        if number == 0 { continue }
+        numbers[i] = number
+        powers[i] = power
+        largest = std.num.max(largest, power)
+        smallest = std.num.min(smallest, power)
+    }
+    if largest < -9 || largest > 0 || largest - smallest > 9 { return .None }
+    // All numbers get the largest power.
+    for i in 0..6 {
+        if numbers[i] == 0 { continue }
+        let divisor = POWERS_OF_TEN[(largest - powers[i]).to_u64()].to_i64()
+        let half = divisor >> 1
+        let number = numbers[i].to_i64()
+        let sum = if number < 0 {
+            std.num.max(number - half, std.i32.MIN.to_i64())
+        } else {
+            std.num.min(number + half, std.i32.MAX.to_i64())
+        }
+        numbers[i] = (sum / divisor).to_i32()
+    }
+    if is_flat(numbers) { return .None }
+    .Some(ScaledMatrix { numbers, units_per_em: POWERS_OF_TEN[(-largest).to_u64()] })
+}
+
+/// Whether a matrix leaves nothing of a glyph but a line, or almost.
+priv fn is_flat(numbers: [i32; 6]) -> bool {
+    let xx = numbers[0].to_i64()
+    let yx = numbers[1].to_i64()
+    let xy = numbers[2].to_i64()
+    let yy = numbers[3].to_i64()
+    let bits = xx.abs() | yx.abs() | xy.abs() | yy.abs()
+    if bits == 0 || bits > 0x7fff_ffff { return true }
+    // 13 bits of each number are enough.
+    let zeros = bits.to_u32().leading_zeros()
+    if zeros < 19 {
+        let shift = (19 - zeros).to_i64()
+        xx >>= shift
+        yx >>= shift
+        xy >>= shift
+        yy >>= shift
+    }
+    32 * (xx * yy - xy * yx).abs() <= xx * xx + xy * xy + yx * yx + yy * yy
+}
+
+/// The matrix that does what `inner` does and then what `outer` does.
+priv fn combined_matrix(outer: ScaledMatrix, inner: ScaledMatrix) -> ScaledMatrix {
+    let units: i32 = 1
+    if outer.units_per_em > 1 && inner.units_per_em > 1 {
+        units = std.num.min(outer.units_per_em, inner.units_per_em)
+    }
+    let divisor = units << 16
+    let numbers: [i32; 6] = [0; 6]
+    // Each pair of numbers is a point that goes through the outer matrix.
+    for i in [0u64, 2, 4] {
+        let x = inner.numbers[i]
+        let y = inner.numbers[i + 1]
+        numbers[i] = fixed_mul_div(x, outer.numbers[0], divisor)
+            .wrapping_add(fixed_mul_div(y, outer.numbers[2], divisor))
+        numbers[i + 1] = fixed_mul_div(x, outer.numbers[1], divisor)
+            .wrapping_add(fixed_mul_div(y, outer.numbers[3], divisor))
+    }
+    normal_matrix(ScaledMatrix {
+        numbers,
+        units_per_em: fixed_mul_div(inner.units_per_em, outer.units_per_em, units),
+    })
+}
+
+/// The same matrix with an em that leaves the height of glyphs as it is.
+priv fn normal_matrix(matrix: ScaledMatrix) -> ScaledMatrix {
+    let numbers = matrix.numbers
+    let units_per_em = matrix.units_per_em
+    let factor = fixed_abs(if numbers[3] != 0 { numbers[3] } else { numbers[1] })
+    if factor != FIXED_ONE {
+        units_per_em = fixed_div(units_per_em, factor)
+        for number in mut numbers { number = fixed_div(number, factor) }
+    }
+    // The last two numbers are a way in whole units.
+    numbers[4] >>= 16
+    numbers[5] >>= 16
+    ScaledMatrix { numbers, units_per_em }
+}

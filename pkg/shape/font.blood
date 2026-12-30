@@ -80,7 +80,7 @@ pub fn Font.glyph(font: Font, ch: u32) -> Option<u32> {
 }
 
 /// From where to where a table goes in the file.
-@derive(Copy)
+@derive(Copy, Eq, Show)
 priv struct TableRange { start: u64, end: u64 }
 
 /// Where the table with this name is, or `None` if it is not in the file.

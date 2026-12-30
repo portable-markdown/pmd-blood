@@ -1,0 +1,204 @@
+namespace pmd.shape
+
+/// The bytes of a DICT that is written out, as in `391 392 0 ROS`. All whole
+/// numbers have the same length, and those with a point or an `E` are decimal.
+priv fn made_dict(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for word in std.text.split_whitespace(text) {
+        let operator = made_dict_operator(word)
+        if operator >= 256 {
+            out.push_u16_be(operator.to_u16())
+        } else if operator > 0 {
+            out.push_byte(operator.to_u8())
+        } else if (try std.num.parse_i32(word)).ok() is .Some(number) {
+            out.push_byte(29)
+            out.push_u32_be(number.to_u32())
+        } else {
+            out.push_byte(30)
+            out.push_bytes(decimal_bytes(word))
+        }
+    }
+    out.into_vec()
+}
+
+priv fn made_dict_operator(name: str) -> u32 {
+    match name {
+        "FontBBox" => 5
+        "charset" => 15
+        "CharStrings" => 17
+        "Private" => 18
+        "Subrs" => 19
+        "defaultWidthX" => 20
+        "vsindex" => 22
+        // There is no such operator.
+        "unknown" => 25
+        "UnderlinePosition" => 0x0c03
+        "UnderlineThickness" => 0x0c04
+        "FontMatrix" => 0x0c07
+        "ROS" => 0x0c1e
+        "FDArray" => 0x0c24
+        "FDSelect" => 0x0c25
+        _ => 0
+    }
+}
+
+/// A decimal number with half a byte for each digit, as a DICT has it.
+priv fn decimal_bytes(text: str) -> Vec<u8> {
+    let halves: Vec<u8> = []
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == '-' && i > 0 {
+            // An `E` with a minus is one sign.
+            halves[i - 1] = 12
+            continue
+        }
+        halves.push(match byte {
+            '.' => 10
+            'E' => 11
+            '-' => 14
+            _ => byte - '0'
+        })
+    }
+    halves.push(15)
+    if halves.len() % 2 == 1 { halves.push(15) }
+    [halves[2 * i] * 16 + halves[2 * i + 1] for i in 0..halves.len() / 2]
+}
+
+/// The entries of a DICT that is written out.
+priv fn entries_of(text: str) -> Vec<DictEntry> { entries_in(made_dict(text)) }
+
+priv fn entries_in(dict: [u8]) -> Vec<DictEntry> {
+    let reader = DictReader.default()
+    let entries: Vec<DictEntry> = []
+    while next_dict_entry(dict, mut reader) is .Some(entry) { entries.push(entry) }
+    entries
+}
+
+test "a decimal number is written with half bytes" {
+    assert decimal_bytes("-0.5E-12") == [0xe0, 0xa5, 0xc1, 0x2f]
+    assert decimal_bytes("12") == [0x12, 0xff]
+}
+
+test "an entry is an operator with its numbers" {
+    let entries = entries_of("300 CharStrings 20 400 Private 7 defaultWidthX 60 charset")
+    let private = TableRange { start: 400, end: 420 }
+    assert entries == [.Programs(300), .Private(private), .Other, .Charset(60)]
+    let entries = entries_of("391 392 0 ROS 500 FDArray 600 FDSelect 28 Subrs")
+    assert entries == [.Numbered, .Fonts(500), .FontChoice(600), .Subrs(28)]
+    let half = FIXED_ONE / 2
+    let reach = DictEntry.Reach(-200 * FIXED_ONE, 900 * FIXED_ONE + half)
+    assert entries_of("-5 -200 1000 900.5 FontBBox") == [reach]
+    let entries = entries_of("-75 UnderlinePosition 0.25 UnderlineThickness")
+    assert entries == [.UnderlinePosition(-75 * FIXED_ONE), .UnderlineThickness(half / 2)]
+}
+
+/// The whole number that these bytes are.
+priv fn whole_number(bytes: [u8]) -> Option<i32> {
+    let at: u64 = 1
+    read_whole_number(bytes, mut at, bytes[0])
+}
+
+test "whole numbers have one to five bytes" {
+    assert whole_number([32]) == .Some(-107)
+    assert whole_number([139]) == .Some(0)
+    assert whole_number([246]) == .Some(107)
+    assert whole_number([247, 0]) == .Some(108)
+    assert whole_number([250, 255]) == .Some(1131)
+    assert whole_number([251, 0]) == .Some(-108)
+    assert whole_number([254, 255]) == .Some(-1131)
+    assert whole_number([28, 0xff, 0xfe]) == .Some(-2)
+    assert whole_number([29, 0x80, 0, 0, 0]) == .Some(std.i32.MIN)
+    assert whole_number([28, 1]) == .None
+}
+
+test "what makes no sense breaks an entry" {
+    // A place has no parts, no operator is that of fonts with variations, and
+    // the second byte of the operator is missing.
+    assert entries_of("0.5 CharStrings 300 CharStrings") == [.Broken, .Programs(300)]
+    assert entries_of("1 vsindex") == [.Broken]
+    assert entries_in([139, 12]) == [.Broken]
+    // A number without an end.
+    assert entries_in([30, 0x12]) == [.Broken]
+    // An operator that is not known takes its numbers along.
+    assert entries_of("300 unknown CharStrings") == [.Programs(300)]
+}
+
+test "an operator without numbers takes those from before" {
+    assert entries_of("300 CharStrings charset") == [.Programs(300), .Charset(300)]
+}
+
+/// What a decimal number is in 65536ths.
+priv fn decimal_bits(text: str) -> i32 fails { std.NotFound } {
+    let at: u64 = 0
+    decimal_value(read_decimal(decimal_bytes(text), mut at).get()?)
+}
+
+test "a decimal number counts 65536ths" {
+    assert decimal_bits("0")? == 0
+    assert decimal_bits("1.5")? == 98304
+    assert decimal_bits("-1.5")? == -98304
+    assert decimal_bits(".25")? == 16384
+    assert decimal_bits("12E-1")? == 78643
+    assert decimal_bits("0.0327E4")? == 327 * FIXED_ONE
+    assert decimal_bits("3.14159265358979")? == 205887
+    // Zeros behind the point take the last digits away: this is 0.037.
+    assert decimal_bits("375E-4")? == 2425
+    assert decimal_bits("0.140541E-3")? == 9
+    assert decimal_bits("0.001")? == 0
+    assert decimal_bits("100E-9")? == 0
+}
+
+test "a decimal number that is too large is the largest one" {
+    assert decimal_bits("32767")? == 32767 * FIXED_ONE
+    assert decimal_bits("32768")? == std.i32.MAX
+    assert decimal_bits("1000000")? == std.i32.MAX
+    assert decimal_bits("1E9")? == std.i32.MAX
+    // The sign is only looked at where the power is out of reach.
+    assert decimal_bits("-1E9")? == std.i32.MAX
+    assert decimal_bits("1E99999")? == std.i32.MAX
+    assert decimal_bits("-1E99999")? == -std.i32.MAX
+    assert decimal_bits("1E-99999")? == 0
+    assert decimal_bits("0E99999")? == 0
+    // With a point such a number is lost.
+    assert decimal_bits("40000.5")? == 0
+}
+
+/// The same with a power of ten of its own.
+priv fn scaled_bits(text: str) -> (i32, i32) fails { std.NotFound } {
+    let at: u64 = 0
+    scaled_decimal(read_decimal(decimal_bytes(text), mut at).get()?)
+}
+
+test "with a power of its own a number keeps its digits" {
+    assert scaled_bits("0")? == (0, 0)
+    assert scaled_bits("0.001")? == (FIXED_ONE, -3)
+    assert scaled_bits("-0.001")? == (-FIXED_ONE, -3)
+    // 4882.8125, 4882.81 and 12345.678
+    assert scaled_bits("0.00048828125")? == (320_000_000, -7)
+    assert scaled_bits("0.000488281")? == (319_999_836, -7)
+    assert scaled_bits("0.00012345678")? == (809_086_353, -8)
+    assert scaled_bits("5")? == (5 * FIXED_ONE, 0)
+    assert scaled_bits("5E3")? == (5000 * FIXED_ONE, 0)
+    assert scaled_bits("5E4")? == (5000 * FIXED_ONE, 1)
+    assert scaled_bits("40000")? == (4000 * FIXED_ONE, 1)
+    assert scaled_bits("1E-99999")? == (0, 0)
+    assert scaled_bits("-1E99999")? == (-std.i32.MAX, 0)
+}
+
+/// The same for a whole number, which has no half bytes.
+priv fn scaled_whole(number: str) -> Option<(i32, i32)> {
+    let at: u64 = 0
+    read_scaled_number(made_dict(number), mut at)
+}
+
+test "a large whole number gets a power of ten too" {
+    assert scaled_whole("1") == .Some((FIXED_ONE, 0))
+    assert scaled_whole("-32768") == .Some((std.i32.MIN, 0))
+    assert scaled_whole("32767") == .Some((32767 * FIXED_ONE, 0))
+    assert scaled_whole("40000") == .Some((4000 * FIXED_ONE, 1))
+    assert scaled_whole("2000000000") == .Some((2000 * FIXED_ONE, 6))
+    // This one gets no power, and loses its highest bit.
+    assert scaled_whole("32768") == .Some((std.i32.MIN, 0))
+    // An operator is no number.
+    assert scaled_whole("charset") == .None
+}

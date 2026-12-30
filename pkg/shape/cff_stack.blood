@@ -1,0 +1,95 @@
+/// The numbers that wait for an operator in the table `CFF `.
+namespace pmd.shape
+
+@derive(Copy)
+priv struct CffNumber {
+    bits: i32 = 0
+    /// Whether the number counts 65536ths instead of ones.
+    is_fixed: bool = false
+}
+
+/// A number that an operator took off stays readable until another one takes
+/// its place. An operator that finds too few numbers works with those.
+@derive(Default)
+priv struct CffStack {
+    numbers: Vec<CffNumber> = []
+    /// How many numbers wait.
+    len: u64 = 0
+}
+
+/// How many numbers may wait at once.
+priv const MAX_CFF_NUMBERS: u64 = 513
+
+/// Puts a number on top, or gives `None` if there are too many already.
+priv fn push_cff_number(mut stack: CffStack, number: CffNumber) -> Option<()> {
+    if stack.len == MAX_CFF_NUMBERS { return .None }
+    if stack.len < stack.numbers.len() {
+        stack.numbers[stack.len] = number
+    } else {
+        stack.numbers.push(number)
+    }
+    stack.len += 1
+    .Some(())
+}
+
+/// Puts a number on top that counts 65536ths.
+priv fn push_cff_fixed(mut stack: CffStack, bits: i32) -> Option<()> {
+    push_cff_number(mut stack, CffNumber { bits, is_fixed: true })
+}
+
+/// Puts one on top for yes, and zero for no.
+priv fn push_cff_answer(mut stack: CffStack, answer: bool) -> Option<()> {
+    push_cff_number(mut stack, CffNumber { bits: if answer { 1 } else { 0 } })
+}
+
+/// The number at `i`, counted from the bottom, in 65536ths. Where there never
+/// was a number it is zero.
+@inline
+priv fn cff_fixed_at(stack: CffStack, i: u64) -> i32 {
+    if i >= stack.numbers.len() { return 0 }
+    let number = stack.numbers[i]
+    if number.is_fixed { number.bits } else { number.bits << 16 }
+}
+
+/// The number at `i` where only a whole one makes sense, or `None` if it
+/// counts 65536ths.
+priv fn cff_whole_at(stack: CffStack, i: u64) -> Option<i32> {
+    if i >= stack.numbers.len() { return .Some(0) }
+    let number = stack.numbers[i]
+    if number.is_fixed { .None } else { .Some(number.bits) }
+}
+
+/// Takes off the number on top, in 65536ths.
+priv fn pop_cff_fixed(mut stack: CffStack) -> i32 {
+    stack.len = stack.len.saturating_sub(1)
+    cff_fixed_at(stack, stack.len)
+}
+
+/// Takes off the number on top, or gives `None` if it is not a whole one.
+priv fn pop_cff_whole(mut stack: CffStack) -> Option<i32> {
+    stack.len = stack.len.saturating_sub(1)
+    cff_whole_at(stack, stack.len)
+}
+
+/// Swaps the two numbers on top, or gives `None` if there are fewer.
+priv fn swap_cff_numbers(mut stack: CffStack) -> Option<()> {
+    if stack.len < 2 { return .None }
+    let last = stack.numbers[stack.len - 1]
+    stack.numbers[stack.len - 1] = stack.numbers[stack.len - 2]
+    stack.numbers[stack.len - 2] = last
+    .Some(())
+}
+
+/// Moves the last `count` numbers up by `shift` places. Those that go beyond
+/// the top come in again at the bottom of them. Gives `None` if there are
+/// fewer numbers.
+priv fn roll_cff_numbers(mut stack: CffStack, count: i32, shift: i32) -> Option<()> {
+    if count < 2 { return .Some(()) }
+    let len = count.to_u64()
+    if len > stack.len { return .None }
+    let start = stack.len - len
+    let first = len - (((shift % count) + count) % count).to_u64()
+    let old: Vec<CffNumber> = [stack.numbers[start + i] for i in 0..len]
+    for i in 0..len { stack.numbers[start + i] = old[(first + i) % len] }
+    .Some(())
+}
