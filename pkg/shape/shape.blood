@@ -151,7 +151,9 @@ priv fn place_glyphs(mut b: ShapeBuffer, font: Font, plan: ShapePlan) {
     b.is_apart = false
     b.positions = [GlyphPosition { advance: glyph_advance(font, info.glyph) } for info in b.info]
     if b.has_missing_spaces { widen_missing_spaces(mut b, font) }
+    if plan.uses_gpos { apply_lookups(mut b, font, plan.gpos, true) }
     zero_widths(mut b, plan)
+    if b.has_attachments { move_attached_glyphs(mut b) }
 }
 
 /// Takes the widths away from marks, and from glyphs that show nothing.

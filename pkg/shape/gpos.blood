@@ -1,0 +1,508 @@
+/// The lookups of the table `GPOS`, which move glyphs and attach some to others.
+///
+/// Each function here uses the subtable at `at` for the current glyph, which
+/// has the number `index` in the coverage of the subtable. It gives whether the
+/// subtable has something for that glyph.
+namespace pmd.shape
+
+/// The fields of a value that shaping uses: how far a glyph is moved to the
+/// right and up, and how much its advance grows. After them comes one for text
+/// from top to bottom, and then four that are only for screens of few pixels.
+priv const VALUE_X: u64 = 1
+priv const VALUE_Y: u64 = 2
+priv const VALUE_ADVANCE: u64 = 4
+
+/// Adds the value at `at`, which has the fields of `format`, to the position of
+/// the glyph at `i`. Gives whether that changes anything.
+priv fn add_value(mut b: ShapeBuffer, table: [u8], i: u64, at: u64, format: u64) -> bool {
+    if at + value_len(format) > table.len() { return false }
+    let position = b.positions[i]
+    let place = at
+    let is_changed = false
+    for field in [VALUE_X, VALUE_Y, VALUE_ADVANCE] {
+        if format & field == 0 { continue }
+        let value = std.bytes.load_i16_be(table, place).to_i32()
+        place += 2
+        if value == 0 { continue }
+        is_changed = true
+        match field {
+            VALUE_X => position.x = position.x.saturating_add(value)
+            VALUE_Y => position.y = position.y.saturating_add(value)
+            _ => position.advance = position.advance.saturating_add(value)
+        }
+    }
+    b.positions[i] = position
+    is_changed
+}
+
+/// Moves the glyph. All glyphs of the subtable have the same value.
+priv fn adjust_all(source: LookupSource, mut b: ShapeBuffer, at: u64) -> bool {
+    let format = std.bytes.load_u16_be(source.table, at + 4).to_u64()
+    let _ = add_value(mut b, source.table, b.idx, at + 6, format)
+    b.idx += 1
+    true
+}
+
+/// Moves the glyph by the value that it has in the subtable.
+priv fn adjust_each(source: LookupSource, mut b: ShapeBuffer, at: u64, index: u64) -> bool {
+    if index >= std.bytes.load_u16_be(source.table, at + 6) { return false }
+    let format = std.bytes.load_u16_be(source.table, at + 4).to_u64()
+    let _ = add_value(mut b, source.table, b.idx, at + 8 + index * value_len(format), format)
+    b.idx += 1
+    true
+}
+
+/// The place of the glyph that makes a pair with the current one. The subtables
+/// of a lookup share the search for it.
+priv fn second_of_pair(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+) -> Option<u64> {
+    if state.second is .None {
+        let row = GlyphRow { kind: .Seen }
+        state.second = .Some(find_next(source, mut b, state, row, 0, b.idx, false))
+    }
+    state.second ?? .None
+}
+
+/// Moves two glyphs that are listed as a pair. The first glyph has a sorted
+/// list of the second ones, each with a value for both.
+priv fn adjust_listed_pair(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    at: u64,
+    index: u64,
+) -> bool {
+    let table = source.table
+    let .Some(second) = second_of_pair(source, mut b, mut state) else { return false }
+    let .Some(list) = place_in_list(table, at, at + 8, index) else { return false }
+    let first_format = std.bytes.load_u16_be(table, at + 4).to_u64()
+    let second_format = std.bytes.load_u16_be(table, at + 6).to_u64()
+    let len = 2 + value_len(first_format) + value_len(second_format)
+    let is_kerning = first_format & 0xff == VALUE_ADVANCE && second_format & 0xff == 0
+    let glyph = b.info[second].glyph
+    let found = if is_kerning {
+        kerned_pair(table, list, len, glyph)
+    } else {
+        listed_pair(table, list, len, glyph)
+    }
+    let .Some(pair) = found else { return false }
+    adjust_pair(source, mut b, second, pair + 2, first_format, second_format)
+    true
+}
+
+/// Where the pair with `glyph` is in the list at `list`, whose pairs have `len`
+/// bytes each. The list may be cut off.
+priv fn listed_pair(table: [u8], list: u64, len: u64, glyph: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = number_at(table, list)?
+    while low < high {
+        let middle = (low + high) / 2
+        let pair = list + 2 + len * middle
+        let other = number_at(table, pair)?
+        if other == glyph { return .Some(pair) }
+        if other < glyph { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+/// Does the same for the most common kind of list, which has only advances of
+/// the first glyph. This one must be whole. If a glyph is in it twice, another
+/// one counts than in [[listed_pair]].
+priv fn kerned_pair(table: [u8], list: u64, len: u64, glyph: u32) -> Option<u64> {
+    let count = number_at(table, list)?
+    if list + 2 + len * count > table.len() { return .None }
+    let pair = place_among_glyphs(table, list + 2, count, len, NARROW_SIZE, glyph)?
+    .Some(list + 2 + len * pair)
+}
+
+/// Moves two glyphs whose classes are a pair. The values are in a matrix, with
+/// a row for each class of the first glyph.
+priv fn adjust_pair_of_classes(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    at: u64,
+) -> bool {
+    let table = source.table
+    let .Some(second) = second_of_pair(source, mut b, mut state) else { return false }
+    let rows = classes_of_offset(table, at, at + 8, 2)
+    let columns = classes_of_offset(table, at, at + 10, 2)
+    let row = class_of_glyph(table, rows, b.info[b.idx].glyph)
+    let column = class_of_glyph(table, columns, b.info[second].glyph)
+    let row_len = std.bytes.load_u16_be(table, at + 14).to_u64()
+    if row >= std.bytes.load_u16_be(table, at + 12) || column >= row_len { return false }
+    let first_format = std.bytes.load_u16_be(table, at + 4).to_u64()
+    let second_format = std.bytes.load_u16_be(table, at + 6).to_u64()
+    let len = value_len(first_format) + value_len(second_format)
+    let cell = at + 16 + len * (row_len * row.to_u64() + column.to_u64())
+    adjust_pair(source, mut b, second, cell, first_format, second_format)
+    true
+}
+
+/// Moves the current glyph and the one at `second` by the two values at `at`.
+/// If the second one has a value of its own, it is done with too.
+priv fn adjust_pair(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    second: u64,
+    at: u64,
+    first_format: u64,
+    second_format: u64,
+) {
+    let next = at + value_len(first_format)
+    let is_first = add_value(mut b, source.table, b.idx, at, first_format)
+    let is_second = add_value(mut b, source.table, second, next, second_format)
+    if is_first || is_second { count_joined(mut b, b.idx, second + 1) }
+    if value_len(second_format) == 0 {
+        b.idx = second
+    } else {
+        count_joined(mut b, b.idx, second + 2)
+        b.idx = second + 1
+    }
+}
+
+/// A point of a glyph where another one is attached.
+@derive(Copy, Eq, Show)
+priv struct Anchor { x: i32, y: i32 }
+
+priv fn anchor_at(table: [u8], at: u64) -> Option<Anchor> {
+    let len: u64 = match number_at(table, at)? { 1 => 6, 2 => 8, 3 => 10, _ => return .None }
+    if at + len > table.len() { return .None }
+    let x = std.bytes.load_i16_be(table, at + 2).to_i32()
+    let y = std.bytes.load_i16_be(table, at + 4).to_i32()
+    .Some(Anchor { x, y })
+}
+
+/// Joins the glyph with the one before, as in handwriting: the point where this
+/// one starts is put on the point where that one ends.
+priv fn join_letters(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    state: LookupState,
+    subtable: Subtable,
+    index: u64,
+) -> bool {
+    let table = source.table
+    let from = subtable.at.to_u64()
+    let .Some(start) = joining_point(table, from, 2 * index) else { return false }
+    let row = GlyphRow { kind: .Seen }
+    let found = find_previous(source, mut b, state, row, 0, b.idx, false)
+    let .Some(before) = found else { return false }
+    let glyph = b.info[before].glyph
+    let .Some(other) = coverage_index(table, subtable.coverage, glyph) else { return false }
+    let .Some(end) = joining_point(table, from, 2 * other + 1) else { return false }
+    let at = b.idx
+    count_joined(mut b, before, at + 1)
+    b.positions[before].advance = end.x.saturating_add(b.positions[before].x)
+    let position = b.positions[at]
+    let shift = start.x.saturating_add(position.x)
+    b.positions[at].advance = position.advance.saturating_sub(shift)
+    b.positions[at].x = position.x.saturating_sub(shift)
+    // One of the two stays on the line, and the other one hangs on it.
+    if state.flags & LAST_ON_LINE != 0 {
+        hang_letter(mut b, before, at, start.y - end.y)
+    } else {
+        hang_letter(mut b, at, before, end.y - start.y)
+    }
+    b.idx += 1
+    true
+}
+
+/// The flag of a lookup for scripts in which the last letter of a word is on
+/// the line, and not the first one.
+priv const LAST_ON_LINE: u32 = 1
+
+/// Where a glyph is joined, by the number of the offset: each glyph has one for
+/// its start and one for its end.
+priv fn joining_point(table: [u8], from: u64, number: u64) -> Option<Anchor> {
+    let count = 2 * std.bytes.load_u16_be(table, from + 4).to_u64()
+    if number >= count || from + 6 + 2 * count > table.len() { return .None }
+    anchor_at(table, place_at(table, from, from + 6 + 2 * number)?)
+}
+
+/// Hangs a letter on another one, `y` higher than it.
+priv fn hang_letter(mut b: ShapeBuffer, child: u64, parent: u64, y: i32) {
+    turn_chain(mut b, child, parent)
+    let distance = (parent.to_i64() - child.to_i64()).to_i32()
+    // One that is too far away is left alone.
+    if distance > MOST_DISTANCE || distance < -MOST_DISTANCE { distance = 0 }
+    b.positions[child].attached_to = distance
+    b.positions[child].attached_as_mark = false
+    b.positions[child].y = y
+    b.has_attachments = true
+    if b.positions[parent].attached_to == -distance {
+        b.positions[parent].attached_to = 0
+        b.positions[parent].y = 0
+    }
+}
+
+/// How far a glyph can be from the one that it is attached to.
+priv const MOST_DISTANCE: i32 = 0x7fff
+
+/// Frees a letter that hangs on another one: that one hangs on it from now on,
+/// and so on for those after it. `end` is where the new parent of the letter
+/// is, which stays free.
+priv fn turn_chain(mut b: ShapeBuffer, letter: u64, end: u64) {
+    let links: Vec<(u64, u64)> = []
+    let from = letter
+    for _ in 0..=MOST_NESTED {
+        let distance = b.positions[from].attached_to
+        if distance == 0 || b.positions[from].attached_as_mark { break }
+        b.positions[from].attached_to = 0
+        let place = from.to_i64() + distance.to_i64()
+        if place < 0 || place >= b.positions.len().to_i64() || place == end.to_i64() { break }
+        let to = place.to_u64()
+        links.push((from, to))
+        from = to
+    }
+    for i in 0..links.len() {
+        let (child, parent) = links[links.len() - 1 - i]
+        let level: i32 = 0
+        b.positions[parent].y = level.saturating_sub(b.positions[child].y)
+        b.positions[parent].attached_to = (child.to_i64() - parent.to_i64()).to_i32()
+        b.positions[parent].attached_as_mark = false
+    }
+}
+
+/// Puts a mark on the letter before it.
+priv fn put_mark_on_letter(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    at: u64,
+    index: u64,
+) -> bool {
+    let table = source.table
+    let letters = coverage_of_offset(table, at, at + 4, 2)
+    let .Some(place) = find_base(source, mut b, mut state, letters, false) else { return false }
+    let glyph = b.info[place].glyph
+    let .Some(letter) = coverage_index(table, letters, glyph) else { return false }
+    let .Some(mark) = mark_anchor(table, at, index) else { return false }
+    let .Some(rows) = place_at(table, at, at + 10) else { return false }
+    let classes = std.bytes.load_u16_be(table, at + 6).to_u64()
+    let point = anchor_in_row(table, rows, letter, mark.class, classes)
+    let .Some(anchor) = point else { return false }
+    attach_mark(mut b, place, anchor, mark.anchor)
+    true
+}
+
+/// Puts a mark on its letter of the ligature before it, or on the last letter
+/// if it does not have one.
+priv fn put_mark_on_ligature(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    at: u64,
+    index: u64,
+) -> bool {
+    let table = source.table
+    let ligatures = coverage_of_offset(table, at, at + 4, 2)
+    let .Some(place) = find_base(source, mut b, mut state, ligatures, true) else { return false }
+    let info = b.info[place]
+    let .Some(ligature) = coverage_index(table, ligatures, info.glyph) else { return false }
+    let .Some(list) = place_at(table, at, at + 10) else { return false }
+    // Each ligature has a row of anchors for each of its letters.
+    let .Some(rows) = place_in_list(table, list, list, ligature) else { return false }
+    let letter = number_at(table, rows) ?? 0
+    if letter == 0 { return false }
+    let own = b.info[b.idx]
+    if ligature_id(info) != 0 && ligature_id(info) == ligature_id(own) && ligature_part(own) > 0 {
+        letter = std.num.min(letter, ligature_part(own).to_u64())
+    }
+    let .Some(mark) = mark_anchor(table, at, index) else { return false }
+    let classes = std.bytes.load_u16_be(table, at + 6).to_u64()
+    let point = anchor_in_row(table, rows, letter - 1, mark.class, classes)
+    let .Some(anchor) = point else { return false }
+    attach_mark(mut b, place, anchor, mark.anchor)
+    true
+}
+
+/// Puts a mark on the mark before it, if both are on the same letter.
+priv fn put_mark_on_mark(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    at: u64,
+    index: u64,
+) -> bool {
+    let table = source.table
+    // The search ends at a letter also if the lookup passes over letters.
+    let flags = state.flags
+    state.flags = flags & ~(GLYPH_BASE | GLYPH_LIGATURE | GLYPH_MARK).to_u32()
+    let found = find_previous(source, mut b, state, GlyphRow { kind: .Seen }, 0, b.idx, false)
+    state.flags = flags
+    let .Some(place) = found else { return false }
+    let info = b.info[place]
+    if !is_mark_glyph(info) || !are_on_same_letter(b.info[b.idx], info) { return false }
+    let marks = coverage_of_offset(table, at, at + 4, 2)
+    let .Some(other) = coverage_index(table, marks, info.glyph) else { return false }
+    let .Some(mark) = mark_anchor(table, at, index) else { return false }
+    let .Some(rows) = place_at(table, at, at + 10) else { return false }
+    let classes = std.bytes.load_u16_be(table, at + 6).to_u64()
+    let point = anchor_in_row(table, rows, other, mark.class, classes)
+    let .Some(anchor) = point else { return false }
+    attach_mark(mut b, place, anchor, mark.anchor)
+    true
+}
+
+/// Whether two marks are on the same letter, as far as they are on a ligature.
+priv fn are_on_same_letter(a: GlyphInfo, b: GlyphInfo) -> bool {
+    if ligature_id(a) == ligature_id(b) {
+        return ligature_id(a) == 0 || ligature_part(a) == ligature_part(b)
+    }
+    // One of them can be a ligature of marks itself.
+    ligature_id(a) != 0 && ligature_part(a) == 0 || ligature_id(b) != 0 && ligature_part(b) == 0
+}
+
+/// Where a mark is attached, and its class, which tells to which of the points
+/// of a letter.
+@derive(Copy)
+priv struct MarkAnchor { anchor: Anchor, class: u64 }
+
+/// The anchor of the mark with this number, in the subtable at `at`.
+priv fn mark_anchor(table: [u8], at: u64, index: u64) -> Option<MarkAnchor> {
+    let list = place_at(table, at, at + 8)?
+    let part = list + 2 + 4 * index
+    if index >= number_at(table, list)? || part + 4 > table.len() { return .None }
+    let anchor = anchor_at(table, list + std.bytes.load_u16_be(table, part + 2).to_u64())?
+    .Some(MarkAnchor { anchor, class: std.bytes.load_u16_be(table, part).to_u64() })
+}
+
+/// The anchor for marks of a class, in one of the rows whose count is at `rows`.
+/// A row has an offset for each of the `classes`.
+priv fn anchor_in_row(
+    table: [u8],
+    rows: u64,
+    row: u64,
+    class: u64,
+    classes: u64,
+) -> Option<Anchor> {
+    let count = number_at(table, rows)?
+    if rows + 2 + 2 * classes * count > table.len() { return .None }
+    if row >= count || class >= classes { return .None }
+    anchor_at(table, place_at(table, rows, rows + 2 + 2 * (classes * row + class))?)
+}
+
+/// The place of the letter or the ligature that the current mark goes on. The
+/// search is remembered for the marks that follow, so that a long row of marks
+/// takes no longer than it must.
+priv fn find_base(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    bases: Coverage,
+    is_ligature: bool,
+) -> Option<u64> {
+    if bases.kind is .Missing { return .None }
+    if state.searched_to > b.idx {
+        state.searched_to = 0
+        state.base = .None
+    }
+    // Marks are passed over, and all other glyphs are seen.
+    let flags = state.flags
+    state.flags = GLYPH_MARK.to_u32()
+    let base = state.base
+    let after = b.idx
+    while after > state.searched_to {
+        let info = b.info[after - 1]
+        let search = search_at(source, state, GlyphRow { kind: .Seen }, 0, info, false)
+        if search is .Found && !can_have_marks(b, after - 1, is_ligature) {
+            if !covers(source.table, bases, info.glyph) { search = .GoesOn }
+        }
+        if !(search is .GoesOn) {
+            base = if search is .Found { .Some(after - 1) } else { .None }
+            break
+        }
+        after -= 1
+    }
+    state.flags = flags
+    if !count_work(mut b, b.idx - after) { return .None }
+    state.searched_to = b.idx
+    state.base = base
+    base
+}
+
+/// Whether the glyph is one that marks go on. Of glyphs that were made of one,
+/// only the first is, unless a mark parts them.
+priv fn can_have_marks(b: ShapeBuffer, at: u64, is_ligature: bool) -> bool {
+    let info = b.info[at]
+    if !is_multiplied(info) || ligature_part(info) == 0 { return true }
+    if is_ligature { return false }
+    if at == 0 { return true }
+    let before = b.info[at - 1]
+    is_mark_glyph(before) || !is_multiplied(before) || ligature_id(info) != ligature_id(before)
+        || ligature_part(info) != ligature_part(before) + 1
+}
+
+/// Puts the point `mark` of the current glyph on the point `base` of the glyph
+/// at `place`.
+priv fn attach_mark(mut b: ShapeBuffer, place: u64, base: Anchor, mark: Anchor) {
+    let height = height_on_line(b, place)
+    count_joined(mut b, place, b.idx + 1)
+    let distance = b.idx - place
+    if distance > MOST_DISTANCE.to_u64() + 1 {
+        b.positions[b.idx].attached_to = 0
+    } else {
+        b.positions[b.idx] = GlyphPosition {
+            x: base.x - mark.x
+            y: (base.y - mark.y).saturating_add(height)
+            attached_to: -distance.to_i32()
+            attached_as_mark: true
+            ..b.positions[b.idx]
+        }
+        b.has_attachments = true
+    }
+    b.idx += 1
+}
+
+/// How high a glyph is over the line, with all letters that it hangs on.
+priv fn height_on_line(b: ShapeBuffer, place: u64) -> i32 {
+    let at = place
+    let y = b.positions[at].y
+    // Letters can hang on each other in a circle.
+    for _ in 1..b.positions.len() {
+        let position = b.positions[at]
+        if position.attached_to == 0 || position.attached_as_mark { break }
+        let next = at.to_i64() + position.attached_to.to_i64()
+        if next < 0 || next >= b.positions.len().to_i64() { break }
+        at = next.to_u64()
+        y = y.saturating_add(b.positions[at].y)
+    }
+    y
+}
+
+/// Moves all glyphs that are attached to others along with these.
+priv fn move_attached_glyphs(mut b: ShapeBuffer) {
+    // How far the pen has moved before each glyph.
+    let pens: Vec<i64> = Vec.with_capacity(b.positions.len() + 1)
+    let pen: i64 = 0
+    for position in b.positions {
+        pens.push(pen)
+        pen += position.advance.to_i64()
+    }
+    for i in 0..b.positions.len() {
+        if b.positions[i].attached_to != 0 { move_with_parent(mut b, pens, i, MOST_NESTED) }
+    }
+}
+
+/// Moves a glyph by what the one was moved that it is attached to. `depth` is
+/// how many more of those there can be one after the other.
+priv fn move_with_parent(mut b: ShapeBuffer, pens: [i64], i: u64, depth: u64) {
+    let position = b.positions[i]
+    b.positions[i].attached_to = 0
+    let place = i.to_i64() + position.attached_to.to_i64()
+    if place < 0 || place >= b.positions.len().to_i64() || depth == 0 { return }
+    let at = place.to_u64()
+    if b.positions[at].attached_to != 0 { move_with_parent(mut b, pens, at, depth - 1) }
+    let parent = b.positions[at]
+    if position.attached_as_mark {
+        // The pen has gone on since, and the mark goes back by that.
+        let x = position.x.saturating_add(parent.x).to_i64() + pens[at] - pens[i]
+        b.positions[i].x = std.num.clamp(x, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+    } else {
+        b.positions[i].y = position.y.saturating_add(parent.y)
+    }
+}

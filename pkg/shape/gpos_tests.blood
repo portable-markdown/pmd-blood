@@ -1,0 +1,194 @@
+namespace pmd.shape
+
+/// The glyphs after all lookups of `GSUB` and then those of `GPOS`, each as
+/// `advance:x:y`. Before they are placed, all have the advance 100.
+priv fn placed(font: Font, glyphs: [u32]) -> str {
+    let b = placed_buffer(font, glyphs)
+    let out = ""
+    for position in b.positions {
+        if out != "" { out.push(" ") }
+        out.push("${position.advance}:${position.x}:${position.y}")
+    }
+    out
+}
+
+priv fn placed_buffer(font: Font, glyphs: [u32]) -> ShapeBuffer {
+    let b = buffer_of_glyphs(font, glyphs)
+    apply_lookups(mut b, font, all_lookups(font.shaping.gsub), false)
+    b.positions = [GlyphPosition { advance: 100 } for _ in b.info]
+    apply_lookups(mut b, font, all_lookups(font.shaping.gpos), true)
+    if b.has_attachments { move_attached_glyphs(mut b) }
+    b
+}
+
+/// A font with these lookups that place glyphs. Without `classes` it does not
+/// say what its glyphs are.
+priv fn font_with_gpos(lookups: [MadeLookup], classes: [u32]) -> Font fails { std.NotFound } {
+    if classes.len() == 0 { return font_with_lookups([], lookups, [])? }
+    font_with_lookups([], lookups, made_classes(classes))?
+}
+
+test "glyphs are moved by their values" {
+    // One value for all: to the right, up, and a wider advance.
+    let subtable = with_parts("1 @0 7 10 20 30", ["1 2 5 6"])
+    let font = font_with_gpos([MadeLookup { lookup_type: 1, subtable }], [])?
+    assert placed(font, [5, 7, 6]) == "130:10:20 100:0:0 130:10:20"
+    // A value for each. What is for text from top to bottom, and for screens of
+    // few pixels, is passed over, and so are the upper bits of the format.
+    subtable = with_parts("2 @0 7450 2 -10 99 77 5 99 77", ["1 3 5 6 7"])
+    font = font_with_gpos([MadeLookup { lookup_type: 1, subtable }], [])?
+    assert placed(font, [5, 6, 7]) == "100:0:-10 100:0:5 100:0:0"
+    // One that is cut off changes nothing. Here the values are in the coverage.
+    font = font_with_gpos([MadeLookup { lookup_type: 1, subtable: "2 8 5 9 | 1 3 5 6 7" }], [])?
+    assert placed(font, [5, 6, 7]) == "103:1:0 106:5:0 100:0:0"
+}
+
+/// A subtable for pairs with the glyphs `firsts`. Each has a list of second
+/// glyphs, with values of these two formats.
+priv fn pairs_by_glyph(formats: str, firsts: str, lists: [str]) -> str {
+    let header = "1 @0 $formats ${lists.len()}"
+    let parts: Vec<str> = [firsts.clone()]
+    for i in 0..lists.len() {
+        header.push(" @${i + 1}")
+        parts.push(lists[i].clone())
+    }
+    with_parts(header, parts)
+}
+
+test "a pair of glyphs has its own distance" {
+    let subtable = pairs_by_glyph("4 0", "1 2 1 2", ["3 | 1 -10 | 2 -20 | 3 -30", "1 | 1 5"])
+    let font = font_with_gpos([MadeLookup { lookup_type: 2, subtable }], [])?
+    assert placed(font, [1, 2, 1, 3, 1]) == "80:0:0 105:0:0 70:0:0 100:0:0 100:0:0"
+    // With a value for the second glyph, that one does not start a pair.
+    subtable = pairs_by_glyph("4 1", "1 1 1", ["1 | 1 -10 7"])
+    font = font_with_gpos([MadeLookup { lookup_type: 2, subtable }], [])?
+    assert placed(font, [1, 1, 1, 1, 1]) == "90:0:0 100:7:0 90:0:0 100:7:0 100:0:0"
+}
+
+test "a list of pairs may have a glyph twice, or end too soon" {
+    let lists: [str; 2] = ["3 | 5 -1 | 5 -2 | 5 -3", "3 | 5 -1 | 6 -2"]
+    let kerning = pairs_by_glyph("4 0", "1 2 1 2", lists)
+    let font = font_with_gpos([MadeLookup { lookup_type: 2, subtable: kerning }], [])?
+    assert placed(font, [1, 5, 2, 5]) == "97:0:0 100:0:0 100:0:0 100:0:0"
+    let moves = pairs_by_glyph("1 0", "1 2 1 2", lists)
+    font = font_with_gpos([MadeLookup { lookup_type: 2, subtable: moves }], [])?
+    assert placed(font, [1, 5, 2, 5]) == "100:-2:0 100:0:0 100:-1:0 100:0:0"
+}
+
+test "a pair of classes has its own distance" {
+    // 1 and 2 have the class 1 as the first glyph, and 3 has the class 2 as the
+    // second one. Class 0 is for all others.
+    let parts: [str; 3] = ["1 3 1 2 4", "1 1 2 1 1", "1 3 1 2"]
+    let subtable = with_parts("2 @0 4 0 @1 @2 2 3 -1 -2 -3 -4 -5 -6", parts)
+    let font = font_with_gpos([MadeLookup { lookup_type: 2, subtable }], [])?
+    assert placed(font, [1, 3, 2, 1, 4, 3, 4, 1])
+        == "94:0:0 100:0:0 96:0:0 96:0:0 97:0:0 100:0:0 99:0:0 100:0:0"
+}
+
+/// Joins 1 with 2 and 2 with 3, and has the flags `flags`. 1 ends at 80 and 10
+/// high, 2 goes from 5 and 3 high to 90 and 20 high, and 3 starts at 0.
+priv fn joining_lookup(flags: u64) -> MadeLookup {
+    let points: [str; 5] = ["1 3 1 2 3", "1 80 10", "1 5 3", "1 90 20", "1 0 0"]
+    MadeLookup { lookup_type: 3, flags, subtable: with_parts("1 @0 3 0 @1 @2 @3 @4 0", points) }
+}
+
+test "letters are joined as in handwriting" {
+    // Each one hangs on the one before.
+    let font = font_with_gpos([joining_lookup(0)], [])?
+    assert placed(font, [1, 2, 3, 3, 1]) == "80:0:0 85:-5:7 100:0:27 100:0:0 100:0:0"
+    // The last one is on the line.
+    font = font_with_gpos([joining_lookup(1)], [])?
+    assert placed(font, [1, 2, 3, 3, 1]) == "80:0:-27 85:-5:-20 100:0:0 100:0:0 100:0:0"
+}
+
+test "a joined letter can be joined again" {
+    // First all hang on the first one, and then on the last one.
+    let font = font_with_gpos([joining_lookup(0), joining_lookup(1)], [])?
+    assert placed(font, [1, 2, 3]) == "80:0:-27 85:-5:-20 100:0:0"
+    // The other way round. What the lookup does last is on the line.
+    font = font_with_gpos([joining_lookup(1), joining_lookup(0)], [])?
+    assert placed(font, [1, 2, 3]) == "80:0:0 85:-5:7 100:0:27"
+}
+
+/// Where the marks 4 and 5 are attached: at the point 10, 0 as class 0, and at
+/// 20, 5 as class 1.
+priv fn mark_points() -> str { with_parts("2 0 @0 1 @1", ["1 10 0", "1 20 5"]) }
+
+/// Puts the marks 4 and 5 on 1 and 2, which have a point for each class. For 2
+/// one of them is missing.
+priv fn letter_lookup() -> MadeLookup {
+    let points = with_parts("2 @0 @1 0 @2", ["1 50 90", "2 60 -10 7", "3 70 -20 0 0"])
+    let parts: [str; 4] = ["1 2 4 5", "1 2 1 2", mark_points(), points]
+    MadeLookup { lookup_type: 4, subtable: with_parts("1 @0 @1 2 @2 @3", parts) }
+}
+
+test "marks are put on a letter" {
+    let font = font_with_gpos([letter_lookup()], LETTERS_AND_MARKS)?
+    assert placed(font, [1, 4, 5]) == "100:0:0 100:-60:90 100:-160:-15"
+    // A point is missing, or the letter, or the letter has no points.
+    assert placed(font, [2, 4, 5]) == "100:0:0 100:0:0 100:-150:-25"
+    assert placed(font, [4, 1, 3, 4]) == "100:0:0 100:0:0 100:0:0 100:0:0"
+    // They move along with their letter.
+    let shift = MadeLookup { lookup_type: 1, subtable: "1 10 3 3 4 | 1 1 1" }
+    font = font_with_gpos([shift, letter_lookup()], LETTERS_AND_MARKS)?
+    assert placed(font, [1, 4]) == "100:3:4 100:-57:94"
+}
+
+test "a mark is not put on a letter that is too far away" {
+    let font = font_with_gpos([letter_lookup()], LETTERS_AND_MARKS)?
+    let glyphs: Vec<u32> = [4 for _ in 0..0x8002]
+    glyphs[0] = 1
+    let b = placed_buffer(font, glyphs)
+    let places = [(position.x, position.y) for position in b.positions]
+    assert places[0x8000] == (40 - 100 * 0x8000, 90) && places[0x8001] == (0, 0)
+}
+
+test "marks are put on the first of several glyphs" {
+    // 1 becomes 2 and 3, of which only 2 has points. 3 alone keeps marks off.
+    let several = MadeLookup { lookup_type: 2, subtable: table_of_lists([1], ["2 2 3"]) }
+    let font = font_with_lookups([several], [letter_lookup()], made_classes(LETTERS_AND_MARKS))?
+    assert placed(font, [1, 5]) == "100:0:0 100:0:0 100:-150:-25"
+    assert placed(font, [2, 3, 5]) == "100:0:0 100:0:0 100:0:0"
+}
+
+test "marks are put on their letter of a ligature" {
+    // The ligature 7 has a point for each class on each letter, but for one.
+    let letters = with_parts("2 @0 @1 @2 0", ["1 10 50", "1 11 51", "1 60 70"])
+    let parts: [str; 4] = ["1 2 4 5", "1 1 7", mark_points(), set_of([letters])]
+    let marks = MadeLookup { lookup_type: 5, subtable: with_parts("1 @0 @1 2 @2 @3", parts) }
+    let pair = ligature_lookup([(1, "7 2 2")])
+    let font = font_with_lookups([pair], [marks], made_classes(LETTERS_AND_MARKS))?
+    assert placed(font, [1, 4, 5, 2, 4]) == "100:0:0 100:-100:50 100:-209:46 100:-250:70"
+    // Without a letter of its own a mark goes on the last one.
+    assert placed(font, [7, 4, 5]) == "100:0:0 100:-50:70 100:0:0"
+}
+
+test "marks are put on other marks" {
+    // 5 goes on 4, but not if they are on different letters of a ligature.
+    let anchors = with_parts("1 @0", ["1 30 40"])
+    let parts: [str; 4] = ["1 1 5", "1 1 4", with_parts("1 0 @0", ["1 1 2"]), anchors]
+    // The lookup passes over letters, but not for this.
+    let subtable = with_parts("1 @0 @1 1 @2 @3", parts)
+    let marks = MadeLookup { lookup_type: 6, flags: 2, subtable }
+    let pair = ligature_lookup([(1, "7 2 2")])
+    let font = font_with_lookups([pair], [letter_lookup(), marks], made_classes(LETTERS_AND_MARKS))?
+    assert placed(font, [3, 4, 5]) == "100:0:0 100:0:0 100:-71:38"
+    assert placed(font, [1, 4, 5]) == "100:0:0 100:-60:90 100:-131:128"
+    assert placed(font, [4, 3, 5]) == "100:0:0 100:0:0 100:0:0"
+    assert placed(font, [1, 4, 5, 2]) == "100:0:0 100:0:0 100:-71:38"
+    assert placed(font, [1, 4, 2, 5]) == "100:0:0 100:0:0 100:0:0"
+}
+
+test "a font puts letters and marks in their places" {
+    provide { std.sys.SystemFs } {
+        let serif = built_in_font("whole/NotoSerif-Regular")?
+        assert shaped(serif, "Latn", "", "AVA") == "36:0:625:0:0 57:1:595:0:0 36:2:705:0:0"
+        assert shaped(serif, "Latn", "kern=0", "AVA") == "36:0:705:0:0 57:1:675:0:0 36:2:705:0:0"
+        // On a letter of a ligature, on the second of two letters that make
+        // one, and below and above a letter.
+        assert shaped(serif, "Latn", "", "f\u{301}fi") == "2146:0:1002:0:0 2893:0:0:-481:239"
+        assert shaped(serif, "Latn", "", "IJ\u{301}") == "44:0:367:0:0 45:1:357:0:0 2893:1:0:70:178"
+        assert shaped(serif, "Latn", "", "x\u{323}\u{301}")
+            == "91:0:578:0:0 2924:0:0:10:0 2893:0:0:-44:0"
+    }
+}

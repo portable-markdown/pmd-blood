@@ -41,6 +41,13 @@ priv struct LookupState {
     places: Vec<i64> = []
     /// The glyphs of the text.
     glyphs: GlyphNote = GlyphNote {}
+    /// The place of the next glyph, if there is one, as soon as a subtable for
+    /// pairs has looked for it.
+    second: Option<Option<u64>> = .None
+    /// The glyph that the last mark was put on, and up to where the search for
+    /// it has come.
+    base: Option<u64> = .None
+    searched_to: u64 = 0
 }
 
 /// Lookups can use others. This is how deep that goes.
@@ -64,6 +71,8 @@ priv fn apply_lookups(mut b: ShapeBuffer, font: Font, lookups: [PlanLookup], is_
         state.passes_joiners = planned.passes_joiners
         state.is_random = planned.is_random
         state.flags = lookup.flags
+        state.base = .None
+        state.searched_to = 0
         if !count_work(mut b, b.info.len() / 16) { return }
         if lookup.is_reversed {
             go_backward(source, mut b, mut state, lookup)
@@ -141,6 +150,7 @@ priv fn apply_at_glyph(
     lookup: Lookup,
 ) -> bool {
     let glyph = b.info[b.idx].glyph
+    state.second = .None
     for i in lookup.first.to_u64()..lookup.end.to_u64() {
         let subtable: view Subtable = source.layout.subtables[i]
         if !may_have_glyph(subtable.note, glyph) { continue }
@@ -168,13 +178,20 @@ priv fn apply_subtable(
         .Alternate => replace_by_alternate(source, mut b, mut state, at, index)
         .Ligature => replace_by_ligature(source, mut b, mut state, at, index)
         .ReverseChain => replace_between(source, mut b, mut state, at, index)
+        .AdjustAll => adjust_all(source, mut b, at)
+        .AdjustEach => adjust_each(source, mut b, at, index)
+        .PairList => adjust_listed_pair(source, mut b, mut state, at, index)
+        .PairClasses => adjust_pair_of_classes(source, mut b, mut state, at)
+        .Cursive => join_letters(source, mut b, state, subtable, index)
+        .MarkToBase => put_mark_on_letter(source, mut b, mut state, at, index)
+        .MarkToLigature => put_mark_on_ligature(source, mut b, mut state, at, index)
+        .MarkToMark => put_mark_on_mark(source, mut b, mut state, at, index)
         .ContextGlyphs => apply_context_of_glyphs(source, mut b, mut state, at, index, false)
         .ContextClasses => apply_context_of_classes(source, mut b, mut state, at, false)
         .ContextCoverages => apply_context_of_coverages(source, mut b, mut state, at, false)
         .ChainGlyphs => apply_context_of_glyphs(source, mut b, mut state, at, index, true)
         .ChainClasses => apply_context_of_classes(source, mut b, mut state, at, true)
         .ChainCoverages => apply_context_of_coverages(source, mut b, mut state, at, true)
-        _ => false
     }
 }
 
@@ -189,8 +206,10 @@ priv fn place_in_list(table: [u8], from: u64, list: u64, index: u64) -> Option<u
 /// What the numbers in a rule tell about the glyphs that it is for.
 @derive(Copy, Eq, Show)
 priv enum RowKind {
-    /// There are no numbers, and every glyph fits that the lookup sees.
+    /// There are no numbers, and every glyph fits that the lookup sees, or only
+    /// those that it never passes over.
     Any
+    Seen
     /// Each is a glyph, or the class of glyphs, or gives a coverage.
     Glyphs
     Classes
@@ -213,7 +232,7 @@ priv struct GlyphRow {
 priv fn fits_glyph(table: [u8], row: GlyphRow, i: u64, glyph: u32) -> bool {
     let at = row.at + 2 * i
     match row.kind {
-        .Any => true
+        .Any | .Seen => true
         .Glyphs => std.bytes.load_u16_be(table, at) == glyph
         .Classes => std.bytes.load_u16_be(table, at) == class_of_glyph(table, row.classes, glyph)
         .Coverages => covers(table, coverage_of_offset(table, row.from, at, 2), glyph)
@@ -264,8 +283,9 @@ priv fn search_at(
     if passing is .Always { return .GoesOn }
     // The features of the glyphs around do not matter.
     let mask = if is_around { std.u32.MAX } else { state.mask }
-    if info.mask & mask != 0 && fits_glyph(source.table, row, i, info.glyph) { return .Found }
-    if passing is .Never { .Ends } else { .GoesOn }
+    let fits = info.mask & mask != 0 && fits_glyph(source.table, row, i, info.glyph)
+    if passing is .Never { return if fits { .Found } else { .Ends } }
+    if fits && row.kind != .Seen { .Found } else { .GoesOn }
 }
 
 /// The place of the next glyph after `from` that the number `i` of the row is
