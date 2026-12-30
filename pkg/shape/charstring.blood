@@ -1,0 +1,680 @@
+/// Runs the programs that draw the glyphs of the table `CFF `, which are
+/// called Type 2 charstrings. A program is a row of numbers and operators, and
+/// an operator works with the numbers before it.
+namespace pmd.shape
+
+/// How deep programs may call each other.
+priv const MAX_PROGRAM_DEPTH: u64 = 10
+
+/// How many numbers and operators a glyph may take. Without a limit a small
+/// font could ask for work without an end.
+priv const MAX_PROGRAM_STEPS: u64 = 1_000_000
+
+/// How far the program of a glyph has come.
+priv struct ProgramRun {
+    stack: CffStack
+    /// Which number of the stack the running operator takes next.
+    next: u64 = 0
+    /// Where the last step ended, in 65536ths.
+    x: i32 = 0
+    y: i32 = 0
+    has_moved: bool = false
+    /// Whether moves leave their numbers on the stack for two curves to come.
+    is_gathering: bool = false
+    /// Whether the program is that of an accent or of the glyph under it.
+    is_part: bool = false
+    /// How many hints the program gave.
+    hints: u64 = 0
+    steps: u64 = 0
+    /// Numbers that the program puts away and takes back.
+    kept: [i32; 32] = [0; 32]
+    /// Programs that can be called, beside those of all glyphs.
+    subrs: CffIndex
+    pen: ProgramPen
+}
+
+/// Draws a glyph. If its program makes no sense, what it drew before that
+/// stays.
+priv fn program_outline(data: [u8], glyphs: ProgramGlyphs, glyph: u32) -> str {
+    let cff = data[glyphs.table.start..glyphs.table.end]
+    let .Some(font) = font_of_glyph(cff, glyphs, glyph.to_u64()) else { return "" }
+    let .Some(program) = cff_entry(cff, glyphs.programs, glyph.to_u64()) else { return "" }
+    let run = ProgramRun {
+        stack: CffStack.default(),
+        subrs: font.subrs,
+        pen: ProgramPen {
+            path: std.text.Builder.new(),
+            matrix: font.matrix,
+            scale: font.scale,
+        },
+    }
+    if run_glyph(cff, glyphs, program, mut run).is_some() { end_contour(mut run.pen) }
+    run.pen.path.finish()
+}
+
+/// Runs the program of a glyph, or gives `None` where it makes no sense.
+priv fn run_glyph(
+    cff: [u8],
+    glyphs: ProgramGlyphs,
+    program: TableRange,
+    mut run: ProgramRun,
+) -> Option<()> {
+    // A program that just stops ends the glyph too.
+    if run_program(cff, glyphs, program, 0, mut run)? { return .Some(()) }
+    end_glyph(cff, glyphs, 0, mut run)
+}
+
+/// Runs a program, and says if it ended the glyph.
+priv fn run_program(
+    cff: [u8],
+    glyphs: ProgramGlyphs,
+    program: TableRange,
+    depth: u64,
+    mut run: ProgramRun,
+) -> Option<bool> {
+    if depth > MAX_PROGRAM_DEPTH { return .None }
+    let bytes = cff[program.start..program.end]
+    let at: u64 = 0
+    while at < bytes.len() {
+        run.steps += 1
+        if run.steps > MAX_PROGRAM_STEPS { return .None }
+        let first = bytes[at]
+        at += 1
+        if first >= 32 || first == 28 {
+            push_cff_number(mut run.stack, program_number(bytes, mut at, first)?)?
+            continue
+        }
+        match first {
+            // `callsubr` and `callgsubr`
+            10 | 29 => {
+                let list = if first == 10 { run.subrs } else { glyphs.shared }
+                let called = called_program(cff, list, pop_cff_whole(mut run.stack)?)?
+                run_program(cff, glyphs, called, depth + 1, mut run)?
+            }
+            // `return`
+            11 => return .Some(false)
+            // `endchar`
+            14 => {
+                end_glyph(cff, glyphs, depth, mut run)?
+                return .Some(true)
+            }
+            // `hintmask` and `cntrmask`, with a bit for each hint behind them.
+            19 | 20 => {
+                run.hints += run.stack.len / 2
+                at += (run.hints + 7) / 8
+                if at > bytes.len() { return .None }
+                clear_numbers(mut run)
+            }
+            12 => {
+                // The operator has a second byte.
+                if at == bytes.len() {
+                    clear_numbers(mut run)
+                    break
+                }
+                let second = bytes[at]
+                at += 1
+                if second == 6 {
+                    // `seac`
+                    draw_accented(cff, glyphs, depth, true, mut run)?
+                } else {
+                    run_long_operator(second, mut run)?
+                }
+            }
+            _ => run_operator(first, mut run)?
+        }
+    }
+    .Some(false)
+}
+
+/// Reads the rest of the number that starts with the byte `first`. Moves `at`
+/// behind it.
+@inline
+priv fn program_number(bytes: [u8], mut at: u64, first: u8) -> Option<CffNumber> {
+    if first < 255 { return .Some(CffNumber { bits: read_whole_number(bytes, mut at, first)? }) }
+    at += 4
+    if at > bytes.len() { return .None }
+    .Some(CffNumber { bits: std.bytes.load_i32_be(bytes, at - 4), is_fixed: true })
+}
+
+/// The program that has this number in a list of programs. The first ones have
+/// numbers below zero, so that more of them have a short one.
+priv fn called_program(cff: [u8], list: CffIndex, number: i32) -> Option<TableRange> {
+    let below: i64 = if list.count < 1240 { 107 } else if list.count < 33900 { 1131 } else { 32768 }
+    let i = number.to_i64() + below
+    if i < 0 { .None } else { cff_entry(cff, list, i.to_u64()) }
+}
+
+/// Ends a glyph. If numbers are left on the stack, they ask for an accent.
+priv fn end_glyph(
+    cff: [u8],
+    glyphs: ProgramGlyphs,
+    depth: u64,
+    mut run: ProgramRun,
+) -> Option<()> {
+    if run.stack.len < 2 { return .Some(()) }
+    draw_accented(cff, glyphs, depth, false, mut run)
+}
+
+/// Draws an accent and the glyph under it. The stack has the place of the
+/// accent, then the character under it, and then the accent itself.
+priv fn draw_accented(
+    cff: [u8],
+    glyphs: ProgramGlyphs,
+    depth: u64,
+    is_accent_last: bool,
+    mut run: ProgramRun,
+) -> Option<()> {
+    if run.is_part { return .None }
+    let accent = standard_program(cff, glyphs, pop_cff_whole(mut run.stack)?)?
+    let base = standard_program(cff, glyphs, pop_cff_whole(mut run.stack)?)?
+    let y = pop_cff_fixed(mut run.stack)
+    let x = pop_cff_fixed(mut run.stack)
+    let start_x = run.x
+    let start_y = run.y
+    run.is_part = true
+    if is_accent_last {
+        run_part(cff, glyphs, base, depth, 0, 0, mut run)?
+        run_part(cff, glyphs, accent, depth, x, y, mut run)?
+    } else {
+        run_part(cff, glyphs, accent, depth, x, y, mut run)?
+        run_part(cff, glyphs, base, depth, start_x, start_y, mut run)?
+    }
+    run.is_part = false
+    .Some(())
+}
+
+/// Runs the program of a glyph that is part of another one, from the point
+/// (x, y) on.
+priv fn run_part(
+    cff: [u8],
+    glyphs: ProgramGlyphs,
+    program: TableRange,
+    depth: u64,
+    x: i32,
+    y: i32,
+    mut run: ProgramRun,
+) -> Option<()> {
+    clear_numbers(mut run)
+    run.hints = 0
+    run.x = x
+    run.y = y
+    run_program(cff, glyphs, program, depth + 1, mut run)?
+    .Some(())
+}
+
+priv fn clear_numbers(mut run: ProgramRun) {
+    run.stack.len = 0
+    run.next = 0
+}
+
+/// Takes the next number of an operator. Of an operator with too few numbers
+/// it is one that is no longer on the stack.
+@inline
+priv fn next_number(mut run: ProgramRun) -> i32 {
+    run.next += 1
+    cff_fixed_at(run.stack, run.next - 1)
+}
+
+/// Takes the next number of an operator, or zero if there are no more.
+priv fn next_number_or_zero(mut run: ProgramRun) -> i32 {
+    let number = next_number(mut run)
+    if run.next > run.stack.len { 0 } else { number }
+}
+
+/// Runs an operator of one byte that needs nothing but the stack.
+priv fn run_operator(operator: u8, mut run: ProgramRun) -> Option<()> {
+    match operator {
+        // `hstem`, `vstem`, `hstemhm` and `vstemhm`
+        1 | 3 | 18 | 23 => run.hints += run.stack.len / 2
+        // `rmoveto`
+        21 => {
+            if run.is_gathering { return .Some(()) }
+            let y = pop_cff_fixed(mut run.stack)
+            let x = pop_cff_fixed(mut run.stack)
+            draw_move(mut run, x, y)
+        }
+        // `hmoveto` and `vmoveto`
+        22 | 4 => {
+            if run.is_gathering {
+                push_cff_number(mut run.stack, CffNumber {})?
+                return if operator == 4 { swap_cff_numbers(mut run.stack) } else { .Some(()) }
+            }
+            let way = pop_cff_fixed(mut run.stack)
+            if operator == 22 { draw_move(mut run, way, 0) } else { draw_move(mut run, 0, way) }
+        }
+        // `rlineto`
+        5 => while run.next < run.stack.len { draw_next_line(mut run) }
+        // `hlineto` and `vlineto`, whose lines take turns.
+        6 | 7 => {
+            let is_flat = operator == 6
+            while run.next < run.stack.len {
+                let way = next_number(mut run)
+                if is_flat { draw_line(mut run, way, 0) } else { draw_line(mut run, 0, way) }
+                is_flat = !is_flat
+            }
+        }
+        // `rrcurveto`
+        8 => draw_next_curves(mut run)
+        // `rcurveline`
+        24 => {
+            draw_next_curves(mut run)
+            draw_next_line(mut run)
+        }
+        // `rlinecurve`
+        25 => {
+            while run.next + 6 < run.stack.len { draw_next_line(mut run) }
+            draw_next_curves(mut run)
+        }
+        // `hhcurveto` and `vvcurveto`: the curves start and end in the same
+        // direction, but for the first one.
+        27 | 26 => {
+            let end = turning_curves(mut run)
+            while run.next < end {
+                let aside: i32 = 0
+                if (end - run.next) % 2 == 1 { aside = next_number(mut run) }
+                let (start, x, y, stop) = next_four(mut run)
+                if operator == 27 {
+                    draw_curve(mut run, [start, aside, x, y, stop, 0])
+                } else {
+                    draw_curve(mut run, [aside, start, x, y, 0, stop])
+                }
+            }
+        }
+        // `hvcurveto` and `vhcurveto`: the curves end across the direction in
+        // which they start, but for the last one.
+        31 | 30 => {
+            let is_flat = operator == 31
+            let end = turning_curves(mut run)
+            while run.next < end {
+                let has_aside = end - run.next == 5
+                let (start, x, y, stop) = next_four(mut run)
+                let aside: i32 = 0
+                if has_aside { aside = next_number(mut run) }
+                if is_flat {
+                    draw_curve(mut run, [start, 0, x, y, aside, stop])
+                } else {
+                    draw_curve(mut run, [0, start, x, y, stop, aside])
+                }
+                is_flat = !is_flat
+            }
+        }
+        // `hsbw` is an operator of Type 1.
+        13 => return .Some(())
+        // Only a font with variations can have `vsindex` and `blend`.
+        15 | 16 => return .None
+        // There is no other operator of one byte.
+        _ => {}
+    }
+    clear_numbers(mut run)
+    .Some(())
+}
+
+/// Leaves out numbers that curves of four or five do not need, and says where
+/// the others end.
+priv fn turning_curves(mut run: ProgramRun) -> u64 {
+    run.next = run.stack.len & 2
+    run.stack.len - run.next
+}
+
+priv fn next_four(mut run: ProgramRun) -> (i32, i32, i32, i32) {
+    let a = next_number(mut run)
+    let b = next_number(mut run)
+    let c = next_number(mut run)
+    let d = next_number(mut run)
+    (a, b, c, d)
+}
+
+/// Runs an operator of two bytes that needs nothing but the stack. `operator`
+/// is the second byte.
+priv fn run_long_operator(operator: u8, mut run: ProgramRun) -> Option<()> {
+    match operator {
+        // `hflex`
+        34 => {
+            let (x1, x2, up, x3) = next_four(mut run)
+            draw_curve(mut run, [x1, 0, x2, up, x3, 0])
+            let x4 = next_number(mut run)
+            let x5 = next_number(mut run)
+            let x6 = next_number(mut run)
+            draw_curve(mut run, [x4, 0, x5, up.wrapping_neg(), x6, 0])
+        }
+        // `flex`
+        35 => {
+            draw_next_curve(mut run)
+            draw_next_curve(mut run)
+        }
+        // `hflex1`
+        36 => {
+            let start_y = run.y
+            let (x1, y1, x2, y2) = next_four(mut run)
+            let x3 = next_number(mut run)
+            draw_curve(mut run, [x1, y1, x2, y2, x3, 0])
+            let (x4, x5, y5, x6) = next_four(mut run)
+            let back = start_y.wrapping_sub(run.y.wrapping_add(y5))
+            draw_curve(mut run, [x4, 0, x5, y5, x6, back])
+        }
+        // `flex1`
+        37 => {
+            let start_x = run.x
+            let start_y = run.y
+            draw_next_curve(mut run)
+            let (x4, y4, x5, y5) = next_four(mut run)
+            let last = next_number(mut run)
+            // The curves end as high or as far to the right as they started,
+            // where they moved less until then.
+            let back_x = start_x.wrapping_sub(run.x.wrapping_add(x4).wrapping_add(x5))
+            let back_y = start_y.wrapping_sub(run.y.wrapping_add(y4).wrapping_add(y5))
+            if fixed_abs(back_x) > fixed_abs(back_y) {
+                draw_curve(mut run, [x4, y4, x5, y5, last, back_y])
+            } else {
+                draw_curve(mut run, [x4, y4, x5, y5, back_x, last])
+            }
+        }
+        // `callothersubr`
+        16 => return call_interpreter(mut run)
+        // `dotsection`, `sbw`, `pop` and `setcurrentpoint` are of Type 1.
+        0 | 7 | 17 | 33 => return .Some(())
+        _ => if is_calculation(operator) {
+            return calculate(operator, mut run.stack, mut run.kept)
+        }
+    }
+    clear_numbers(mut run)
+    .Some(())
+}
+
+/// Whether an operator of two bytes only works on the stack.
+priv fn is_calculation(operator: u8) -> bool {
+    match operator {
+        3 | 4 | 5 | 9 | 10 | 11 | 12 | 14 | 15 | 18 | 20 | 21 | 22 | 24 => true
+        26 | 27 | 28 | 29 | 30 => true
+        _ => false
+    }
+}
+
+/// Runs an operator that works out a number and puts it on the stack.
+priv fn calculate(operator: u8, mut stack: CffStack, mut kept: [i32]) -> Option<()> {
+    match operator {
+        // `exch`
+        28 => return swap_cff_numbers(mut stack)
+        // `roll`
+        30 => {
+            let shift = pop_cff_whole(mut stack)?
+            let count = pop_cff_whole(mut stack)?
+            return roll_cff_numbers(mut stack, count, shift)
+        }
+        // `put` and `get`, which do nothing where there is no place.
+        20 => {
+            let i = pop_cff_whole(mut stack)?.to_u64()
+            let number = pop_cff_fixed(mut stack)
+            if i < kept.len() { kept[i] = number }
+            return .Some(())
+        }
+        21 => {
+            let i = pop_cff_whole(mut stack)?.to_u64()
+            return if i < kept.len() { push_cff_fixed(mut stack, kept[i]) } else { .Some(()) }
+        }
+        // `index`
+        29 => {
+            let i = std.num.max(pop_cff_whole(mut stack)?, 0).to_u64()
+            if stack.len == 0 { return .Some(()) }
+            let from_top = std.num.min(i, stack.len - 1)
+            return push_cff_fixed(mut stack, cff_fixed_at(stack, stack.len - 1 - from_top))
+        }
+        _ => {}
+    }
+    let last = pop_cff_fixed(mut stack)
+    match operator {
+        // `not`
+        5 => push_cff_answer(mut stack, last == 0)
+        // `abs` and `neg`. The smallest number has no opposite.
+        9 | 14 if last == std.i32.MIN => push_cff_fixed(mut stack, std.i32.MAX)
+        9 => push_cff_fixed(mut stack, last.abs())
+        14 => push_cff_fixed(mut stack, -last)
+        // `drop`
+        18 => .Some(())
+        // `sqrt`
+        26 => push_cff_fixed(mut stack, fixed_sqrt(last))
+        // `dup`
+        27 => {
+            push_cff_fixed(mut stack, last)?
+            push_cff_fixed(mut stack, last)
+        }
+        // `ifelse`
+        22 => {
+            let limit = pop_cff_fixed(mut stack)
+            let other = pop_cff_fixed(mut stack)
+            let first = pop_cff_fixed(mut stack)
+            push_cff_fixed(mut stack, if limit <= last { first } else { other })
+        }
+        _ => {
+            let first = pop_cff_fixed(mut stack)
+            match operator {
+                // `and`, `or` and `eq`
+                3 => push_cff_answer(mut stack, first != 0 && last != 0)
+                4 => push_cff_answer(mut stack, first != 0 || last != 0)
+                15 => push_cff_answer(mut stack, first == last)
+                // `add`, `sub`, `div` and `mul`
+                10 => push_cff_fixed(mut stack, first.wrapping_add(last))
+                11 => push_cff_fixed(mut stack, first.wrapping_sub(last))
+                12 => push_cff_fixed(mut stack, fixed_div(first, last))
+                _ => push_cff_fixed(mut stack, fixed_mul(first, last))
+            }
+        }
+    }
+}
+
+/// Runs `callothersubr`, which is of Type 1 too. It asks the program that
+/// reads the font for one of a few known services.
+priv fn call_interpreter(mut run: ProgramRun) -> Option<()> {
+    let service = pop_cff_whole(mut run.stack)?
+    let count = pop_cff_whole(mut run.stack)?.to_u64()
+    match service {
+        // Moves gather the points of two curves, and then the curves are drawn.
+        1 if count == 0 => {
+            run.is_gathering = true
+            return .Some(())
+        }
+        0 if count == 3 => {
+            run.is_gathering = false
+            return draw_gathered(mut run)
+        }
+        // More hints.
+        12 | 13 => {
+            clear_numbers(mut run)
+            return .Some(())
+        }
+        // Calculations with two numbers, and the choice of one of them.
+        20 if count == 2 => return calculate(10, mut run.stack, mut run.kept)
+        21 if count == 2 => return calculate(11, mut run.stack, mut run.kept)
+        22 if count == 2 => return calculate(24, mut run.stack, mut run.kept)
+        23 if count == 2 => {
+            let divisor = pop_cff_fixed(mut run.stack)
+            if divisor == 0 { return .None }
+            let number = pop_cff_fixed(mut run.stack)
+            return push_cff_fixed(mut run.stack, fixed_div(number, divisor))
+        }
+        27 if count == 4 => return calculate(22, mut run.stack, mut run.kept)
+        14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 27 => return .None
+        _ => {}
+    }
+    run.stack.len = run.stack.len.saturating_sub(count)
+    .Some(())
+}
+
+/// Draws two curves through the points that moves gathered. Of the numbers
+/// behind these points, the last two are where the pen is then.
+priv fn draw_gathered(mut run: ProgramRun) -> Option<()> {
+    let ways: [i32; 17] = [0; 17]
+    for i in 0..17 { ways[16 - i] = pop_cff_fixed(mut run.stack) }
+    // The first point is where the others count from.
+    ways[2] = ways[2].wrapping_add(ways[0])
+    ways[3] = ways[3].wrapping_add(ways[1])
+    for start in [2u64, 8] {
+        clear_numbers(mut run)
+        for i in 0..6 { push_cff_fixed(mut run.stack, ways[start + i])? }
+        draw_next_curve(mut run)
+    }
+    clear_numbers(mut run)
+    push_cff_fixed(mut run.stack, ways[15])?
+    push_cff_fixed(mut run.stack, ways[16])
+}
+
+/// Starts a contour (x, y) from where the last step ended.
+priv fn draw_move(mut run: ProgramRun, x: i32, y: i32) {
+    run.x = run.x.wrapping_add(x)
+    run.y = run.y.wrapping_add(y)
+    run.has_moved = true
+    end_contour(mut run.pen)
+    pen_to(mut run.pen, run.x, run.y)
+}
+
+/// Starts a contour for the first step of a program that did not move before.
+priv fn start_contour(mut run: ProgramRun) {
+    if run.has_moved { return }
+    run.has_moved = true
+    pen_to(mut run.pen, 0, 0)
+}
+
+priv fn draw_line(mut run: ProgramRun, x: i32, y: i32) {
+    start_contour(mut run)
+    run.x = run.x.wrapping_add(x)
+    run.y = run.y.wrapping_add(y)
+    line_to(mut run.pen, run.x, run.y)
+}
+
+priv fn draw_next_line(mut run: ProgramRun) {
+    let x = next_number_or_zero(mut run)
+    let y = next_number_or_zero(mut run)
+    draw_line(mut run, x, y)
+}
+
+/// Draws a curve. `ways` has the way to each of its points from the last one.
+priv fn draw_curve(mut run: ProgramRun, ways: [i32; 6]) {
+    start_contour(mut run)
+    let points: [i32; 6] = [0; 6]
+    for i in [0u64, 2, 4] {
+        run.x = run.x.wrapping_add(ways[i])
+        run.y = run.y.wrapping_add(ways[i + 1])
+        points[i] = run.x
+        points[i + 1] = run.y
+    }
+    curve_to(mut run.pen, points)
+}
+
+priv fn draw_next_curve(mut run: ProgramRun) {
+    let ways: [i32; 6] = [0; 6]
+    for i in 0..6 { ways[i] = next_number(mut run) }
+    draw_curve(mut run, ways)
+}
+
+/// Draws curves as long as there are numbers for a whole one.
+priv fn draw_next_curves(mut run: ProgramRun) {
+    while run.next + 6 <= run.stack.len { draw_next_curve(mut run) }
+}
+
+/// Writes what a program draws. Each step waits for the next one, because some
+/// steps show nothing: a move before another one, and a line without a length.
+priv struct ProgramPen {
+    path: std.text.Builder
+    /// What makes font units of the program's units, as in [[ProgramFont]].
+    matrix: Option<[i32; 6]>
+    scale: Option<i32>
+    waiting: PenStep = .Nothing
+    /// Where the contour started.
+    start_x: i32 = 0
+    start_y: i32 = 0
+    is_open: bool = false
+}
+
+/// A step to a point in font units, which count 65536ths.
+@derive(Copy)
+priv enum PenStep {
+    Nothing
+    Move(i32, i32)
+    Line(i32, i32)
+    /// Both points that pull the curve, and then the one where it ends.
+    Curve([i32; 6])
+}
+
+priv fn pen_to(mut pen: ProgramPen, x: i32, y: i32) {
+    let (to_x, to_y) = font_units(pen, x, y)
+    pen.waiting = .Move(to_x, to_y)
+}
+
+priv fn line_to(mut pen: ProgramPen, x: i32, y: i32) {
+    let (to_x, to_y) = font_units(pen, x, y)
+    let is_there = match pen.waiting {
+        .Nothing => false
+        .Move(at_x, at_y) | .Line(at_x, at_y) => at_x == to_x && at_y == to_y
+        .Curve(points) => points[4] == to_x && points[5] == to_y
+    }
+    if is_there { return }
+    write_step(mut pen, false)
+    pen.waiting = .Line(to_x, to_y)
+}
+
+priv fn curve_to(mut pen: ProgramPen, points: [i32; 6]) {
+    let ends: [i32; 6] = [0; 6]
+    for i in [0u64, 2, 4] {
+        let (x, y) = font_units(pen, points[i], points[i + 1])
+        ends[i] = x
+        ends[i + 1] = y
+    }
+    write_step(mut pen, false)
+    pen.waiting = .Curve(ends)
+}
+
+priv fn end_contour(mut pen: ProgramPen) {
+    write_step(mut pen, true)
+    if !pen.is_open { return }
+    push_path_command(mut pen.path, "Z")
+    pen.is_open = false
+}
+
+/// Writes the step that waits. The last one of a contour is left out if it is
+/// a line to the start, which the end of the contour draws.
+priv fn write_step(mut pen: ProgramPen, is_last: bool) {
+    let step = pen.waiting
+    pen.waiting = .Nothing
+    match step {
+        .Nothing => {}
+        .Move(x, y) => if !is_last {
+            push_path_command(mut pen.path, "M")
+            push_fixed_point(mut pen.path, x, y)
+            pen.start_x = x
+            pen.start_y = y
+            pen.is_open = true
+        }
+        .Line(x, y) => if !is_last || pen.start_x != x || pen.start_y != y {
+            push_path_command(mut pen.path, "L")
+            push_fixed_point(mut pen.path, x, y)
+        }
+        .Curve(points) => {
+            push_path_command(mut pen.path, "C")
+            push_fixed_point(mut pen.path, points[0], points[1])
+            pen.path.push_str(" ")
+            push_fixed_point(mut pen.path, points[2], points[3])
+            pen.path.push_str(" ")
+            push_fixed_point(mut pen.path, points[4], points[5])
+        }
+    }
+}
+
+priv fn push_fixed_point(mut path: std.text.Builder, x: i32, y: i32) {
+    push_path_point(mut path, x.to_f32() / 65536.0, y.to_f32() / 65536.0)
+}
+
+/// The point (x, y) of a program in font units.
+priv fn font_units(pen: ProgramPen, x: i32, y: i32) -> (i32, i32) {
+    // Programs draw in whole units. FreeType makes them in these two steps.
+    let right = fixed_mul(x, 0x400) >> 10
+    let up = fixed_mul(y, 0x400) >> 10
+    if pen.matrix is .Some(by) {
+        let drawn = right
+        right = fixed_mul(by[0], drawn).wrapping_add(fixed_mul(by[2], up)).wrapping_add(by[4])
+        up = fixed_mul(by[1], drawn).wrapping_add(fixed_mul(by[3], up)).wrapping_add(by[5])
+    }
+    if pen.scale is .Some(scale) {
+        return (fixed_mul(right, scale) << 10, fixed_mul(up, scale) << 10)
+    }
+    (right << 16, up << 16)
+}

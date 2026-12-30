@@ -21,28 +21,31 @@ test "a glyph that shows nothing has no outline" {
     assert (Font.read(made_font([])).get()?).outline(0) == ""
 }
 
-/// How a path writes a number that counts 65536ths.
+/// How a path writes a number that counts 64ths.
 priv fn path_number(count: i32) -> str {
     let path = std.text.Builder.new()
-    push_path_number(mut path, count.to_f32() / 65536.0)
+    push_path_number(mut path, count.to_f32() / 64.0)
     path.finish()
 }
 
 test "a number of a path has as few digits as it needs" {
-    let whole: i32 = 65536
     assert path_number(0) == "0"
-    assert path_number(whole) == "1"
-    assert path_number(-20 * whole) == "-20"
-    assert path_number(whole / 2) == "0.5"
-    assert path_number(-whole / 64) == "-0.015625"
+    assert path_number(64) == "1"
+    assert path_number(-20 * 64) == "-20"
+    assert path_number(32) == "0.5"
+    assert path_number(-1) == "-0.015625"
     // An `f32` has about seven digits.
-    assert path_number(100 * whole + 1) == "100.000015"
-    assert path_number(30000 * whole + 1) == "30000"
-    assert path_number(std.i32.MIN) == "-32768"
+    assert path_number(1000 * 64 + 1) == "1000.0156"
+    assert path_number(-10000 * 64 - 5) == "-10000.078"
+    assert path_number(std.i32.MIN) == "-33554432"
 }
 
-test "a small number of a path has no exponent" {
-    assert path_number(1) == "0.000015258789"
-    assert path_number(-3) == "-0.000045776367"
-    assert path_number(7) == "0.00010681152"
+test "between two numbers of a path the larger one is taken" {
+    // 224.765625, 133.328125 and 411.109375 are as far from both.
+    assert path_number(14385) == "224.76563"
+    assert path_number(-8533) == "-133.32813"
+    assert path_number(26311) == "411.10938"
+    // Here the smaller one is nearer: 1000.015625 and 2048.046875.
+    assert path_number(64001) == "1000.0156"
+    assert path_number(131075) == "2048.0469"
 }

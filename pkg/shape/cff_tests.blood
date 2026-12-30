@@ -1,0 +1,248 @@
+namespace pmd.shape
+
+/// What a made font has in its table `CFF `. Programs are written out as
+/// [[made_program]] takes them, and DICTs as [[made_dict]] does.
+priv struct MadePrograms {
+    glyphs: Vec<str>
+    /// Programs that only these glyphs can call, and those that all can.
+    subrs: Vec<str> = []
+    shared: Vec<str> = []
+    /// Entries of the first DICT beside the usual ones.
+    top: str = ""
+    /// The names of the glyphs. They are at byte 1000 of the table.
+    names: Vec<u8> = []
+    units_per_em: u32 = 1000
+}
+
+/// The tables of a font with these programs.
+priv fn program_tables(made: MadePrograms) -> Vec<MadeTable> {
+    // What the DICTs name comes in this order: the names, the programs of the
+    // glyphs, the DICT that belongs to them, and the programs they can call.
+    let rest = made.names.clone()
+    let programs = 1000 + rest.len()
+    rest.append_copy(cff_list([made_program(p) for p in made.glyphs]))
+    let private = 1000 + rest.len()
+    rest.append_copy(made_dict("6 Subrs"))
+    rest.append_copy(cff_list([made_program(p) for p in made.subrs]))
+    let top = made_dict("${made.top} $programs CharStrings 6 $private Private")
+    let cff = made_cff(top, [made_program(p) for p in made.shared], rest)
+    tables_around(cff, made.glyphs.len(), made.units_per_em)
+}
+
+/// The tables of a font with this table `CFF `.
+priv fn tables_around(cff: Vec<u8>, glyphs: u64, units_per_em: u32) -> Vec<MadeTable> {
+    let head = std.bytes.Bytes.zeroed(54)
+    head.put_u16_be(18, units_per_em.to_u16())
+    [
+        MadeTable { name: "CFF ", bytes: cff.clone() },
+        MadeTable { name: "head", bytes: head.into_vec() },
+        MadeTable { name: "maxp", bytes: table_words([0, 0x5000, glyphs.to_u32()]) },
+    ]
+}
+
+/// A table `CFF ` with this first DICT, these programs for all glyphs, and
+/// `rest` from byte 1000 on.
+priv fn made_cff(top: Vec<u8>, shared: [Vec<u8>], rest: Vec<u8>) -> Vec<u8> {
+    // The version, the length of this header, and no names.
+    let cff: Vec<u8> = [1, 0, 4, 1, 0, 0]
+    cff.append_copy(cff_list([top.clone()]))
+    cff.append_copy([0, 0])
+    cff.append_copy(cff_list(shared))
+    while cff.len() < 1000 { cff.push(0) }
+    cff.append_copy(rest)
+    cff
+}
+
+/// A list of byte strings.
+priv fn cff_list(items: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(items.len().to_u16())
+    if items.len() == 0 { return out.into_vec() }
+    out.push_byte(2)
+    let place: u64 = 1
+    out.push_u16_be(1)
+    for item in items {
+        place += item.len()
+        out.push_u16_be(place.to_u16())
+    }
+    for item in items { out.push_bytes(item) }
+    out.into_vec()
+}
+
+/// The outline of the first glyph of a font with these programs.
+priv fn drawn_with(made: MadePrograms) -> str fails { std.NotFound } {
+    (Font.read(made_font(program_tables(made))).get()?).outline(0)
+}
+
+/// What a program draws in a font with these entries in its first DICT.
+priv fn drawn_by(top: str, units_per_em: u32, program: str) -> str fails { std.NotFound } {
+    drawn_with(MadePrograms { glyphs: [program.clone()], top: top.clone(), units_per_em })?
+}
+
+test "a font may draw in units of its own" {
+    let line = "10 20 rmoveto 100 hlineto 200 vlineto endchar"
+    assert drawn_by("", 2048, line)? == "M10,20 L110,20 L110,220 Z"
+    assert drawn_by(THOUSANDTH, 1000, line)? == "M10,20 L110,20 L110,220 Z"
+    let larger = "M20.484375,40.953125 L225.28125,40.953125 L225.28125,450.5625 Z"
+    assert drawn_by(THOUSANDTH, 2048, line)? == larger
+    let half = "0.00048828125 0 0 0.00048828125 0 0 FontMatrix"
+    assert drawn_by(half, 2048, line)? == "M10,20 L110,20 L110,220 Z"
+    assert drawn_by(half, 1024, line)? == "M5,10 L55,10 L55,110 Z"
+}
+
+test "a matrix can turn and move glyphs" {
+    let line = "10 20 rmoveto 100 hlineto 200 vlineto endchar"
+    let slanted = "0.001 0 0.0002 0.001 0.05 -0.007 FontMatrix"
+    assert drawn_by(slanted, 1000, line)? == "M63,13 L163,13 L203,213 Z"
+    let turned = "0 0.001 -0.001 0 0 0 FontMatrix"
+    assert drawn_by(turned, 1000, line)? == "M-20,10 L-20,110 L-220,110 Z"
+    // A flat matrix is left out.
+    assert drawn_by("0.001 0 0 0 0 0 FontMatrix", 1000, line)? == "M10,20 L110,20 L110,220 Z"
+}
+
+/// The outlines of the four glyphs of a font that is made of two others.
+/// `matrix` is for all of its glyphs, and `second_matrix` for those of the
+/// second font. The glyphs have the same program, which calls one of the font
+/// that they belong to.
+priv fn drawn_of_two(
+    choice: [u8],
+    matrix: str,
+    second_matrix: str,
+) -> Vec<str> fails { std.NotFound } {
+    let subrs = made_dict("6 Subrs")
+    let rest = choice.to_vec()
+    let programs = 1000 + rest.len()
+    rest.append_copy(cff_list([made_program("-107 callsubr endchar") for _ in 0..4]))
+    let first = 1000 + rest.len()
+    rest.append_copy(subrs)
+    rest.append_copy(cff_list([made_program("100 hlineto 100 vlineto")]))
+    let second = 1000 + rest.len()
+    rest.append_copy(subrs)
+    rest.append_copy(cff_list([made_program("200 vlineto 200 hlineto")]))
+    let fonts = 1000 + rest.len()
+    rest.append_copy(cff_list([
+        made_dict("6 $first Private"),
+        made_dict("$second_matrix 6 $second Private"),
+    ]))
+    let place = "$programs CharStrings $fonts FDArray 1000 FDSelect"
+    let cff = made_cff(made_dict("391 392 0 ROS $matrix $place"), [], rest)
+    let font = Font.read(made_font(tables_around(cff, 4, 1000))).get()?
+    [font.outline(i) for i in 0u32..4]
+}
+
+priv const THOUSANDTH: str = "0.001 0 0 0.001 0 0 FontMatrix"
+priv const OF_FIRST: str = "M0,0 L100,0 L100,100 Z"
+priv const OF_SECOND: str = "M0,0 L0,200 L200,200 Z"
+
+test "a font can be made of others" {
+    // A byte for each glyph.
+    let mixed = [OF_FIRST, OF_SECOND, OF_SECOND, OF_FIRST]
+    assert drawn_of_two([0, 0, 1, 1, 0], "", "")? == mixed
+    // Ranges of glyphs, which have places of two or of four bytes.
+    let narrow: Vec<u8> = [3, 0, 3, 0, 0, 0, 0, 1, 1, 0, 3, 0, 0, 4]
+    assert drawn_of_two(narrow, "", "")? == mixed
+    let wide = std.bytes.Bytes.from_vec([4])
+    wide.push_u32_be(2)
+    for (glyph, font) in [(0u32, 1u16), (3, 0)] {
+        wide.push_u32_be(glyph)
+        wide.push_u16_be(font)
+    }
+    wide.push_u32_be(4)
+    let mixed = [OF_SECOND, OF_SECOND, OF_SECOND, OF_FIRST]
+    assert drawn_of_two(wide.into_vec(), "", "")? == mixed
+}
+
+test "a glyph of no font has no outline" {
+    // Glyphs before the first range and after the last one, and one of a font
+    // that is not there.
+    let ranges: Vec<u8> = [3, 0, 2, 0, 1, 0, 0, 2, 2, 0, 3]
+    assert drawn_of_two(ranges, "", "")? == ["", OF_FIRST, "", ""]
+    // If nothing that is known says so, all glyphs are of the first font.
+    assert drawn_of_two([7, 0, 0], "", "")? == [OF_FIRST, OF_FIRST, OF_FIRST, OF_FIRST]
+}
+
+/// What the second one of two fonts draws with these matrices.
+priv fn drawn_of_second(matrix: str, second_matrix: str) -> str fails { std.NotFound } {
+    drawn_of_two([0, 1, 1, 1, 1], matrix, second_matrix)?[0].clone()
+}
+
+test "the matrix of a font goes through that of all fonts" {
+    let twice = "2 0 0 2 0 0 FontMatrix"
+    let thousandths = "0.002 0 0 0.002 0 0 FontMatrix"
+    assert drawn_of_second(THOUSANDTH, "")? == OF_SECOND
+    assert drawn_of_second("", thousandths)? == "M0,0 L0,400 L400,400 Z"
+    assert drawn_of_second(THOUSANDTH, twice)? == "M0,0 L0,400 L400,400 Z"
+    // Two matrices that both say what a unit is make a very small glyph.
+    let small = "M0,0 L0,0.40625 L0.40625,0.40625 Z"
+    assert drawn_of_second(THOUSANDTH, thousandths)? == small
+}
+
+/// What the program for an A with an accent draws in a font with these names,
+/// where the letter is glyph 1 and the accent is glyph 2.
+priv fn accented_with(names: [u8], top: str) -> str fails { std.NotFound } {
+    drawn_with(MadePrograms {
+        glyphs: ["10 20 65 194 endchar", LETTER, ACCENT],
+        top: top.clone(),
+        names: names.to_vec(),
+    })?
+}
+
+test "the parts of an accented glyph go by their names" {
+    let both = "M10,22 L13,22 L13,25 Z M1,0 L6,0 L6,5 Z"
+    // The name of each glyph, or ranges with one or two bytes for their length.
+    assert accented_with([0, 0, 34, 0, 125], "1000 charset")? == both
+    assert accented_with([1, 0, 34, 0, 0, 125, 0], "1000 charset")? == both
+    assert accented_with([2, 0, 34, 0, 0, 0, 125, 0, 0], "1000 charset")? == both
+    // The letter has another name.
+    assert accented_with([0, 0, 35, 0, 125], "1000 charset")? == ""
+    // Without a list the glyphs have the usual names, from the space on.
+    assert accented_with([], "")? == ""
+}
+
+test "a list has places of one to four bytes" {
+    let cff: Vec<u8> = [0, 2, 1, 1, 2, 4, 9, 8, 7]
+    let list = cff_index(cff, 0).get()?
+    assert cff_entry(cff, list, 0) == .Some(TableRange { start: 6, end: 7 })
+    assert cff_entry(cff, list, 1) == .Some(TableRange { start: 7, end: 9 })
+    assert cff_entry(cff, list, 2) == .None
+    assert cff_index_end(cff, list) == .Some(9)
+    let cff: Vec<u8> = [0, 0, 1, 4, 0, 0, 0, 1, 0, 0, 0, 3, 9, 8]
+    assert cff_entry(cff, cff_index(cff, 1).get()?, 0) == .Some(TableRange { start: 12, end: 14 })
+    let cff: Vec<u8> = [0, 1, 3, 0, 0, 1, 0, 0, 1]
+    assert cff_entry(cff, cff_index(cff, 0).get()?, 0) == .Some(TableRange { start: 9, end: 9 })
+}
+
+test "a string that is not in the table is not found" {
+    // It ends before its start, beyond the table, or its place is zero.
+    for places in [[3u8, 2], [1, 9], [0, 2]] {
+        let cff: Vec<u8> = [0, 1, 1, places[0], places[1], 9, 9]
+        assert cff_entry(cff, cff_index(cff, 0).get()?, 0) == .None
+    }
+    // The places are too wide, or not all there.
+    assert cff_entry([0, 1, 5, 1, 2, 9], cff_index([0, 1, 5, 1, 2, 9], 0).get()?, 0) == .None
+    assert cff_entry([0, 9, 1, 1, 2, 9], cff_index([0, 9, 1, 1, 2, 9], 0).get()?, 0) == .None
+}
+
+test "an empty list has only its count" {
+    let list = cff_index([0, 0, 7], 0).get()?
+    assert list.count == 0
+    assert cff_index_end([0, 0, 7], list) == .Some(2)
+    // At the end of the table there may be nothing behind it.
+    assert cff_index([0, 0], 0).is_none()
+    assert last_cff_index([0, 0], 0).is_some()
+    assert last_cff_index([0, 1], 0).is_none()
+}
+
+test "a font with a broken table has no outlines" {
+    let good = program_tables(MadePrograms { glyphs: ["5 hlineto 5 vlineto endchar"] })
+    let cff = good[0].bytes.clone()
+    assert (Font.read(made_font(tables_around(cff, 1, 1000))).get()?).outline(0) != ""
+    // Another version, and tables without their end.
+    let other = cff.clone()
+    other[0] = 2
+    assert (Font.read(made_font(tables_around(other, 1, 1000))).get()?).outline(0) == ""
+    for len in [0u64, 3, 20, 1001] {
+        let short = cff[..len].to_vec()
+        assert (Font.read(made_font(tables_around(short, 1, 1000))).get()?).outline(0) == ""
+    }
+}

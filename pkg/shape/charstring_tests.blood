@@ -1,0 +1,374 @@
+namespace pmd.shape
+
+/// The bytes of a program that is written out, as in `1 2 rmoveto`. A number
+/// with a point counts 65536ths, and `#` stands before other bytes.
+priv fn made_program(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for word in std.text.split_whitespace(text) {
+        let operator = program_operator(word)
+        if operator >= 256 {
+            out.push_u16_be(operator.to_u16())
+        } else if operator > 0 {
+            out.push_byte(operator.to_u8())
+        } else if word.byte(0) == '#' {
+            out.push_byte((std.num.parse_u64_radix(word[1..], 16) ?? 0).to_u8())
+        } else if (try std.num.parse_i32(word)).ok() is .Some(number) {
+            out.push_byte(28)
+            out.push_u16_be(number.to_u16())
+        } else {
+            out.push_byte(255)
+            out.push_u32_be(((std.num.parse_f64(word) ?? 0.0) * 65536.0).to_i64().to_u32())
+        }
+    }
+    out.into_vec()
+}
+
+priv fn program_operator(name: str) -> u32 {
+    match name {
+        "hstem" => 1
+        "vstem" => 3
+        "vmoveto" => 4
+        "rlineto" => 5
+        "hlineto" => 6
+        "vlineto" => 7
+        "rrcurveto" => 8
+        "callsubr" => 10
+        "return" => 11
+        "hsbw" => 13
+        "endchar" => 14
+        "vsindex" => 15
+        "hstemhm" => 18
+        "hintmask" => 19
+        "cntrmask" => 20
+        "rmoveto" => 21
+        "hmoveto" => 22
+        "vstemhm" => 23
+        "rcurveline" => 24
+        "rlinecurve" => 25
+        "vvcurveto" => 26
+        "hhcurveto" => 27
+        "callgsubr" => 29
+        "vhcurveto" => 30
+        "hvcurveto" => 31
+        "dotsection" => 0x0c00
+        "and" => 0x0c03
+        "or" => 0x0c04
+        "not" => 0x0c05
+        "seac" => 0x0c06
+        "abs" => 0x0c09
+        "add" => 0x0c0a
+        "sub" => 0x0c0b
+        "div" => 0x0c0c
+        "neg" => 0x0c0e
+        "eq" => 0x0c0f
+        "callothersubr" => 0x0c10
+        "drop" => 0x0c12
+        "put" => 0x0c14
+        "get" => 0x0c15
+        "ifelse" => 0x0c16
+        "mul" => 0x0c18
+        "sqrt" => 0x0c1a
+        "dup" => 0x0c1b
+        "exch" => 0x0c1c
+        "index" => 0x0c1d
+        "roll" => 0x0c1e
+        "hflex" => 0x0c22
+        "flex" => 0x0c23
+        "hflex1" => 0x0c24
+        "flex1" => 0x0c25
+        _ => 0
+    }
+}
+
+/// What a program draws that calls no others.
+priv fn drawn(program: str) -> str fails { std.NotFound } {
+    drawn_with(MadePrograms { glyphs: [program.clone()] })?
+}
+
+test "a program moves and draws lines" {
+    let path = drawn("10 20 rmoveto 30 40 rlineto -5 6 7 8 rlineto endchar")?
+    assert path == "M10,20 L40,60 L35,66 L42,74 Z"
+    // These lines go to the right and up in turns.
+    assert drawn("10 hmoveto 20 30 40 hlineto endchar")? == "M10,0 L30,0 L30,30 L70,30 Z"
+    assert drawn("10 vmoveto 20 30 40 vlineto endchar")? == "M0,10 L0,30 L30,30 L30,70 Z"
+}
+
+test "each move starts a contour" {
+    let path = drawn("1 2 rmoveto 5 5 rlineto 1 hmoveto 6 5 rlineto endchar")?
+    assert path == "M1,2 L6,7 Z M7,7 L13,12 Z"
+}
+
+test "a program that does not move starts at zero" {
+    assert drawn("5 hlineto 5 vlineto endchar")? == "M0,0 L5,0 L5,5 Z"
+}
+
+test "a step that shows nothing is left out" {
+    assert drawn("endchar")? == ""
+    assert drawn("5 hmoveto endchar")? == ""
+    assert drawn("1 1 rmoveto 2 2 rmoveto 5 hlineto 0 0 rlineto endchar")? == "M3,3 L8,3 Z"
+    // The end of a contour draws the line to its start.
+    assert drawn("5 hlineto 5 vlineto -5 -5 rlineto endchar")? == "M0,0 L5,0 L5,5 Z"
+}
+
+test "a program draws curves" {
+    assert drawn("1 2 3 4 5 6 rrcurveto endchar")? == "M0,0 C1,2 4,6 9,12 Z"
+    let path = drawn("1 2 3 4 5 6 7 8 rcurveline endchar")?
+    assert path == "M0,0 C1,2 4,6 9,12 L16,20 Z"
+    let path = drawn("7 8 1 2 3 4 5 6 rlinecurve endchar")?
+    assert path == "M0,0 L7,8 C8,10 11,14 16,20 Z"
+}
+
+test "curves that start and end in the same direction" {
+    assert drawn("10 20 30 40 hhcurveto endchar")? == "M0,0 C10,0 30,30 70,30 Z"
+    assert drawn("10 20 30 40 vvcurveto endchar")? == "M0,0 C0,10 20,40 20,80 Z"
+    // The first number moves the start aside.
+    assert drawn("5 10 20 30 40 hhcurveto endchar")? == "M0,0 C10,5 30,35 70,35 Z"
+    assert drawn("5 10 20 30 40 vvcurveto endchar")? == "M0,0 C5,10 25,40 25,80 Z"
+}
+
+test "curves that end across the direction of their start" {
+    assert drawn("10 20 30 40 hvcurveto endchar")? == "M0,0 C10,0 30,30 30,70 Z"
+    assert drawn("10 20 30 40 vhcurveto endchar")? == "M0,0 C0,10 20,40 60,40 Z"
+    // The last number moves the end aside.
+    assert drawn("10 20 30 40 5 hvcurveto endchar")? == "M0,0 C10,0 30,30 35,70 Z"
+    let path = drawn("10 20 30 40 1 2 3 4 5 vhcurveto endchar")?
+    assert path == "M0,0 C0,10 20,40 60,40 C61,40 63,43 68,47 Z"
+}
+
+test "two flat curves are one operator" {
+    let path = drawn("10 10 5 10 11 12 13 hflex endchar")?
+    assert path == "M0,0 C10,0 20,5 30,5 C41,5 53,0 66,0 Z"
+    let path = drawn("1 2 3 4 5 6 7 8 9 10 11 12 50 flex endchar")?
+    assert path == "M0,0 C1,2 4,6 9,12 C16,20 25,30 36,42 Z"
+    let path = drawn("1 2 3 4 5 6 7 8 9 hflex1 endchar")?
+    assert path == "M0,0 C1,2 4,6 9,6 C15,6 22,14 31,0 Z"
+}
+
+test "two flat curves end where they went less" {
+    let path = drawn("10 1 10 2 10 0 10 0 10 2 9 flex1 endchar")?
+    assert path == "M0,0 C10,1 20,3 30,3 C40,3 50,5 59,0 Z"
+    let path = drawn("1 10 2 10 0 10 0 10 2 10 9 flex1 endchar")?
+    assert path == "M0,0 C1,10 3,20 3,30 C3,40 5,50 0,59 Z"
+    let path = drawn("1 1 1 1 1 1 1 1 1 1 9 flex1 endchar")?
+    assert path == "M0,0 C1,1 2,2 3,3 C4,4 5,5 0,14 Z"
+}
+
+test "hints and widths do not show" {
+    assert drawn("500 1 2 rmoveto 5 hlineto endchar")? == "M1,2 L6,2 Z"
+    assert drawn("500 0 10 hstem 7 vmoveto 5 hlineto endchar")? == "M0,7 L5,7 Z"
+    assert drawn("5 hlineto 500 endchar")? == "M0,0 L5,0 Z"
+}
+
+test "a mask has a bit for each hint" {
+    // The numbers before a mask are hints too. Behind it, #06 would be a line.
+    let path = drawn("0 1 hstemhm 2 3 vstemhm 4 5 hintmask #06 5 hlineto endchar")?
+    assert path == "M0,0 L5,0 Z"
+    let nine = "0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1"
+    assert drawn("$nine cntrmask #06 #06 5 hlineto endchar")? == "M0,0 L5,0 Z"
+    let eight = "0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1"
+    assert drawn("$eight hstemhm hintmask #06 5 hlineto cntrmask #06 endchar")? == "M0,0 L5,0 Z"
+}
+
+test "a program can call others" {
+    let made = MadePrograms {
+        glyphs: ["-107 callsubr -106 callgsubr 9 hlineto endchar"],
+        subrs: ["1 2 rmoveto -107 callgsubr 3 hlineto"],
+        shared: ["4 vlineto return 5 vlineto", "6 7 rlineto"],
+    }
+    assert drawn_with(made)? == "M1,2 L1,6 L4,6 L10,13 L19,13 Z"
+    // The end of the glyph ends the program that has it, and no other.
+    let made = MadePrograms {
+        glyphs: ["-107 callsubr 9 hlineto endchar 9 vlineto"],
+        subrs: ["4 vlineto endchar 4 vlineto"],
+    }
+    assert drawn_with(made)? == "M0,0 L0,4 L9,4 Z"
+}
+
+/// What the first one of `count` programs draws if it has this number.
+priv fn first_called(count: u64, number: i32) -> str fails { std.NotFound } {
+    let subrs: Vec<str> = ["return" for _ in 0..count]
+    subrs[0] = "9 hlineto"
+    drawn_with(MadePrograms { glyphs: ["$number callsubr endchar"], subrs })?
+}
+
+test "of more programs the first one has a lower number" {
+    assert first_called(1239, -107)? == "M0,0 L9,0 Z"
+    assert first_called(1240, -107)? == ""
+    assert first_called(1240, -1131)? == "M0,0 L9,0 Z"
+}
+
+/// What a glyph draws whose last line is `depth` programs away.
+priv fn drawn_deep(depth: u64) -> str fails { std.NotFound } {
+    let shared: Vec<str> = ["${i.to_i64() - 106} callgsubr" for i in 0..depth]
+    shared[depth - 1] = "9 hlineto"
+    let program: str = "1 vlineto 1 hlineto -107 callgsubr endchar"
+    drawn_with(MadePrograms { glyphs: [program], shared })?
+}
+
+test "programs call each other ten times deep" {
+    assert drawn_deep(10)? == "M0,0 L0,1 L1,1 L10,1 Z"
+    // What was drawn before that stays, but for the last step.
+    assert drawn_deep(11)? == "M0,0 L0,1"
+}
+
+/// What a glyph draws that calls programs in `rounds` rounds of ten.
+priv fn drawn_long(rounds: u64) -> str fails { std.NotFound } {
+    let shared: Vec<str> = []
+    for i in 0..rounds {
+        let call = "${i.to_i64() - 106} callgsubr "
+        shared.push("$call$call$call$call$call$call$call$call$call$call")
+    }
+    shared.push("return")
+    let program: str = "1 vlineto 1 hlineto -107 callgsubr endchar"
+    drawn_with(MadePrograms { glyphs: [program], shared })?
+}
+
+test "a glyph takes no more than a million steps" {
+    assert drawn_long(5)? == "M0,0 L0,1 L1,1 Z"
+    assert drawn_long(6)? == "M0,0 L0,1"
+}
+
+/// The length of a line that a program works out.
+priv fn worked_out(program: str) -> str fails { std.NotFound } {
+    let path = drawn("5 vlineto $program 1000 add hlineto endchar")?
+    let start = "M0,0 L0,5 L".len()
+    if path.len() < start { return path }
+    let end = path.len() - ",5 Z".len()
+    "${(std.num.parse_i64(path[start..end]) ?? 0) - 1000}"
+}
+
+test "a program calculates" {
+    assert worked_out("7 3 add")? == "10"
+    assert worked_out("7 3 sub")? == "4"
+    assert worked_out("7 3 mul")? == "21"
+    assert worked_out("7 2 div 100 mul")? == "350"
+    assert worked_out("7 neg")? == "-7"
+    assert worked_out("-7 abs")? == "7"
+    assert worked_out("2 sqrt 100 mul")? == "141"
+    // The opposite of the smallest number is almost 32768.
+    assert worked_out("-32768 neg 32000 sub")? == "768"
+    assert worked_out("-32768 abs 32000 sub")? == "768"
+}
+
+test "a program compares numbers" {
+    assert worked_out("1 0 and")? == "0"
+    assert worked_out("1 2 and")? == "1"
+    assert worked_out("1 0 or")? == "1"
+    assert worked_out("0 not")? == "1"
+    assert worked_out("7 not")? == "0"
+    assert worked_out("7 7 eq")? == "1"
+    assert worked_out("5 6 1 2 ifelse")? == "5"
+    assert worked_out("5 6 2 2 ifelse")? == "5"
+    assert worked_out("5 6 3 2 ifelse")? == "6"
+}
+
+test "a program moves numbers around" {
+    assert worked_out("7 3 drop")? == "7"
+    assert worked_out("7 dup mul")? == "49"
+    assert worked_out("7 3 exch sub")? == "-4"
+    assert worked_out("7 3 1 index sub exch drop")? == "-4"
+    // Below the first number there is nothing, and above the last one either.
+    assert worked_out("7 3 9 index exch drop exch drop")? == "7"
+    assert worked_out("7 3 -9 index exch drop exch drop")? == "3"
+    assert worked_out("1 2 3 3 1 roll sub sub")? == "4"
+    assert worked_out("7 31 put 1 31 get add")? == "8"
+    // There are 32 places for numbers.
+    assert worked_out("7 32 put 1 32 get")? == "1"
+}
+
+test "what makes no sense ends the outline" {
+    let start = "5 hlineto 5 vlineto"
+    for wrong in [
+        // There is no program with this number, and a number has no parts.
+        "9 callsubr",
+        "0.5 callsubr",
+        // The mask or the number is not whole.
+        "0 1 hintmask",
+        "#1c #01",
+        "#ff #01 #02",
+        "3 1 roll",
+        "1 exch",
+        // Only fonts with variations have this one.
+        "1 vsindex",
+    ] {
+        assert drawn("$start $wrong")? == "M0,0 L5,0"
+    }
+    // An operator that is not known does nothing.
+    assert drawn("$start 1 #09 1 #0c #80 1 hlineto")? == "M0,0 L5,0 L5,5 L6,5 Z"
+    // Half of an operator ends the program.
+    assert drawn("$start 1 2 3 4 #0c")? == "M0,0 L5,0 L5,5 Z"
+}
+
+test "an operator without enough numbers finds those from before" {
+    let path = drawn("1 2 3 4 5 6 rlineto 9 hflex endchar")?
+    assert path == "M0,0 L1,2 L4,6 L9,12 C18,12 20,15 24,15 C29,15 35,12 35,12 Z"
+    // A line does not.
+    assert drawn("1 2 3 4 5 rlineto endchar")? == "M0,0 L1,2 L4,6 L9,6 Z"
+}
+
+priv const LETTER: str = "1 hmoveto 5 hlineto 5 vlineto endchar"
+priv const ACCENT: str = "2 vmoveto 3 hlineto 3 vlineto endchar"
+
+/// What a program draws in a font with these glyphs for the letter A and for
+/// an acute accent.
+priv fn drawn_from(program: str, letter: str, accent: str) -> str fails { std.NotFound } {
+    drawn_with(MadePrograms {
+        glyphs: [program.clone(), letter.clone(), accent.clone()],
+        top: "1000 charset",
+        names: [0, 0, 34, 0, 125],
+    })?
+}
+
+priv fn drawn_on_letter(program: str) -> str fails { std.NotFound } {
+    drawn_from(program, LETTER, ACCENT)?
+}
+
+test "a glyph can be an accent on another one" {
+    let accent = "M10,22 L13,22 L13,25 Z"
+    let letter = "M1,0 L6,0 L6,5 Z"
+    assert drawn_on_letter("10 20 65 194 endchar")? == "$accent $letter"
+    assert drawn_on_letter("500 10 20 65 194 endchar")? == "$accent $letter"
+    assert drawn_on_letter("10 20 65 194")? == "$accent $letter"
+    assert drawn_on_letter("10 20 65 194 seac endchar")? == "$letter $accent"
+    // There is no glyph for this character.
+    assert drawn_on_letter("10 20 66 194 endchar")? == ""
+}
+
+test "a letter under an accent has no accent" {
+    let program = "10 20 65 194 endchar"
+    assert drawn_from(program, program, ACCENT)? == "M10,22 L13,22"
+}
+
+test "an accent that does not move starts at zero" {
+    let path = drawn_from("10 20 65 194 endchar", LETTER, "3 hlineto 3 vlineto endchar")?
+    assert path == "M0,0 L13,20 L13,23 Z M1,0 L6,0 L6,5 Z"
+}
+
+test "programs of Type 1 gather the points of two curves" {
+    let points = "1 1 rmoveto 1 2 rmoveto 3 4 rmoveto 5 6 rmoveto 6 hmoveto 5 vmoveto 4 3 rmoveto"
+    let path = drawn("0 1 callothersubr $points 50 30 31 3 0 callothersubr rlineto endchar")?
+    assert path == "M0,0 C2,3 5,7 10,13 C16,13 16,18 20,21 L50,52 Z"
+}
+
+test "programs of Type 1 can ask for a calculation" {
+    assert worked_out("7 3 2 20 callothersubr")? == "10"
+    assert worked_out("7 3 2 21 callothersubr")? == "4"
+    assert worked_out("7 3 2 22 callothersubr")? == "21"
+    assert worked_out("7 2 2 23 callothersubr")? == "3"
+    assert worked_out("5 6 1 2 4 27 callothersubr")? == "5"
+    // Hints and what is not known take their numbers away.
+    assert worked_out("7 1 2 3 3 99 callothersubr")? == "7"
+    assert worked_out("7 1 2 3 0 12 callothersubr 8")? == "8"
+    // Nothing can be divided by zero, and this service takes two numbers.
+    let start = "5 hlineto 5 vlineto"
+    assert drawn("$start 7 0 2 23 callothersubr")? == "M0,0 L5,0"
+    assert drawn("$start 7 0 3 20 callothersubr")? == "M0,0 L5,0"
+}
+
+test "points are at whole units" {
+    let path = drawn("0.5 0.99 rmoveto 1.75 hlineto -1 vlineto -9.5 hlineto endchar")?
+    assert path == "M0,0 L2,0 L2,-1 L-8,-1 Z"
+    // The parts of the steps still add up, and almost a unit is one.
+    let path = drawn("0.6 hlineto 0.6 hlineto 0.7999 hlineto 5 vlineto endchar")?
+    assert path == "M0,0 L1,0 L2,0 L2,5 Z"
+}

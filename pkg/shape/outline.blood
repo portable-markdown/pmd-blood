@@ -10,6 +10,7 @@ pub fn Font.outline(font: Font, glyph: u32) -> str {
         match font.outlines.source {
             .Nothing => {}
             .Points(glyphs) => draw_point_glyph(mut path, font.data, glyphs, glyph)
+            .Programs(glyphs) => path.push_str(program_outline(font.data, glyphs, glyph))
         }
     }
     path.finish()
@@ -27,14 +28,19 @@ priv enum OutlineSource {
     Nothing
     /// Points that curves go through, in the table `glyf`.
     Points(PointGlyphs)
+    /// Programs that draw, in the table `CFF `.
+    Programs(ProgramGlyphs)
 }
 
 priv fn outlines_of_tables(font: Font) -> Outlines {
     let count = glyph_count(font)
-    match point_glyphs(font, count) {
-        .Some(glyphs) => Outlines { count, source: .Points(glyphs) }
-        .None => Outlines { count, source: .Nothing }
+    if point_glyphs(font, count) is .Some(glyphs) {
+        return Outlines { count, source: .Points(glyphs) }
     }
+    if font_programs(font) is .Some(glyphs) {
+        return Outlines { count, source: .Programs(glyphs) }
+    }
+    Outlines { count, source: .Nothing }
 }
 
 /// How many glyphs the font says it has.
@@ -62,22 +68,24 @@ priv fn push_path_point(mut path: std.text.Builder, x: f32, y: f32) {
 }
 
 /// Writes a number of a path with as few digits as tell it from its
-/// neighbors, and without an exponent.
+/// neighbors.
 priv fn push_path_number(mut path: std.text.Builder, x: f32) {
     let whole = x.to_i64()
     if whole.to_f32() == x {
         path.push_i64(whole)
         return
     }
-    let text = "$x"
-    // The smallest numbers here are 65536ths, so there is no other exponent.
-    let .Ok(digits) = try text.strip_suffix("e-5") else {
-        path.push_str(text)
+    // Paths count 64ths, and an `f64` shows all the digits of those. They end
+    // in a 5. If the short text lacks nothing but this 5, the text with a last
+    // digit that is one larger is as near, and paths have that one. The digit
+    // is no 9: of two such texts the short one is the even one.
+    let short = "$x"
+    let exact = "${x.to_f64()}"
+    if exact.len() == short.len() + 1 && std.text.starts_with(exact, short) {
+        let last = short.len() - 1
+        path.push_str(short[0..last])
+        path.push_byte(short.byte(last) + 1)
         return
     }
-    path.push_str(if x < 0.0 { "-0.0000" } else { "0.0000" })
-    for i in 0..digits.len() {
-        let digit = digits.byte(i)
-        if digit >= '0' && digit <= '9' { path.push_byte(digit) }
-    }
+    path.push_str(short)
 }
