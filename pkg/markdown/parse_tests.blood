@@ -85,6 +85,24 @@ test "issue 305" { check_reads_with_extensions("_6**6*_*") }
 
 test "another emphasis panic" { check_reads_with_extensions("*__#_#__*") }
 
+test "a text can end in the middle of anything" {
+    for text in [
+        "<a", "a <b", "a <b/", "a <b c='d", "a <b c=\"d", "a </", "a <!", "a <!B c", "a <!-- b", "a <?", "a <? b", "a <![CDATA[ b",
+        "<ab:c", "<a@b", "&", "&copy", "&#", "&#35", "&#x", "&#x1", "`a", "a_", "~~a", "\\", "a\\", "![", "![a]", "[a", "[a\\",
+        "[a](", "[a](b", "[a](<b", "[a](b 'c", "[a](b \"c\\", "[a]:", "[a]: <b\\", "[a]: b \"", "[a]: b '\\", "[^a", "[^a]", "1",
+    ] {
+        // What has no end is text.
+        assert events_in_short(text, ALL_OPTIONS) == "<p>$text</p>"
+        assert events_in_short("> $text", ALL_OPTIONS) == "<quote><p>$text</p></quote>"
+        assert events_in_short("|a|\n|-|\n|$text", ALL_OPTIONS).contains("<row><cell>$text</cell></row>")
+    }
+    // These start a block, which ends with the text.
+    for text in ["<div", "<pre", "</div", "<!--", "<?a", "<!A", "<![CDATA["] {
+        assert events_in_short(text, ALL_OPTIONS) == "<html>{$text}</html>"
+        assert events_in_short("> $text", ALL_OPTIONS) == "<quote><html>{$text}</html></quote>"
+    }
+}
+
 test "offset iter" {
     assert event_ranges(parse("*hello* world", Options {})) == "0..13 0..7 1..6 0..7 7..13 0..13"
 }

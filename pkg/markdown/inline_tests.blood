@@ -24,6 +24,10 @@ test "runs of emphasis" {
         ("*a_ b* c_", "<p><em>a_ b</em> c_</p>")
         ("a*\"b\"*", "<p>a*\"b\"*</p>")
         ("*。a*b", "<p><em>。a</em>b</p>")
+        ("a_~_", "<p>a_~_</p>")
+        ("_~_", "<p><em>~</em></p>")
+        ("|a|\n|-|\n|b *|", "<table None><head><cell>a</cell></head><row><cell>b *</cell></row></table>")
+        ("|a|\n|-|\n|*b*\\|_c_|", "<table None><head><cell>a</cell></head><row><cell><em>b</em>|<em>c</em></cell></row></table>")
     ])
 }
 
@@ -32,6 +36,8 @@ test "strikethrough" {
         ("~a~ ~~b~~ ~~~c~~~", "<p><del>a</del> <del>b</del> ~~~c~~~</p>")
         ("~a~~ ~~b~", "<p>~a~~ ~~b~</p>")
         ("a~b~ ~~c *d~~ e*", "<p>a~b~ <del>c *d</del> e*</p>")
+        ("ẞ~b a~b~", "<p>ẞ~b a~b~</p>")
+        ("|a|\n|-|\n|b ~|", "<table None><head><cell>a</cell></head><row><cell>b ~</cell></row></table>")
     ])
     assert events_in_short("~~a~~", Options {}) == "<p>~~a~~</p>"
 }
@@ -56,6 +62,9 @@ test "links and images" {
         ("![a [b](c)](d)", "<p><img Inline 'd' ''>a <a Inline 'c' ''>b</a></img></p>")
         ("*[a*](b)", "<p>*<a Inline 'b' ''>a*</a></p>")
         ("<http://a.b/?c> <d@e.f> <g>", "<p><a Autolink 'http://a.b/?c' ''>http://a.b/?c</a> <a Email 'd@e.f' ''>d@e.f</a> {<g>}</p>")
+        ("[a](b \"\\c\\\"\")", "<p><a Inline 'b' '\\c\"'>a</a></p>")
+        ("[a](<\\\nb>)", "<p>[a](<<br>b>)</p>")
+        ("|a|\n|-|\n|[b](c 'd\\|e')|", "<table None><head><cell>a</cell></head><row><cell><a Inline 'c' 'd|e'>b</a></cell></row></table>")
     ])
 }
 
@@ -68,6 +77,8 @@ test "links with a label" {
         ("[a][b][c]\n\n[b]: d\n[c]: e", "<p><a Reference 'd' ''>a</a><a Shortcut 'e' ''>c</a></p>")
         ("> [a\n> b]\n\n[A B]: c", "<quote><p><a Shortcut 'c' ''>a|b</a></p></quote>")
         ("[a]\\[] [b]\\[a]\n\n[a]: c", "<p><a Collapsed 'c' ''>a</a> <a Reference 'c' ''>b</a></p>")
+        ("[😀]\n\n[😀]: a", "<p><a Shortcut 'a' ''>😀</a></p>")
+        ("[\\ẞ\ra", "<p>[\\ẞ|a</p>")
     ])
 }
 
@@ -111,6 +122,7 @@ test "html in a line" {
         ("a <!-- b -- c --> <!--> <!---> -->", "<p>a {<!-- b -- c -->} {<!-->} {<!--->} --></p>")
         ("a <?b?> <!C d> <![CDATA[ e ]]>", "<p>a {<?b?>} {<!C d>} {<![CDATA[ e ]]>}</p>")
         ("a\n<b>", "<p>a|{<b>}</p>")
+        ("ẞ<?> <?b>?>", "<p>ẞ{<?> <?b>?>}</p>")
     ])
 }
 
