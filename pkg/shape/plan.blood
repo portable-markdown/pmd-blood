@@ -43,6 +43,7 @@ priv struct ShapePlan {
     uses_apple_glyphs: bool = false
     /// Which tables move the glyphs.
     uses_gpos: bool = false
+    uses_apple_kerning: bool = false
     uses_plain_kerning: bool = false
     /// Whether marks take no room.
     zeroes_marks: bool = false
@@ -336,13 +337,22 @@ priv fn first_bit_of(requests: [FeatureRequest], tag: [u8]) -> u32 {
 /// Decides which steps are needed besides the lookups. A font can say the same
 /// in several tables, and then only one of them is used.
 priv fn choose_steps(mut plan: ShapePlan, font: Font, is_korean: bool, requests: [FeatureRequest]) {
-    plan.uses_gpos = font.shaping.gpos.end != 0
+    let has_gsub = !plan.uses_apple_glyphs && font.shaping.gsub.end != 0
+    let has_gpos = font.shaping.gpos.end != 0
+    plan.uses_gpos = has_gpos
+    if has_apple_kerning(font) && !(has_gsub && has_gpos) {
+        plan.uses_apple_kerning = true
+        plan.uses_gpos = false
+    }
     let kern = request_for(requests, b"kern")
     let is_kerned = plan.uses_gpos && kern.mask != 0 && kern.listed[1] != NOT_LISTED
-    plan.uses_plain_kerning = !is_kerned && has_plain_kerning(font)
+    if !is_kerned && has_apple_kerning(font) { plan.uses_apple_kerning = true }
+    if !is_kerned && !plan.uses_apple_kerning && has_plain_kerning(font) { plan.uses_plain_kerning = true }
     // The parts of Korean syllables that take no room are not marks.
-    plan.zeroes_marks = !is_korean && (!plan.uses_plain_kerning || !has_kerning_machine(font))
-    let is_unplaced = !plan.uses_gpos && (!plan.uses_plain_kerning || !has_cross_kerning(font))
+    plan.zeroes_marks = !is_korean && (!plan.uses_apple_kerning || plan.uses_gpos)
+        && (!plan.uses_plain_kerning || !has_kerning_machine(font))
+    let is_unplaced = !plan.uses_gpos && !plan.uses_apple_kerning
+        && (!plan.uses_plain_kerning || !has_cross_kerning(font))
     plan.places_marks = is_unplaced
     // The emoji of Apple count on it that marks are not moved back.
     plan.moves_zeroed_marks = is_unplaced && !plan.uses_apple_glyphs

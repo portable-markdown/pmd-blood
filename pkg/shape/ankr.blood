@@ -1,0 +1,36 @@
+/// The table `ankr`, which has points of glyphs. A subtable of `kerx` can put
+/// the points of two glyphs on each other.
+namespace pmd.shape
+
+/// Where the points of the glyphs are.
+priv struct AnchorTable {
+    table: [u8]
+    /// The place of the points of each glyph, counted from `start`, if it can be
+    /// read.
+    places: Option<GlyphValues>
+    start: u64
+}
+
+/// The table `ankr` of a font, if it has one that is as long as its header.
+priv fn anchor_table(font: Font) -> Option<AnchorTable> {
+    let table = font.table(b"ankr")?
+    if table.len() < 12 { return .None }
+    let places: Option<GlyphValues> = .None
+    if long_place_at(table, 4) is .Some(at) { places = glyph_values(table, at, 2) }
+    .Some(AnchorTable { table, places, start: std.bytes.load_u32_be(table, 8).to_u64() })
+}
+
+/// The point of a glyph with this number: how far it is to the right and up.
+/// Where a font has no such point, the origin of the glyph is meant.
+priv fn anchor_point(anchors: AnchorTable, glyph: u32, number: u64) -> (i32, i32) {
+    point_in_table(anchors, glyph, number) ?? (0, 0)
+}
+
+priv fn point_in_table(anchors: AnchorTable, glyph: u32, number: u64) -> Option<(i32, i32)> {
+    let table = anchors.table
+    let at = anchors.start + value_of_glyph(table, anchors.places?, glyph)?.to_u64()
+    let count = long_number_at(table, at)?
+    if at + 4 + 4 * count > table.len() || number >= count { return .None }
+    let point = at + 4 + 4 * number
+    .Some((std.bytes.load_i16_be(table, point).to_i32(), std.bytes.load_i16_be(table, point + 2).to_i32()))
+}

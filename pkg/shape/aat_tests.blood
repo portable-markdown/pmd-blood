@@ -62,3 +62,51 @@ test "a font says how many glyphs it has" {
     assert apple_glyph_count(font_of_tables([("MAXP", long), ("maxp", made_glyph_count(700))])?) == 0x1_0002
     assert apple_glyph_count(font_of_tables([("MAXP", [0, 0, 0x50]), ("maxp", made_glyph_count(700))])?) == 0
 }
+
+/// A font of the characters "AT" with the glyphs 1 and 2, which take 500 and 700
+/// units, and these tables.
+priv fn font_to_kern(tables: [(str, Vec<u8>)]) -> Font fails { std.NotFound } {
+    let more = [MadeTable { name: name.clone(), bytes: bytes.clone() } for (name, bytes) in tables]
+    font_of_glyphs("AT", [MadeGlyph {}, MadeGlyph { advance: 500 }, MadeGlyph { advance: 700 }], more)?
+}
+
+test "kerx is used in place of kern" {
+    let kerx = made_kerx([(0, made_long_pairs([[1, 2, -100]]))])
+    let kern = made_kern(true, [(0x4000, made_pairs([[1, 2, 30]]))])
+    let font = font_to_kern([("kerx", kerx.clone()), ("kern", kern.clone())])?
+    assert has_apple_kerning(font) && !has_plain_kerning(font) && !has_cross_kerning(font)
+    assert shaped(font, "Latn", "", "AT") == "1:0:450:0:0 2:1:650:-50:0"
+    assert shaped(font, "Latn", "kern=0", "AT") == "1:0:500:0:0 2:1:700:0:0"
+    // It states 1025 subtables, which are too many to use it.
+    kerx[6] = 4
+    kerx[7] = 1
+    let font = font_to_kern([("kerx", kerx), ("kern", kern)])?
+    assert !has_apple_kerning(font) && has_plain_kerning(font) && has_cross_kerning(font)
+    assert shaped(font, "Latn", "", "AT") == "1:0:500:0:0 2:1:700:0:30"
+}
+
+test "kerx format4 leaves distant glyphs unattached" {
+    let kerx = made_kerx([(4, attaching_machine(2, [0, 0, 0, 0]))])
+    let font = font_to_kern([("kerx", kerx)])?
+    let text = "A${"T".repeat(40000)}"
+    let glyphs = shape(font, text, .Some(b"Latn"), [])
+    assert glyphs.len() == 40001
+    assert glyphs[1].x_offset == -500
+    // A glyph can be attached to one that is 32768 glyphs away, but not to one
+    // that is further.
+    assert glyphs[32768].x_offset == -500 - 32767 * 700
+    assert glyphs[32769].x_offset == 0
+}
+
+test "all tables of a font have one allowance" {
+    // Each subtable of `morx` costs 11,048 of 4 MiB, and each one of `kerx` 976.
+    let everything = table_words([2, 6, 1, 6, 0, 0, 0xfffe, 0, 1])
+    let chains: Vec<(u32, Vec<u8>)> = []
+    for _ in 0..379 { chains.push((4, everything.clone())) }
+    let pairs = made_long_pairs([[1, 2, -100]])
+    let lists: Vec<(u32, [u8])> = []
+    for _ in 0..9 { lists.push((0, pairs)) }
+    let font = font_of_tables([("morx", made_chain(false, chains)), ("kerx", made_kerx(lists))])?
+    assert font.shaping.apple.glyphs.subtables.len() == 379
+    assert font.shaping.apple.kerx is .Some(kerx) && kerx.subtables.len() == 7
+}

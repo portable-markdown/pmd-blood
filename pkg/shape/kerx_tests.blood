@@ -1,0 +1,583 @@
+namespace pmd.shape
+
+/// A table `kerx` whose subtables have these coverages and bodies.
+priv fn made_kerx(subtables: [(u32, [u8])]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x2_0000)
+    out.push_u32_be(subtables.len().to_u32())
+    for (coverage, bytes) in subtables {
+        out.push_u32_be((KERX_HEADER_LEN + bytes.len()).to_u32())
+        out.push_u32_be(coverage)
+        out.push_u32_be(0)
+        out.push_bytes(bytes)
+    }
+    out.into_vec()
+}
+
+/// Where the first subtable has the number of its variants: the last byte.
+priv const VARIANTS_AT: u64 = 19
+
+/// These flags of a subtable say that it moves glyphs up or down, and that it
+/// reads the text from its end.
+priv const CROSS: u32 = 0x4000_0000
+priv const BACKWARD: u32 = 0x1000_0000
+
+/// The body of a subtable with these pairs: two glyphs and a value.
+priv fn made_long_pairs(pairs: [[i32; 3]]) -> Vec<u8> {
+    let words: Vec<u32> = [0, pairs.len().to_u32(), 0, 0, 0, 0, 0, 0]
+    for pair in pairs { for n in pair { words.push(n.to_u32()) } }
+    table_words(words)
+}
+
+/// Reads the table `kerx` of a font with 1000 glyphs by itself.
+priv fn kerx_of_bytes(bytes: [u8]) -> Option<KerningTable> {
+    let allowance = apple_allowance(bytes.len())
+    extended_kerning(bytes, TableRange { start: 0, end: bytes.len() }, 1000, mut allowance)
+}
+
+/// A text after a table `kerx` with these subtables moved its glyphs.
+priv fn moved_text(subtables: [(u32, [u8])], glyphs: [u32]) -> ShapeBuffer fails { std.NotFound } {
+    let font = font_of_tables([("kerx", made_kerx(subtables)), ("maxp", made_glyph_count(1000))])?
+    let b = placed_text(glyphs)
+    apply_apple_kerning(mut b, font, 1, false)
+    b
+}
+
+test "a long table has pairs" {
+    let pairs: Vec<[i32; 3]> = [
+        [0, 1, -10], [0, 3, -6], [2, 4, 22], [8, 2, 500], [9, 12, -1000], [10, 1, 42],
+    ]
+    let bytes = made_kerx([(0, made_long_pairs(pairs))])
+    let kerx = kerx_of_bytes(bytes).get()?
+    assert kerx.is_extended && kerx.subtables.len() == 1
+    let subtable: view KerningSubtable = kerx.subtables[0]
+    for pair in pairs {
+        let value = value_in_subtable(bytes, subtable, pair[0].to_u32(), pair[1].to_u32())
+        assert value == .Some(pair[2])
+    }
+    assert value_in_subtable(bytes, subtable, 0, 2) == .None
+    assert numbers_of_set(subtable.first, 1000) == [0, 2, 8, 9, 10]
+    assert numbers_of_set(subtable.second, 1000) == [1, 2, 3, 4, 12]
+}
+
+test "format0 resolves first tuple kerning value" {
+    // The value for the glyphs 1 and 2 is 22. If the table is made for
+    // variations, that is the place of the values -100 and 300.
+    let table = table_words([0, 1, 0, 0, 0, 0, 0, 0, 1, 2, 22, 0xff9c, 300])
+    for (variants, value) in [(0u8, 22i32), (2, -100), (3, -100)] {
+        let bytes = made_kerx([(0, table)])
+        bytes[VARIANTS_AT] = variants
+        let kerx = kerx_of_bytes(bytes).get()?
+        assert value_in_subtable(bytes, kerx.subtables[0], 1, 2) == .Some(value)
+    }
+}
+
+/// A subtable of this kind, 2 or 6, in which the values for two glyphs add up to
+/// the place of one of nine values. Its numbers have four bytes if `is_long`.
+/// With variants the nine are the places of others.
+priv fn made_sums(kind: u32, is_long: bool, has_variants: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if kind == 2 {
+        out.push_u32_be(6)
+    } else {
+        out.push_u32_be(if is_long { 1 } else { 0 })
+        out.push_u32_be(0x3_0003)
+    }
+    let start = KERX_HEADER_LEN + out.len() + (if has_variants { 16 } else { 12 })
+    let list_len: u64 = if is_long { 18 } else { 10 }
+    for list in 0..3 { out.push_u32_be((start + list_len * list).to_u32()) }
+    if has_variants { out.push_u32_be((start + 2 * list_len + 36).to_u32()) }
+    // In the older kind the places count bytes, and here values.
+    let unit: u32 = if kind == 2 { 2 } else { 1 }
+    let lists: [[u32; 4]; 2] = [[0, 6, 3, 6], [0, 1, 2, 0]]
+    for list in lists {
+        out.push_u16_be(0)
+        for place in list { push_sized(mut out, unit * place, is_long) }
+    }
+    if has_variants { for i in numbers_below(9) { out.push_u32_be(2 * i) } }
+    for value in [0i32, 10, 20, 30, -10, -20, 8, 4, -2] {
+        push_sized(mut out, value.to_u32(), is_long && !has_variants)
+    }
+    out.into_vec()
+}
+
+priv fn push_sized(mut out: std.bytes.Bytes, n: u32, is_long: bool) {
+    if is_long { out.push_u32_be(n) } else { out.push_u16_be(n.to_u16()) }
+}
+
+test "the values of two glyphs add up to the place of one" {
+    for (kind, is_long, variants) in [(2u32, false, 0u8), (6, false, 0), (6, true, 0), (6, true, 1)] {
+        let bytes = made_kerx([(kind, made_sums(kind, is_long, variants != 0))])
+        bytes[VARIANTS_AT] = variants
+        let kerx = kerx_of_bytes(bytes).get()?
+        let subtable: view KerningSubtable = kerx.subtables[0]
+        let values: Vec<i32> = []
+        for left in numbers_below(4) {
+            for right in numbers_below(4) { values.push(value_in_subtable(bytes, subtable, left, right).get()?) }
+        }
+        assert values == [0, 10, 20, 0, 8, 4, -2, 8, 30, -10, -20, 30, 8, 4, -2, 8]
+        assert value_in_subtable(bytes, subtable, 0x1_0001, 0) == .None
+        assert value_in_subtable(bytes, subtable, 0, 0x1_0001) == .None
+        // The lists have a value for each glyph of the font.
+        assert numbers_of_set(subtable.first, 2000) == numbers_below(1000)
+        assert numbers_of_set(subtable.second, 2000) == numbers_below(1000)
+    }
+}
+
+test "a value of a table for variations is the place of others" {
+    let bytes = made_kerx([(2, made_sums(2, false, false))])
+    bytes[VARIANTS_AT] = 1
+    let kerx = kerx_of_bytes(bytes).get()?
+    // At byte 10 are the last two of the place of the second list.
+    assert value_in_subtable(bytes, kerx.subtables[0], 0, 1) == .Some(38)
+    assert value_in_subtable(bytes, kerx.subtables[0], 2, 1) == .None
+    // Past the end there is no value either.
+    let bytes = made_kerx([(6, made_sums(6, true, true))])
+    bytes[VARIANTS_AT] = 1
+    bytes[bytes.len() - 18 - 1] = 18
+    let kerx = kerx_of_bytes(bytes).get()?
+    assert value_in_subtable(bytes, kerx.subtables[0], 1, 2) == .None
+    assert value_in_subtable(bytes, kerx.subtables[0], 1, 1) == .Some(4)
+}
+
+/// A subtable with a machine that has a list right behind its header. In front
+/// of the list are two bytes with these flags.
+priv fn example_machine(flags: u32, list: [i32]) -> Vec<u8> {
+    let len = 4 + 2 * list.len().to_u32()
+    let words: Vec<u32> = [0, 6, 0, len + 16, 0, len + 52, 0, len + 88, flags, 20]
+    for n in list { words.push(n.to_u32()) }
+    add_words(mut words, [6, 4, 5, 16, 2, 0, 50, 4, 51, 4, 80, 5, 201, 4, 202, 4, 0xffff, 0xffff])
+    add_words(mut words, [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 1])
+    add_words(mut words, [0, 0, 1, 2, 0, 2, 0, 0, 3])
+    table_words(words)
+}
+
+/// The first numbers of a list.
+priv fn numbers_in_list(list: [u8], count: u64) -> Vec<i32> { [signed_number_at(list, 2 * i) ?? 0 for i in 0..count] }
+
+test "a machine has a list of values" {
+    let values: Vec<i32> = [-40, -20, -10, 0, 10, 20, 40, 80]
+    let table = example_machine(0, values)
+    let machine = apple_machine(table, .Kern).get()?
+    assert kerx_subtable(table, 1, 0) == .Some(.Machine { machine, list: 20 })
+    assert numbers_in_list(table[20..], 8) == values
+}
+
+test "a machine has points of its own or the numbers of some" {
+    let numbers: Vec<i32> = [0, 2, 2, 4, 4, 8, 8, 16]
+    let points: Vec<i32> = [-10, 10, -20, 20, 1, 2, 3, 4, -1, -2, -3, -4, 10, -10, 20, -20]
+    let kinds: Vec<(u32, PointSource, Vec<i32>)> = [
+        (0, .Outlines, numbers.clone()), (0x4000, .Anchors, numbers), (0x8000, .Subtable, points.clone()),
+    ]
+    for (flags, source, list) in kinds {
+        let table = example_machine(flags, list)
+        let machine = apple_machine(table, .Attach).get()?
+        assert kerx_subtable(table, 4, 0) == .Some(.Attachments { machine, points: source, list: 20 })
+        assert numbers_in_list(table[20..], list.len()) == list
+    }
+    // There is no fourth kind of points.
+    assert kerx_subtable(example_machine(0xc000, points), 4, 0) == .None
+}
+
+test "machine caches collect completers unless end of text can act" {
+    for kind in [1u32, 4] {
+        for acts_at_end in [false, true] {
+            // Glyph 1 leads to state 1, where glyph 2 does something.
+            let words: Vec<u32> = [
+                0, 6, 0, 20, 0, 30, 0, 54, 0, 72,
+                8, 1, 2, 4, 5,
+                0, 0, 0, 0, 1, 0,
+                0, 0, 0, 0, 1, 2,
+                0, 0, 0xffff, 1, 0x8000, 0xffff, 0, 0, 0,
+                0, 0, 0, 0,
+            ]
+            if kind == 4 { words[8] = 0x8000 }
+            if acts_at_end { words[21] = 2 }
+            let table = table_words(words)
+            let kerning = kerx_subtable(table, kind, 0).get()?
+            let (first, second, needs_second) = glyphs_to_kern(table, kerning, 4)
+            assert numbers_of_set(first, 1000) == [1]
+            assert needs_second == !acts_at_end
+            if !acts_at_end { assert numbers_of_set(second, 1000) == [2] }
+        }
+    }
+}
+
+test "the glyphs at which kerning starts have one of the first classes" {
+    // Glyph 1 has class 65535. Only this class, the last one that a glyph can
+    // have, leads to entry 1, which notes the glyph.
+    let words: Vec<u32> = [
+        0, 0, 0, 16, 0, 36, 0, 24, 8, 1, 1, 0xffff, 0, 0, 0xffff, 0, 0x8000, 0xffff,
+    ]
+    for _ in 0..0xffff { words.push(0) }
+    words.push(1)
+    for classes in [0x1_0000u32, std.u32.MAX] {
+        words[0] = classes >> 16
+        words[1] = classes & 0xffff
+        let table = table_words(words)
+        let machine = apple_machine(table, .Kern).get()?
+        assert numbers_of_set(starting_glyphs(table, machine, 2), 1000) == [1]
+    }
+}
+
+/// A machine that notes glyph 1, and at glyph 2 moves the noted glyphs by the
+/// values of a list, from the first on. At glyph 3 it does both. If it saw glyph
+/// 4, it moves them at the end of the text too.
+priv fn remembering_machine(values: [i32]) -> Vec<u8> {
+    made_machine(
+        false,
+        8,
+        [4, 5, 6, 7],
+        [0, 0, 0, 0, 1, 2, 3, 4, 2, 0, 0, 0, 1, 2, 3, 4],
+        [[0, 0, 0xffff], [0, ENTRY_NOTES, 0xffff], [0, 0, 0], [0, ENTRY_NOTES, 0], [1, 0, 0xffff]],
+        [[value.to_u32() for value in values]],
+    )
+}
+
+test "a machine remembers the glyphs that it moved" {
+    // The last one is moved first, until a value is -1.
+    let machine = remembering_machine([10, 21, -1, 30])
+    let b = moved_text([(1, machine)], [1, 1, 1, 2])?
+    assert places_of_glyphs(b) == [[1000, 0, 0], [1021, 21, 0], [1010, 10, 0], [1000, 0, 0]]
+    let b = moved_text([(1, machine)], [1, 1, 1, 2, 2])?
+    assert places_of_glyphs(b)[1..3].to_vec() == [[1042, 42, 0], [1020, 20, 0]]
+    // The current glyph can be noted and moved at once.
+    let b = moved_text([(1, remembering_machine([-11, -1]))], [1, 3])?
+    assert places_of_glyphs(b) == [[1000, 0, 0], [989, -11, 0]]
+    // Nothing happens before a glyph is noted.
+    let b = moved_text([(1, machine)], [2, 1, 9])?
+    assert places_of_glyphs(b) == [[1000, 0, 0], [1000, 0, 0], [1000, 0, 0]]
+}
+
+test "a machine remembers eight glyphs" {
+    // The ninth value is for the last glyph again.
+    let values: Vec<i32> = [1, 2, 3, 4, 5, 6, 7, 8, 100, -1]
+    let glyphs: Vec<u32> = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2]
+    let b = moved_text([(1, remembering_machine(values))], glyphs)?
+    assert [position.x for position in b.positions] == [0i32, 0, 8, 7, 6, 5, 4, 3, 2, 101, 0]
+    // Where fewer glyphs were noted, the first glyph of the text is meant.
+    let b = moved_text([(1, remembering_machine([1, 2, 3, -1]))], [9, 1, 2])?
+    assert [position.x for position in b.positions] == [5i32, 1, 0]
+}
+
+test "a long list ends with the table" {
+    let b = moved_text([(1, remembering_machine([10, 20]))], [1, 1, 1, 2])?
+    assert [position.x for position in b.positions] == [0i32, 20, 10, 0] && b.ok
+    let b = moved_text([(1, remembering_machine([]))], [1, 2])?
+    assert [position.x for position in b.positions] == [0i32, 0] && b.ok
+    // With variants only the first one of each two is used, but both must be
+    // there. The end of a list is a single number.
+    for (values, moves) in [
+        ([10i32, 500, 20, 500, -1, 500], [0i32, 20, 10, 0]), ([10, 500, -1, 500, 20, 500], [0, 0, 10, 0]),
+        ([10, -1, 20, 500, 30, -1], [30, 20, 10, 0]),
+    ] {
+        let bytes = made_kerx([(1, remembering_machine(values))])
+        bytes[VARIANTS_AT] = 2
+        for (len, last) in [(bytes.len(), moves[0]), (bytes.len() - 2, 0i32)] {
+            let font = font_of_tables([("kerx", fitted_kerx(bytes, len)), ("maxp", made_glyph_count(1000))])?
+            let b = placed_text([1, 1, 1, 2])
+            apply_apple_kerning(mut b, font, 1, false)
+            assert [position.x for position in b.positions] == [last, moves[1], moves[2], 0]
+        }
+    }
+}
+
+/// The first `len` bytes of a table with one subtable, which says that it is as
+/// long as that.
+priv fn fitted_kerx(bytes: [u8], len: u64) -> Vec<u8> {
+    let out = bytes[..len].to_vec()
+    out[10] = ((len - 8) >> 8).to_u8()
+    out[11] = (len - 8).to_u8()
+    out
+}
+
+test "a machine moves noted glyphs at the end of a text" {
+    let machine = remembering_machine([10, 20, -1])
+    let b = moved_text([(1, machine)], [1, 1, 4])?
+    assert [position.x for position in b.positions] == [20i32, 10, 0]
+    let b = moved_text([(1, machine)], [1, 1, 9])?
+    assert [position.x for position in b.positions] == [0i32, 0, 0]
+    // If the end is noted itself, it takes the first value.
+    let noting = remembering_machine([10, 20, -1])
+    noting[20 + 14 + 32 + 12 + 2] = 0x80
+    let b = moved_text([(1, noting)], [1, 1, 4])?
+    assert [position.x for position in b.positions] == [0i32, 20, 0]
+}
+
+test "a machine with a memory moves glyphs up and down" {
+    let machine = remembering_machine([10, 20, -1])
+    let b = moved_text([(CROSS | 1, machine)], [1, 1, 2])?
+    assert places_of_glyphs(b) == [[1000, 0, 20], [1000, 0, 10], [1000, 0, 0]]
+    assert b.has_attachments
+    // A glyph that returned to the line stays there.
+    let b = moved_text(
+        [(CROSS | 1, remembering_machine([-0x8000, 20, -1])), (CROSS | 1, remembering_machine([50, 60, -1]))],
+        [1, 1, 2],
+    )?
+    assert places_of_glyphs(b) == [[1000, 0, 80], [1000, 0, 0], [1000, 0, 0]]
+    assert [position.attached_to for position in b.positions] == [-1i32, 0, -1]
+}
+
+test "a glyph without the feature is not moved by a machine" {
+    let font = font_of_tables([
+        ("kerx", made_kerx([(1, remembering_machine([10, 20, -1]))])), ("maxp", made_glyph_count(1000)),
+    ])?
+    let b = placed_text([1, 1, 2])
+    b.info[1].mask = 2
+    apply_apple_kerning(mut b, font, 1, false)
+    assert [position.x for position in b.positions] == [20i32, 0, 0]
+}
+
+test "format1 action lists respect operation budget" {
+    // A text of one glyph may be worked on 524,288 times. That the glyph is
+    // moved again and again must not make a longer list exempt from that.
+    for (count, has_end, is_ok) in [(524_289u64, false, false), (524_289, true, false), (1000, true, true)] {
+        let values: Vec<i32> = Vec.filled(count, 1)
+        if has_end { values.push(-1) }
+        let b = moved_text([(1, remembering_machine(values))], [3])?
+        assert b.ok == is_ok
+    }
+}
+
+test "a subtable can move glyphs from the end of the text" {
+    let pairs = made_long_pairs([[1, 2, 100], [2, 1, 40]])
+    let b = moved_text([(BACKWARD, pairs)], [1, 2])?
+    assert places_of_glyphs(b) == [[1020, 20, 0], [1020, 0, 0]]
+    assert glyphs_of_info(b.info) == [1, 2]
+    // The next one reads it from the start again.
+    let b = moved_text([(BACKWARD, pairs), (0, pairs)], [1, 2])?
+    assert places_of_glyphs(b) == [[1070, 20, 0], [1070, 50, 0]]
+    let machine = remembering_machine([10, 20, -1])
+    let b = moved_text([(BACKWARD | 1, machine)], [2, 1, 1])?
+    assert [position.x for position in b.positions] == [0i32, 10, 20]
+    let b = moved_text([(BACKWARD | CROSS, pairs)], [1, 2])?
+    assert places_of_glyphs(b) == [[1000, 0, 40], [1000, 0, 0]]
+}
+
+/// A machine that notes glyph 1. After it each glyph 2 is attached to it by the
+/// first action, and each glyph 3 by the second one and is noted itself.
+/// `source` is 1 for points of `ankr`, and 2 for those of the subtable.
+priv fn attaching_machine(source: u8, actions: [i32]) -> Vec<u8> {
+    let table = made_machine(
+        false,
+        7,
+        [4, 5, 6],
+        [0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 1, 2, 3],
+        [[0, 0, 0xffff], [1, ENTRY_NOTES, 0xffff], [1, 0, 0], [1, ENTRY_NOTES, 1], [1, 0, 0xffff]],
+        [[action.to_u32() for action in actions]],
+    )
+    table[16] = source << 6
+    table
+}
+
+/// To which glyph each one is attached, counted from it.
+priv fn attachments_of_glyphs(b: ShapeBuffer) -> Vec<i32> { [position.attached_to for position in b.positions] }
+
+test "a machine attaches glyphs by points of the subtable" {
+    let machine = attaching_machine(2, [300, 400, 10, 20, -5, 6, 7, -8])
+    let b = moved_text([(4, machine)], [1, 2, 9, 2, 3, 2])?
+    assert places_of_glyphs(b)[1..].to_vec() == [
+        [1000, 290, 380], [1000, 0, 0], [1000, 290, 380], [1000, -12, 14], [1000, 290, 14 + 380],
+    ]
+    assert attachments_of_glyphs(b) == [0, -1, 0, -3, -4, -1]
+    assert [position.attached_as_mark for position in b.positions] == [false, true, false, true, true, true]
+    assert b.has_attachments
+    // In a text that is read from its end the glyphs come before the noted one.
+    let b = moved_text([(BACKWARD | 4, machine)], [2, 3, 1, 2])?
+    assert attachments_of_glyphs(b) == [1, 1, 0, 0]
+    assert places_of_glyphs(b)[..2].to_vec() == [[1000, 290, 14 + 380], [1000, -12, 14]]
+}
+
+test "a machine attaches glyphs by points of another table" {
+    // Point 1 of the noted glyph and point 0 of the other are put on each other,
+    // or two points that the glyphs do not have.
+    let kerx = made_kerx([(4, attaching_machine(1, [1, 0, 7, 7]))])
+    let anchors = made_anchors([[], [[1, 2], [300, 400]], [[10, 20]], []])
+    let maxp = made_glyph_count(1000)
+    let font = font_of_tables([("ankr", anchors), ("kerx", kerx.clone()), ("maxp", maxp.clone())])?
+    let b = placed_text([1, 2, 3])
+    b.positions[2].x = 77
+    apply_apple_kerning(mut b, font, 1, false)
+    assert places_of_glyphs(b) == [[1000, 0, 0], [1000, 290, 380], [1000, 0, 0]]
+    assert attachments_of_glyphs(b) == [0, -1, -2]
+    // Without the table the glyph is attached where it is.
+    let font = font_of_tables([("kerx", kerx), ("maxp", maxp)])?
+    let b = placed_text([1, 2, 3])
+    b.positions[2].x = 77
+    apply_apple_kerning(mut b, font, 1, false)
+    assert places_of_glyphs(b) == [[1000, 0, 0], [1000, 0, 0], [1000, 77, 0]]
+    assert attachments_of_glyphs(b) == [0, -1, -2]
+}
+
+test "nothing is attached by points of the outlines" {
+    let b = moved_text([(4, attaching_machine(0, [0, 0, 0, 0]))], [1, 2, 3])?
+    assert attachments_of_glyphs(b) == [0, 0, 0] && !b.has_attachments
+}
+
+test "a glyph without an action is not noted either" {
+    // The second action is not whole. So glyph 3 is not attached, and the glyph
+    // after it goes to glyph 1.
+    let b = moved_text([(4, attaching_machine(2, [300, 400, 10, 20, -5, 6, 7]))], [1, 3, 2])?
+    assert attachments_of_glyphs(b) == [0, 0, -2]
+    let anchors = made_anchors([])
+    let kerx = made_kerx([(4, attaching_machine(1, [1, 0, 7]))])
+    let font = font_of_tables([("ankr", anchors), ("kerx", kerx), ("maxp", made_glyph_count(1000))])?
+    let b = placed_text([1, 3, 2])
+    apply_apple_kerning(mut b, font, 1, false)
+    assert attachments_of_glyphs(b) == [0, 0, -2]
+}
+
+test "an attached glyph goes up and down with the noted one" {
+    let up = made_long_pairs([[8, 9, -5], [9, 1, 30]])
+    let machine = attaching_machine(2, [300, 400, 10, 20])
+    // Each glyph goes with the one before it in the text, also where the text is
+    // read from its end. There glyph 1 goes with glyph 2.
+    for (flags, glyphs, expected) in [
+        (0u32, [8u32, 9, 1, 2], [0i32, -5, 30, 380 + 30 - 5]),
+        (BACKWARD, [2, 1, 9, 8], [380 + 30 + 380, 30, -5, 0]),
+    ] {
+        let b = moved_text([(flags | CROSS, up), (flags | 4, machine)], glyphs)?
+        assert [position.y for position in b.positions] == expected
+        // A later subtable can still move the glyph up.
+        let more = made_long_pairs([[1, 2, 7]])
+        let b = moved_text([(flags | CROSS, up), (flags | 4, machine), (flags | CROSS, more)], glyphs)?
+        assert b.positions[if flags == 0 { 3 } else { 0 }].y == 7
+    }
+}
+
+test "a height counts each glyph of a circle once" {
+    // The glyphs go up and down with each other: 0 with 2, 2 with 1 and 1 with 0.
+    let b = placed_text([1, 1, 1, 1])
+    for (i, distance) in [(0u64, 2i32), (1, -1), (2, -1)] {
+        b.positions[i] = GlyphPosition { y: 10, attached_to: distance }
+    }
+    let run = KerningRun { mask: 1, is_extended: true }
+    assert height_in_run(b, run, 2) == 40
+    // Glyphs that end at one on the line count once each.
+    b.positions[0].attached_to = 0
+    assert height_in_run(b, run, 2) == 30
+    b.positions.reverse()
+    run.is_reversed = true
+    assert height_in_run(b, run, 1) == 30
+}
+
+test "after the glyphs are placed kerx only kerns pairs" {
+    let pairs = made_long_pairs([[1, 2, 40]])
+    let subtables: [(u32, [u8]); 5] = [
+        (1, remembering_machine([10, 21, -1])), (4, attaching_machine(2, [300, 400, 10, 20])),
+        (CROSS, pairs), (2, made_sums(2, false, false)), (0, pairs),
+    ]
+    let font = font_of_tables([("kerx", made_kerx(subtables)), ("maxp", made_glyph_count(1000))])?
+    let b = placed_text([1, 2])
+    apply_apple_kerning(mut b, font, 1, true)
+    // The two that are left have the values -2 and 40.
+    assert places_of_glyphs(b) == [[1019, 0, 0], [1019, 19, 0]]
+    assert !b.has_attachments && b.positions[1].attached_to == 0
+}
+
+test "a machine is left out if it can do nothing" {
+    // The machine would note glyph 1, but at glyph 9 it does nothing.
+    let machine = remembering_machine([10, -1])
+    let subtable: view KerningSubtable = kerx_of_bytes(made_kerx([(1, machine)])).get()?.subtables[0]
+    // It could do something at the end of the text.
+    assert !subtable.needs_second
+    let attaching = attaching_machine(2, [300, 400, 10, 20])
+    let subtable: view KerningSubtable = kerx_of_bytes(made_kerx([(4, attaching)])).get()?.subtables[0]
+    assert subtable.needs_second && numbers_of_set(subtable.second, 1000) == [2, 3]
+    // Then the text is not even turned around, and no glyph follows another.
+    let b = moved_text([(BACKWARD | CROSS | 4, attaching)], [1, 9])?
+    assert attachments_of_glyphs(b) == [0, 0]
+    let b = moved_text([(BACKWARD | CROSS | 4, attaching)], [1, 2])?
+    assert attachments_of_glyphs(b) == [-1, -1]
+}
+
+test "what cannot be read of a long table is passed over" {
+    let pairs = made_long_pairs([[1, 2, 40]])
+    let counts: Vec<((u32, [u8]), u64)> = [
+        ((0, pairs), 2), ((0x8000_0000, pairs), 1), ((3, pairs), 1), ((5, pairs), 1), ((7, pairs), 1),
+        ((0, pairs[..15]), 1), ((0, []), 1), ((1, pairs), 1), ((4, pairs), 1), ((6, pairs), 1),
+    ]
+    for (subtable, count) in counts {
+        let kerx = kerx_of_bytes(made_kerx([subtable, (0, pairs)])).get()?
+        assert kerx.subtables.len() == count
+    }
+    // A list of pairs that is cut off is empty.
+    let bytes = made_kerx([(0, pairs[..21])])
+    let kerx = kerx_of_bytes(bytes).get()?
+    assert value_in_subtable(bytes, kerx.subtables[0], 1, 2) == .None
+    // A place in the header of the subtable, or behind its end, is none.
+    let sums = made_sums(6, false, false)
+    for at in [8u64, 12, 16] {
+        for (high, low, is_there) in [(0u8, 11u8, false), (0xff, 0, false), (0, 32, true)] {
+            let broken = sums.clone()
+            broken[at + 2] = high
+            broken[at + 3] = low
+            assert (kerx_subtable(broken, 6, 0) is .Some(_)) == is_there
+        }
+    }
+    // With variants there is one more place.
+    assert kerx_subtable(sums[..20], 6, 1) == .None
+}
+
+test "the subtables of a long table end where a length is wrong" {
+    let pairs = made_long_pairs([[1, 2, 40]])
+    let bytes = made_kerx([(0, pairs), (0, pairs), (0, pairs)])
+    let len: u64 = 12 + 22
+    for (last, count) in [(34u8, 3u64), (0, 1), (3, 1), (4, 1), (68, 2), (69, 1)] {
+        let broken = bytes.clone()
+        broken[8 + len + 3] = last
+        assert kerx_of_bytes(broken).get()?.subtables.len() == count
+    }
+    // How many the table says that it has matters only if that is too many.
+    for (high, low, can_be_used) in [(0u8, 0u8, true), (0, 1, true), (4, 0, true), (4, 1, false)] {
+        let stated = bytes.clone()
+        stated[6] = high
+        stated[7] = low
+        assert (kerx_of_bytes(stated) is .Some(_)) == can_be_used
+        if can_be_used { assert kerx_of_bytes(stated).get()?.subtables.len() == 3 }
+    }
+    assert kerx_of_bytes(bytes[..7]) is .None
+    assert kerx_of_bytes(bytes[..8]).get()?.subtables.len() == 0
+}
+
+test "subtables of a long table past the allowance are left out" {
+    let pairs = made_long_pairs([[1, 2, 40]])
+    let bytes = made_kerx([(0, pairs), (0x8000_0000, pairs), (9, pairs), (0, pairs)])
+    let whole = TableRange { start: 0, end: bytes.len() }
+    // Pairs cost 816 and two sets of 80, and what cannot be read 816.
+    for (allowance, count, rest) in [(3744u64, 2u64, 0u64), (3743, 1, 975), (975, 0, 975)] {
+        let left = allowance
+        assert extended_kerning(bytes, whole, 1000, mut left).get()?.subtables.len() == count
+        assert left == rest
+    }
+}
+
+test "marks are tried as well if a glyph has no next one" {
+    // 64 marks follow glyph 1, and nothing after them. Every 32 marks that are
+    // passed over are work, and the marks are tried one by one.
+    let pairs: Vec<[i32; 3]> = [[1, 2, 40]]
+    let kern = font_of_tables([("kern", made_kern(true, [(0, made_pairs(pairs))]))])?
+    let kerx = font_of_tables([("kerx", made_kerx([(0, made_long_pairs(pairs))]))])?
+    for (font, work) in [(kern, 2i64), (kerx, 2 + 32)] {
+        let glyphs: Vec<u32> = Vec.filled(65, 9)
+        glyphs[0] = 1
+        let b = placed_text(glyphs)
+        for i in 1..65 { b.info[i].glyph_flags = GLYPH_MARK }
+        let before = b.work_left
+        apply_plain_kerning(mut b, font, 1, false)
+        apply_apple_kerning(mut b, font, 1, false)
+        assert before - b.work_left == work
+    }
+}
+
+test "a machine with a memory that goes on needs no work" {
+    // Only that the text cannot be parted there is work, and to read the values.
+    let font = font_of_tables([
+        ("kerx", made_kerx([(1, remembering_machine([10, 21, -1]))])), ("maxp", made_glyph_count(4)),
+    ])?
+    let b = placed_text([0, 0, 1, 2])
+    b.work_left = 2 + 3 + 2 + 4
+    apply_apple_kerning(mut b, font, 1, false)
+    assert b.ok && b.work_left == 0
+    assert b.positions[2].advance != 1000
+}

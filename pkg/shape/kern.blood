@@ -10,9 +10,11 @@ namespace pmd.shape
 /// What a font has of one of these tables.
 @derive(Default)
 priv struct KerningTable {
+    /// Whether it is `kerx`.
+    is_extended: bool = false
     subtables: Vec<KerningSubtable> = []
-    /// Whether a subtable has a machine, and whether one moves glyphs up or
-    /// down. Those that are not used count too.
+    /// Whether a subtable of `kern` has a machine, and whether one moves glyphs
+    /// up or down. Those that are not used count too.
     has_machine: bool = false
     has_cross: bool = false
 }
@@ -20,14 +22,23 @@ priv struct KerningTable {
 priv struct KerningSubtable {
     /// Whether it moves glyphs up or down, and not along the line.
     is_cross: bool
+    /// Whether it reads the text from the end to the start.
+    is_backward: bool = false
     /// Where it is in the file, without its header.
     range: TableRange
     kerning: Kerning
+    /// How many values there are in place of each one, if it is made for fonts
+    /// with variations, and else 0. The first of them counts here.
+    variants: u64 = 0
     /// The glyphs that can be the first of a pair, or at which its machine
     /// leaves the first state. It has nothing to do in a text without them.
     first: NumberSet
-    /// The glyphs that can be the second of a pair.
+    /// The glyphs that can be the second of a pair, or at which its machine does
+    /// something.
     second: NumberSet
+    /// Whether it has nothing to do in a text without the latter either. That
+    /// is only known of machines, and not of all.
+    needs_second: bool = false
 }
 
 /// How a subtable finds out how far glyphs are moved.
@@ -42,8 +53,18 @@ priv enum Kerning {
     /// Each glyph has a class on the left and one on the right, and each pair of
     /// classes the number of a value.
     Classes
-    /// A machine notes glyphs and moves them.
-    Machine(AppleMachine)
+    /// The values for the two glyphs add up to the place of a value, counted in
+    /// bytes from `list`.
+    Places { left: GlyphValues, right: GlyphValues, list: u64 }
+    /// They add up to the number of a value in the list, whose values are as
+    /// long as those for glyphs. In a table for variations these are places of
+    /// other values, counted in bytes from `variants`.
+    Numbers { left: GlyphValues, right: GlyphValues, list: u64, variants: Option<u64> }
+    /// A machine notes glyphs and moves them by the values at `list`.
+    Machine { machine: AppleMachine, list: u64 }
+    /// A machine notes glyphs and attaches others to them. What it puts on each
+    /// other is listed at `list`.
+    Attachments { machine: AppleMachine, points: PointSource, list: u64 }
 }
 
 /// How many bytes a pair has: two glyphs and a value.
@@ -82,11 +103,10 @@ priv fn plain_kerning(data: [u8], table: TableRange, mut allowance: u64) -> Opti
         let cost = KERN_SUBTABLE_COST
         let subtable: Option<KerningSubtable> = .None
         if kern_subtable(body, kind, header_len) is .Some(kerning) {
-            let (first, second) = glyphs_to_kern(body, kerning)
-            cost += set_cost(first) + set_cost(second)
+            let (first, second, needs_second) = glyphs_to_kern(body, kerning, std.u32.MAX)
+            cost += kerning_cost(body, kerning, first, second)
             if kind <= 1 { cost += KERN_SHORTCUT_COST }
-            if kerning is .Machine(machine) { cost += machine_cost(body, machine) }
-            subtable = .Some(KerningSubtable { is_cross, range: place, kerning, first, second })
+            subtable = .Some(KerningSubtable { is_cross, range: place, kerning, first, second, needs_second })
         }
         is_allowed = pay_for_notes(mut allowance, cost)
         // Subtables for vertical text and for fonts with variations are left out.
@@ -100,6 +120,15 @@ priv fn plain_kerning(data: [u8], table: TableRange, mut allowance: u64) -> Opti
 /// others take for pairs and for machines.
 priv const KERN_SUBTABLE_COST: u64 = 312
 priv const KERN_SHORTCUT_COST: u64 = 512
+
+/// What is to be paid in addition for the glyphs and the machine of a subtable.
+priv fn kerning_cost(table: [u8], kerning: Kerning, first: NumberSet, second: NumberSet) -> u64 {
+    let cost = set_cost(first) + set_cost(second)
+    match kerning {
+        .Machine { machine, .. } | .Attachments { machine, .. } => cost + machine_cost(table, machine)
+        _ => cost
+    }
+}
 
 /// Where the subtables are. They end where a length cannot be right.
 priv fn kern_ranges(data: [u8], table: TableRange, is_apple: bool, count: u64) -> Vec<TableRange> {
@@ -132,7 +161,7 @@ priv fn kern_subtable(table: [u8], kind: u16, header_len: u64) -> Option<Kerning
             if table.len() < 8 { return .None }
             .Some(pair_list(table, 8, std.bytes.load_u16_be(table, 0).to_u64()))
         }
-        1 => .Some(.Machine(old_machine(table, .Kern)?))
+        1 => .Some(.Machine { machine: old_machine(table, .Kern)?, list: 0 })
         2 => {
             let left = place_past_header(number_at(table, 2)?, header_len)?
             let right = place_past_header(number_at(table, 4)?, header_len)?
@@ -170,10 +199,16 @@ priv fn values_from_first(table: [u8], at: u64) -> Option<GlyphValues> {
 }
 
 /// The glyphs that can be the first ones of a pair, or at which a machine
-/// starts, and those that can be the second ones.
-priv fn glyphs_to_kern(table: [u8], kerning: Kerning) -> (NumberSet, NumberSet) {
+/// starts, those that can be the second ones, or at which it does something, and
+/// whether the latter are needed. The font has `glyph_count` glyphs.
+priv fn glyphs_to_kern(
+    table: [u8],
+    kerning: Kerning,
+    glyph_count: u32,
+) -> (NumberSet, NumberSet, bool) {
     let first = NumberSet.default()
     let second = NumberSet.default()
+    let needs_second = false
     match kerning {
         .Pairs { list, count } => for i in 0..count {
             let pair = list + PAIR_LEN * i
@@ -189,9 +224,19 @@ priv fn glyphs_to_kern(table: [u8], kerning: Kerning) -> (NumberSet, NumberSet) 
             add_numbers(mut first, 0, last)
             add_numbers(mut second, 0, last)
         }
-        .Machine(machine) => first = starting_glyphs(table, machine, std.u32.MAX)
+        .Places { left, right, .. } | .Numbers { left, right, .. } => {
+            first = glyphs_with_values(table, left, glyph_count)
+            second = glyphs_with_values(table, right, glyph_count)
+        }
+        .Machine { machine, .. } | .Attachments { machine, .. } => {
+            first = starting_glyphs(table, machine, glyph_count)
+            if move acting_glyphs(table, machine, glyph_count) is .Some(set) {
+                second = set
+                needs_second = true
+            }
+        }
     }
-    (first, second)
+    (first, second, needs_second)
 }
 
 /// Adds the glyphs that a table of [[values_from_first]] says that it has, also
@@ -202,9 +247,12 @@ priv fn add_stated_glyphs(mut set: NumberSet, table: [u8], values: GlyphValues) 
 }
 
 /// The value for a pair of glyphs, if the subtable has one.
-priv fn value_of_pair(table: [u8], kerning: Kerning, left: u32, right: u32) -> Option<i32> {
-    match kerning {
-        .Pairs { list, count } => value_in_pairs(table, list, count, left, right)
+priv fn value_of_pair(table: [u8], subtable: KerningSubtable, left: u32, right: u32) -> Option<i32> {
+    match subtable.kerning {
+        .Pairs { list, count } => {
+            let value = value_in_pairs(table, list, count, left, right)?
+            if subtable.variants == 0 { .Some(value) } else { first_variant(table, 0, value) }
+        }
         .Rows { left: lefts, right: rights, rows, header_len } => {
             let place = (value_of_glyph(table, lefts, left) ?? 0).to_u64()
             let row = place_past_header(place, header_len)?
@@ -212,8 +260,43 @@ priv fn value_of_pair(table: [u8], kerning: Kerning, left: u32, right: u32) -> O
             signed_number_at(table, row + (value_of_glyph(table, rights, right) ?? 0).to_u64())
         }
         .Classes => value_of_classes(table, left, right)
-        .Machine(_) => .None
+        .Places { left: lefts, right: rights, list } => {
+            let place = sum_of_values(table, lefts, rights, left, right)?
+            let value = signed_number_at(table, list + place / 2 * 2)?
+            if subtable.variants == 0 { .Some(value) } else { first_variant(table, 0, value) }
+        }
+        .Numbers { left: lefts, right: rights, list, variants } => {
+            let at = list + lefts.size * sum_of_values(table, lefts, rights, left, right)?
+            if at + lefts.size > table.len() { return .None }
+            let value = if lefts.size == 2 {
+                std.bytes.load_i16_be(table, at).to_i32()
+            } else {
+                std.bytes.load_i32_be(table, at)
+            }
+            let .Some(start) = variants else { return .Some(value) }
+            first_variant(table, start, value - (value & 1))
+        }
+        .Machine { .. } | .Attachments { .. } => .None
     }
+}
+
+/// The sum of the values that two glyphs have in these tables. A glyph without
+/// a value counts 0.
+priv fn sum_of_values(
+    table: [u8],
+    lefts: GlyphValues,
+    rights: GlyphValues,
+    left: u32,
+    right: u32,
+) -> Option<u64> {
+    if left > 0xffff || right > 0xffff { return .None }
+    let on_left = value_of_glyph(table, lefts, left) ?? 0
+    .Some(on_left.to_u64() + (value_of_glyph(table, rights, right) ?? 0).to_u64())
+}
+
+/// The first of the values for variations that are `place` bytes after `start`.
+priv fn first_variant(table: [u8], start: u64, place: i32) -> Option<i32> {
+    if place < 0 { .None } else { signed_number_at(table, start + place.to_u64()) }
 }
 
 /// The value for a pair in a list. If the list is not sorted, that is what this
@@ -257,8 +340,11 @@ priv fn value_of_classes(table: [u8], left: u32, right: u32) -> Option<i32> {
 priv struct KerningRun {
     /// Glyphs that have a bit of it are kerned.
     mask: u32
-    /// Whether each glyph still goes up and down with the one before it. The
-    /// list is empty until a subtable moves glyphs up or down.
+    is_extended: bool
+    /// Whether the glyphs are in reverse order.
+    is_reversed: bool = false
+    /// Whether each glyph still goes up and down with another one. The list is
+    /// empty until a subtable moves glyphs up or down.
     follows: Vec<bool> = []
 }
 
@@ -271,25 +357,41 @@ priv fn apply_kerning(
     mask: u32,
     after_gpos: bool,
 ) {
-    let run = KerningRun { mask }
+    let run = KerningRun { mask, is_extended: kerning.is_extended }
     let seen = seen_glyphs(b)
     for subtable in kerning.subtables {
+        let has_machine = subtable.kerning is .Machine { .. } || subtable.kerning is .Attachments { .. }
         // After `GPOS` only pairs of glyphs are kerned, and only along the line.
-        if after_gpos && (subtable.is_cross || subtable.kerning is .Machine(_)) { continue }
+        if after_gpos && (subtable.is_cross || has_machine) { continue }
         if !has_glyph_of(b, seen, subtable.first) { continue }
+        if subtable.needs_second && !has_glyph_of(b, seen, subtable.second) { continue }
         if subtable.is_cross && run.follows.len() == 0 { follow_each_other(mut b, mut run) }
+        if subtable.is_backward != run.is_reversed { reverse_run(mut b, mut run) }
         let table: [u8] = font.data[subtable.range.start..subtable.range.end]
         match subtable.kerning {
-            .Machine(machine) => {
+            .Machine { machine, list } => if machine.is_old {
                 let noted = NotedGlyphs {}
                 run_machine(mut b, table, machine, { mut b, entry =>
                     kern_noted_glyphs(mut b, mut run, mut noted, subtable, table, entry)
+                })
+            } else {
+                let last = LastGlyphs {}
+                run_machine(mut b, table, machine, { mut b, entry =>
+                    kern_last_glyphs(mut b, mut run, mut last, subtable, table[list..], entry)
+                })
+            }
+            .Attachments { machine, points, list } => {
+                let noted: Option<u64> = .None
+                let actions = AttachActions { points, anchors: anchor_table(font), list: table[list..] }
+                run_machine(mut b, table, machine, { mut b, entry =>
+                    attach_to_noted(mut b, mut run, mut noted, actions, entry)
                 })
             }
             _ => kern_pairs(mut b, mut run, subtable, table)
         }
         if !b.ok { break }
     }
+    if run.is_reversed { reverse_run(mut b, mut run) }
     // A glyph that was moved up or down takes along those that follow it.
     if b.has_attachments && run.follows.len() > 1 { let _ = count_work(mut b, b.info.len()) }
 }
@@ -303,23 +405,36 @@ priv fn follow_each_other(mut b: ShapeBuffer, mut run: KerningRun) {
     }
 }
 
+/// Turns the order of the glyphs around, and that of what is known of them.
+priv fn reverse_run(mut b: ShapeBuffer, mut run: KerningRun) {
+    reverse_glyphs(mut b)
+    run.follows.reverse()
+    run.is_reversed = !run.is_reversed
+}
+
 /// Kerns each glyph with the next one. Marks between the two are passed over.
 priv fn kern_pairs(mut b: ShapeBuffer, mut run: KerningRun, subtable: KerningSubtable, table: [u8]) {
     let i: u64 = 0
+    let next: u64 = 0
     while i < b.info.len() {
         if b.info[i].mask & run.mask == 0 {
             i += 1
             continue
         }
-        let next = next_to_kern(mut b, i)
+        // The glyphs that were passed over all come before the same one.
+        if next <= i { next = next_to_kern(b, i) }
+        // To pass over a glyph is little work.
+        if next > i + 1 { let _ = count_work(mut b, (next - i - 1) / 32) }
         if next >= b.info.len() || b.info[next].mask & run.mask == 0 {
-            i = next + 1
+            // For `kerx` the glyphs that were passed over are tried as well. They
+            // find no pair either, but that is work.
+            i = if run.is_extended { i + 1 } else { next + 1 }
             continue
         }
         let (left, right) = (b.info[i].glyph, b.info[next].glyph)
         let can_be_pair = has_number(subtable.first, left) && has_number(subtable.second, right)
         let value = if can_be_pair {
-            value_of_pair(table, subtable.kerning, left, right) ?? 0
+            value_of_pair(table, subtable, left, right) ?? 0
         } else {
             0
         }
@@ -333,16 +448,13 @@ priv fn kern_pairs(mut b: ShapeBuffer, mut run: KerningRun, subtable: KerningSub
 
 /// The place of the next glyph after `i` that shows something and is no mark,
 /// or the end of the text.
-priv fn next_to_kern(mut b: ShapeBuffer, i: u64) -> u64 {
+priv fn next_to_kern(b: ShapeBuffer, i: u64) -> u64 {
     let next = i + 1
     while next < b.info.len() {
         let info = b.info[next]
         if !is_mark_glyph(info) && !is_ignorable(info) { break }
         next += 1
     }
-    // To pass over a glyph is little work.
-    let passed = next - i - 1
-    if passed > 0 { let _ = count_work(mut b, passed / 32) }
     next
 }
 

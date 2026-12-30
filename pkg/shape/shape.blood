@@ -161,6 +161,7 @@ priv fn place_glyphs(mut b: ShapeBuffer, font: Font, plan: ShapePlan) {
     b.positions = [GlyphPosition { advance: glyph_advance(font, info.glyph) } for info in b.info]
     if b.has_missing_spaces { widen_missing_spaces(mut b, font) }
     if plan.uses_gpos { apply_lookups(mut b, font, plan.gpos, true) }
+    if plan.uses_apple_kerning { apply_apple_kerning(mut b, font, plan.kern_mask, plan.uses_gpos) }
     if plan.uses_plain_kerning { apply_plain_kerning(mut b, font, plan.kern_mask, plan.uses_gpos) }
     zero_widths(mut b, plan)
     if b.has_attachments { move_attached_glyphs(mut b) }

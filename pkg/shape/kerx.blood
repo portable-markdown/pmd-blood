@@ -1,0 +1,256 @@
+/// The table `kerx`, which moves glyphs as `kern` does, but has longer numbers
+/// and more kinds of subtables.
+///
+/// Its machines keep the last eight glyphs that they noted, or attach glyphs to
+/// the last one. The points that they put on each other then are in the
+/// subtable or in the table `ankr`.
+namespace pmd.shape
+
+/// How many bytes come before the body of a subtable. The places in it count
+/// from there.
+priv const KERX_HEADER_LEN: u64 = 12
+
+/// What the notes about a subtable cost, besides those that
+/// [[kerning_cost]] counts.
+priv const KERX_SUBTABLE_COST: u64 = 816
+
+/// Where the points are that a machine puts on each other.
+@derive(Copy, Eq, Show)
+priv enum PointSource {
+    /// In the outlines of the glyphs. Nothing is attached by these.
+    Outlines
+    /// In the table `ankr`.
+    Anchors
+    /// In the subtable itself.
+    Subtable
+}
+
+/// Reads the table `kerx` at `table` in the file `data`, or gives `None` if it
+/// cannot be used. What the notes about its subtables cost is taken from
+/// `allowance`.
+priv fn extended_kerning(
+    data: [u8],
+    table: TableRange,
+    glyph_count: u32,
+    mut allowance: u64,
+) -> Option<KerningTable> {
+    if long_number_at(data[table.start..table.end], 4)? > MAX_APPLE_SUBTABLES { return .None }
+    let all = KerningTable { is_extended: true }
+    let list = TableRange { start: table.start + 8, end: table.end }
+    for range in parts_with_length(data, list, 0, 4) {
+        if range.end - range.start < KERX_HEADER_LEN { continue }
+        let coverage = std.bytes.load_u32_be(data, range.start + 4)
+        let variants = std.bytes.load_u32_be(data, range.start + 8).to_u64()
+        let place = TableRange { start: range.start + KERX_HEADER_LEN, end: range.end }
+        let body: [u8] = data[place.start..place.end]
+        let cost = KERX_SUBTABLE_COST
+        let subtable: Option<KerningSubtable> = .None
+        if kerx_subtable(body, coverage & 0xff, variants) is .Some(kerning) {
+            let (first, second, needs_second) = glyphs_to_kern(body, kerning, glyph_count)
+            cost += kerning_cost(body, kerning, first, second)
+            subtable = .Some(KerningSubtable {
+                is_cross: coverage & 0x4000_0000 != 0
+                is_backward: coverage & 0x1000_0000 != 0
+                range: place
+                kerning
+                variants
+                first
+                second
+                needs_second
+            })
+        }
+        if !pay_for_notes(mut allowance, cost) { break }
+        let is_vertical = coverage & 0x8000_0000 != 0
+        if !is_vertical && move subtable is .Some(subtable) { all.subtables.push(subtable) }
+    }
+    .Some(all)
+}
+
+/// How a subtable of `kerx` moves glyphs, or `None` if it cannot be read.
+priv fn kerx_subtable(table: [u8], kind: u32, variants: u64) -> Option<Kerning> {
+    match kind {
+        0 => {
+            if table.len() < 16 { return .None }
+            .Some(pair_list(table, 16, std.bytes.load_u32_be(table, 0).to_u64()))
+        }
+        1 => {
+            let machine = apple_machine(table, .Kern)?
+            let list = long_number_at(table, 16)?
+            if list > table.len() { .None } else { .Some(.Machine { machine, list }) }
+        }
+        2 => {
+            let left = glyph_values(table, kerx_place(table, 4)?, 2)?
+            let right = glyph_values(table, kerx_place(table, 8)?, 2)?
+            .Some(.Places { left, right, list: kerx_place(table, 12)? })
+        }
+        4 => {
+            let machine = apple_machine(table, .Attach)?
+            let flags = long_number_at(table, 16)?
+            let list = flags & 0xff_ffff
+            if list > table.len() { return .None }
+            let points: PointSource = match flags >> 30 {
+                0 => .Outlines
+                1 => .Anchors
+                2 => .Subtable
+                _ => return .None
+            }
+            .Some(.Attachments { machine, points, list })
+        }
+        6 => {
+            let size: u64 = if long_number_at(table, 0)? & 1 == 0 { 2 } else { 4 }
+            let left = glyph_values(table, kerx_place(table, 8)?, size)?
+            let right = glyph_values(table, kerx_place(table, 12)?, size)?
+            let list = kerx_place(table, 16)?
+            let others: Option<u64> = .None
+            if variants != 0 { others = .Some(kerx_place(table, 20)?) }
+            .Some(.Numbers { left, right, list, variants: others })
+        }
+        _ => .None
+    }
+}
+
+/// The place that the four bytes at `at` give, or `None` if they give none in
+/// the subtable.
+priv fn kerx_place(table: [u8], at: u64) -> Option<u64> {
+    let place = place_past_header(long_number_at(table, at)?, KERX_HEADER_LEN)?
+    if place > table.len() { .None } else { .Some(place) }
+}
+
+/// The places of the last eight glyphs that a machine of `kerx` noted, in a
+/// ring.
+priv struct LastGlyphs {
+    /// A place of the ring that was not used yet stands for the first glyph.
+    places: [u64; 8] = [0; 8]
+    /// Where the next one goes.
+    next: u64 = 0
+    is_empty: bool = true
+}
+
+/// Notes the current glyph if the entry asks for it, and moves the noted ones,
+/// the last one first, if the entry has the number of a value in `list`. The
+/// values go on from there to one that is -1. The glyphs stay noted.
+priv fn kern_last_glyphs(
+    mut b: ShapeBuffer,
+    mut run: KerningRun,
+    mut last: LastGlyphs,
+    subtable: KerningSubtable,
+    list: [u8],
+    entry: MachineEntry,
+) {
+    if entry.flags & ENTRY_NOTES != 0 {
+        last.places[last.next] = b.idx
+        last.next = (last.next + 1) % 8
+        last.is_empty = false
+    }
+    if !entry.acts || last.is_empty { return }
+    let step = std.num.max(subtable.variants, 1)
+    let number = entry.first.to_u64()
+    let at = last.next
+    loop {
+        // Many glyphs can ask for the same long list.
+        if b.work_left <= 0 {
+            b.ok = false
+            return
+        }
+        b.work_left -= 1
+        let .Some(value) = signed_number_at(list, 2 * number) else { return }
+        if value == -1 || 2 * (number + step) > list.len() { return }
+        number += step
+        at = (at + 7) % 8
+        let place = last.places[at]
+        // The end of the text can be noted too.
+        if place >= b.info.len() { continue }
+        count_joined(mut b, place, b.idx + 1)
+        kern_glyph(mut b, mut run, place, value, subtable.is_cross)
+    }
+}
+
+/// What a machine that attaches glyphs puts on each other.
+priv struct AttachActions {
+    points: PointSource
+    /// The table `ankr`, if the font has it.
+    anchors: Option<AnchorTable>
+    /// The numbers of two points or, if the subtable has the points itself,
+    /// these two: that of the noted glyph and that of the current one.
+    list: [u8]
+}
+
+/// Attaches the current glyph to the noted one if the entry has the number of
+/// an action, and then notes it if the entry asks for that.
+priv fn attach_to_noted(
+    mut b: ShapeBuffer,
+    mut run: KerningRun,
+    mut noted: Option<u64>,
+    actions: AttachActions,
+    entry: MachineEntry,
+) {
+    if noted is .Some(place) && entry.acts && b.idx < b.info.len() {
+        if !attach_glyph(mut b, mut run, actions, entry.first.to_u64(), place) { return }
+    }
+    if entry.flags & ENTRY_NOTES != 0 { noted = .Some(b.idx) }
+}
+
+/// Attaches the current glyph to that at `place` by the action with this
+/// number. Gives whether there is such an action.
+priv fn attach_glyph(
+    mut b: ShapeBuffer,
+    mut run: KerningRun,
+    actions: AttachActions,
+    number: u64,
+    place: u64,
+) -> bool {
+    let distance = place.to_i64() - b.idx.to_i64()
+    // It counts in the order of the text.
+    if run.is_reversed { distance = -distance }
+    if distance < std.i16.MIN.to_i64() || distance > std.i16.MAX.to_i64() {
+        b.positions[b.idx].attached_to = 0
+        return true
+    }
+    let list = actions.list
+    match actions.points {
+        .Outlines => return true
+        .Anchors => if actions.anchors is .Some(anchors) {
+            let .Some(own_number) = number_at(list, 4 * number + 2) else { return false }
+            let base_number = std.bytes.load_u16_be(list, 4 * number).to_u64()
+            let (base_x, base_y) = anchor_point(anchors, b.info[place].glyph, base_number)
+            let (x, y) = anchor_point(anchors, b.info[b.idx].glyph, own_number)
+            b.positions[b.idx].x = base_x - x
+            b.positions[b.idx].y = base_y - y
+        }
+        .Subtable => {
+            let at = 8 * number
+            let .Some(y) = signed_number_at(list, at + 6) else { return false }
+            let x = std.bytes.load_i16_be(list, at + 4).to_i32()
+            b.positions[b.idx].x = std.bytes.load_i16_be(list, at).to_i32() - x
+            b.positions[b.idx].y = std.bytes.load_i16_be(list, at + 2).to_i32() - y
+        }
+    }
+    let height = height_in_run(b, run, place)
+    b.positions[b.idx] = GlyphPosition {
+        y: b.positions[b.idx].y.saturating_add(height)
+        attached_to: distance.to_i32()
+        attached_as_mark: true
+        ..b.positions[b.idx]
+    }
+    if run.follows.len() > 0 { run.follows[b.idx] = true }
+    b.has_attachments = true
+    true
+}
+
+/// How high a glyph is over the line, with all glyphs that it follows up and
+/// down. This is [[height_on_line]] for glyphs that can be in reverse order.
+priv fn height_in_run(b: ShapeBuffer, run: KerningRun, place: u64) -> i32 {
+    let at = place
+    let height = b.positions[at].y
+    // Glyphs can follow each other in a circle.
+    for _ in 1..b.positions.len() {
+        let position = b.positions[at]
+        if position.attached_to == 0 || position.attached_as_mark { break }
+        let distance = position.attached_to.to_i64()
+        let next = at.to_i64() + (if run.is_reversed { -distance } else { distance })
+        if next < 0 || next >= b.positions.len().to_i64() { break }
+        at = next.to_u64()
+        height = height.saturating_add(b.positions[at].y)
+    }
+    height
+}

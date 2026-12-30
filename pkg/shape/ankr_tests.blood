@@ -1,0 +1,77 @@
+namespace pmd.shape
+
+/// A table `ankr` with these points for the glyphs from 0 on.
+priv fn made_anchors(points: [Vec<[i32; 2]>]) -> Vec<u8> {
+    let places: Vec<u32> = [0]
+    let words: Vec<u32> = []
+    for list in points {
+        places.push(2 * words.len().to_u32())
+        add_words(mut words, [0, list.len().to_u32()])
+        for point in list { add_words(mut words, [point[0].to_u32(), point[1].to_u32()]) }
+    }
+    let table: Vec<u32> = [0, 0, 0, 12, 0, 12 + 2 * places.len().to_u32()]
+    add_words(mut table, places)
+    add_words(mut table, words)
+    table_words(table)
+}
+
+/// The points of four glyphs.
+priv fn example_anchors() -> Vec<Vec<[i32; 2]>> {
+    [[[-20, 20]], [[42, -10], [-200, 300], [-0x8000, 0x7fff]], [[0, 4]], [[0, 0], [64, -64]]]
+}
+
+/// The table `ankr` of a font that has these bytes for it.
+priv fn point_of_bytes(move bytes: Vec<u8>, glyph: u32, number: u64) -> (i32, i32) fails { std.NotFound } {
+    let font = font_of_tables([("ankr", bytes)])?
+    anchor_point(anchor_table(font).get()?, glyph, number)
+}
+
+test "anchor points" {
+    let lists = example_anchors()
+    let font = font_of_tables([("ankr", made_anchors(lists))])?
+    let anchors = anchor_table(font).get()?
+    for glyph in 0..lists.len() {
+        for number in 0..lists[glyph].len() {
+            let point = lists[glyph][number]
+            assert point_in_table(anchors, glyph.to_u32(), number) == .Some((point[0], point[1]))
+        }
+        assert point_in_table(anchors, glyph.to_u32(), lists[glyph].len()) == .None
+    }
+    // Glyphs that the table does not have.
+    assert point_in_table(anchors, 400, 0) == .None
+    assert point_in_table(anchors, 0x1_0001, 0) == .None
+}
+
+test "a point that is missing is the origin of the glyph" {
+    let bytes = made_anchors(example_anchors())
+    assert point_of_bytes(bytes.clone(), 1, 1)? == (-200, 300)
+    assert point_of_bytes(bytes.clone(), 1, 3)? == (0, 0)
+    assert point_of_bytes(bytes.clone(), 400, 0)? == (0, 0)
+    // The last list is not whole.
+    let cut = bytes.clone()
+    cut.truncate(bytes.len() - 1)
+    assert point_of_bytes(cut.clone(), 3, 0)? == (0, 0)
+    assert point_of_bytes(cut, 2, 0)? == (0, 4)
+    // The number of points of glyph 1 is so high that no table has them all.
+    let broken = bytes.clone()
+    broken[22 + 8] = 0xff
+    assert point_of_bytes(broken, 1, 0)? == (0, 0)
+}
+
+test "a table whose parts are missing has no points" {
+    let bytes = made_anchors(example_anchors())
+    // Where the places of the lists are, and where the lists start.
+    for at in [4u64, 8] {
+        let broken = bytes.clone()
+        broken[at] = 0xff
+        assert point_of_bytes(broken, 1, 1)? == (0, 0)
+    }
+    let broken = bytes.clone()
+    broken[7] = 0
+    assert point_of_bytes(broken, 1, 1)? == (0, 0)
+    // Without a whole header there is no table at all.
+    for (len, is_there) in [(0u64, false), (11, false), (12, true)] {
+        let font = font_of_tables([("ankr", bytes[..len].to_vec())])?
+        assert (anchor_table(font) is .Some(_)) == is_there
+    }
+}

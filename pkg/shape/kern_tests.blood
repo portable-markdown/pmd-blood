@@ -31,7 +31,7 @@ priv fn kern_of_bytes(bytes: [u8]) -> Option<KerningTable> {
 
 /// The value that a subtable has for a pair of glyphs.
 priv fn value_in_subtable(bytes: [u8], subtable: KerningSubtable, left: u32, right: u32) -> Option<i32> {
-    value_of_pair(bytes[subtable.range.start..subtable.range.end], subtable.kerning, left, right)
+    value_of_pair(bytes[subtable.range.start..subtable.range.end], subtable, left, right)
 }
 
 /// A text of these glyphs, all of which are to be kerned and take 1000 units.
