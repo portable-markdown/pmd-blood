@@ -246,3 +246,65 @@ test "a font with a broken table has no outlines" {
         assert (Font.read(made_font(tables_around(short, 1, 1000))).get()?).outline(0) == ""
     }
 }
+
+/// A file that is only the table `CFF `, with these entries in its first DICT
+/// and one glyph.
+priv fn bare_programs(entries: str) -> Vec<u8> {
+    let programs = cff_list([made_program("5 hlineto 5 vlineto endchar")])
+    made_cff(made_dict("$entries 1000 CharStrings"), [], programs)
+}
+
+test "a file can have nothing around its programs" {
+    let reach = "-10 -200.5 1000 900 FontBBox"
+    let line = "-75 UnderlinePosition 40 UnderlineThickness"
+    let font = Font.read(bare_programs("$reach $line")).get()?
+    assert !font.is_variable()
+    assert font.units_per_em() == 1000
+    assert font.line_extent() == .Some(LineExtent { ascender: 900, descender: -200 })
+    // The number in the file is that of the middle of the line.
+    assert font.underline() == .Some(Rule { position: -55, thickness: 40 })
+    assert font.strike_through() == .None
+    assert font.glyph('A') == .None
+    assert font.outline(0) == "M0,0 L5,0 L5,5 Z"
+    assert font.outline(1) == ""
+}
+
+test "the matrix of a font without tables says how large its em is" {
+    let font = Font.read(bare_programs("0.0005 0 0 0.0005 0 0 FontMatrix")).get()?
+    assert font.units_per_em() == 2000
+    assert font.outline(0) == "M0,0 L5,0 L5,5 Z"
+    // What a font does not say has the usual numbers.
+    assert font.line_extent() == .Some(LineExtent { ascender: 0, descender: 0 })
+    assert font.underline() == .Some(Rule { position: -75, thickness: 50 })
+    let small = Font.read(bare_programs("0.1 0 0 0.1 0 0 FontMatrix")).get()?
+    assert small.units_per_em() == 1000
+}
+
+/// The same file with a header that starts with this text. The third byte is
+/// the length of the header.
+priv fn with_header(cff: [u8], text: str) -> Vec<u8> {
+    let len = text.byte(2).to_u64()
+    let bytes: [u8] = text
+    let out = bytes.to_vec()
+    while out.len() < len { out.push(0) }
+    out.append_copy(cff[4..1004 - len].to_vec())
+    out.append_copy(cff[1000..].to_vec())
+    out
+}
+
+test "a file that starts like another kind of font is not read" {
+    let cff = bare_programs("")
+    let bare = Font.read(with_header(cff, "%!PS-Adobe-3.0 Resource-Font")).get()?
+    assert bare.outline(0) == "M0,0 L5,0 L5,5 Z"
+    // Type 1, also with the length of its text before it, and a collection.
+    assert Font.read(with_header(cff, "%!PS-Adobe-3.0 Resource-CIDFont")).is_none()
+    assert Font.read(with_header(cff, "%!PS-AdobeFont-1.0: Made")).is_none()
+    assert Font.read(with_header(cff, "%!FontType1-1.0: Made")).is_none()
+    assert Font.read(with_header(cff, "12P456%!PS-AdobeFont-1.0: Made")).is_none()
+    assert Font.read(with_header(cff, "ttcf")).is_none()
+}
+
+test "a file without programs is not read" {
+    assert Font.read(made_cff(made_dict("20 1000 Private"), [], [])).is_none()
+    assert Font.read(made_cff([], [], [])).is_none()
+}

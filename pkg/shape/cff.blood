@@ -47,6 +47,67 @@ priv fn font_programs(font: Font) -> Option<ProgramGlyphs> {
     program_glyphs(font.data, table, .Some(font.units_per_em().to_i32()))
 }
 
+/// Reads a file that has nothing around its table `CFF `, or gives `None` if
+/// it is something else. Such a font has no characters, only glyphs.
+priv fn read_bare_programs(mut font: Font) -> Option<()> {
+    if collection_start(font.data).is_some() || is_type1(font.data) { return .None }
+    let table = TableRange { start: 0, end: font.data.len() }
+    let glyphs = program_glyphs(font.data, table, .None)?
+    font.metrics = metrics_of_programs(font.data, glyphs.units_per_em)?
+    font.outlines = Outlines { count: glyphs.programs.count.to_u32(), source: .Programs(glyphs) }
+    .Some(())
+}
+
+/// Whether a file is a font of Type 1, which is text and may have six other
+/// bytes before it.
+priv fn is_type1(data: [u8]) -> bool {
+    for start in [0u64, 6] {
+        if start > data.len() { return false }
+        let head = data[start..]
+        if std.bytes.starts_with(head, b"%!PS-AdobeFont") { return true }
+        if std.bytes.starts_with(head, b"%!FontType") { return true }
+        if std.bytes.starts_with(head, b"%!PS-Adobe-3.0 Resource-CIDFont") { return true }
+    }
+    false
+}
+
+/// What the first DICT says of a font without other tables.
+priv fn metrics_of_programs(cff: [u8], units_per_em: i32) -> Option<FontMetrics> {
+    let (top, _) = cff_start(cff)?
+    let lowest: i32 = 0
+    let highest: i32 = 0
+    let position = -100 * FIXED_ONE
+    let thickness = 50 * FIXED_ONE
+    let reader = DictReader.default()
+    while next_dict_entry(cff[top.start..top.end], mut reader) is .Some(entry) {
+        match entry {
+            .Reach(low, high) => {
+                lowest = low
+                highest = high
+            }
+            .UnderlinePosition(stated) => position = stated
+            .UnderlineThickness(stated) => thickness = stated
+            _ => {}
+        }
+    }
+    // The stated position is that of the middle of the line.
+    let top_of_line = position.to_i64() + (thickness >> 1).to_i64()
+    .Some(FontMetrics {
+        units_per_em: usable_units_per_em(units_per_em.to_i64()),
+        line: .Some(LineExtent {
+            ascender: whole_units(highest.to_i64()),
+            descender: whole_units(lowest.to_i64()),
+        }),
+        underline: .Some(Rule {
+            position: whole_units(top_of_line),
+            thickness: whole_units(thickness.to_i64()),
+        }),
+    })
+}
+
+/// A number that counts 65536ths as the nearest whole one.
+priv fn whole_units(bits: i64) -> i64 { (bits + 0x8000) >> 16 }
+
 /// The glyphs of the table `CFF ` that is at `table` in the file, or `None` if
 /// nothing can be drawn with it. Without `units_per_em` its matrix says how
 /// many units an em has.

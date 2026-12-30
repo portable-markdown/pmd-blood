@@ -20,20 +20,22 @@ pub struct Font {
 
 /// Reads the font file `data`, or gives `None` if it is not one.
 pub fn Font.read(move data: Vec<u8>) -> Option<Font> {
-    let directory = font_directory(data)?
-    let tables = table_ranges(data, directory)
+    let directory = font_directory(data)
     let font = Font {
         data,
-        tables,
+        tables: std.BTreeMap.new(),
         metrics: FontMetrics.default(),
         other_glyphs: CharMap.default(),
         glyphs: CharMap.default(),
         outlines: Outlines.default(),
     }
+    if directory is .Some(directory) { font.tables = table_ranges(font.data, directory) }
     font.metrics = metrics_of_tables(font)
     if table_range(font, b"DMAP") is .Some(range) { font.other_glyphs = char_map(font.data, range) }
     if table_range(font, b"cmap") is .Some(range) { font.glyphs = char_map(font.data, range) }
     font.outlines = outlines_of_tables(font)
+    // A file without tables may still be what the table `CFF ` holds.
+    if directory.is_none() { read_bare_programs(mut font)? }
     .Some(font)
 }
 
