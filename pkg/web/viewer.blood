@@ -1,0 +1,360 @@
+/// What a web page needs to show a PMD file: the library as a WebAssembly
+/// module.
+///
+/// A [[pmd.web.Viewer]] opens a file and gives its pages as SVG, the words
+/// and links of each page for the layer that a reader selects text and
+/// follows links on, the embedded fonts, and the file as a PDF. Everything a
+/// page gets is text as JSON or SVG, or bytes.
+namespace pmd.web
+
+/// A file that a page has opened.
+@derive(Default)
+pub struct Viewer {
+    priv source: str = ""
+    priv doc: Option<pmd.Document> = .None
+    priv layout: Option<pmd.layout.Layout> = .None
+    /// Whether the file has a layout section that is not the layout of its
+    /// document. The pages are then what the section says.
+    priv stale: bool = false
+    /// The layout of the document of such a file, if it can be laid out.
+    priv fresh: Option<pmd.layout.Layout> = .None
+}
+
+/// Why there is no answer, in words for the reader.
+@derive(Eq, Show)
+pub struct Failure { pub why: str }
+
+/// The failure that says what is wrong with a file.
+priv fn failure(e: pmd.Error) -> Failure { Failure { why: "$e" } }
+
+/// Writes text as a JSON string.
+priv fn push_string(mut out: std.text.Builder, text: str) {
+    out.push_byte('"')
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= ' ' && b != '"' && b != '\\' { continue }
+        out.push_str(text[from..i])
+        from = i + 1
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            _ => {
+                out.push_str("\\u")
+                out.push_hex(b.to_u64(), 4, .Lower)
+            }
+        }
+    }
+    out.push_str(text[from..])
+    out.push_byte('"')
+}
+
+/// Writes units as points, with as many decimals as are needed.
+priv fn push_points(mut out: std.text.Builder, units: i64) {
+    let size = units.unsigned_abs()
+    if units < 0 { out.push_byte('-') }
+    out.push_u64(size / 1000)
+    let part = size % 1000
+    if part == 0 { return }
+    out.push_byte('.')
+    // Each digit in its turn, until the ones left are zeros.
+    let place: u64 = 100
+    while part > 0 {
+        out.push_u64(part / place)
+        part %= place
+        place /= 10
+    }
+}
+
+/// Writes numbers in points, each after a comma.
+priv fn push_numbers(mut out: std.text.Builder, numbers: [i64]) {
+    for number in numbers {
+        out.push_byte(',')
+        push_points(mut out, number)
+    }
+}
+
+/// Writes a comma if something is written already.
+priv fn push_comma(mut out: std.text.Builder) {
+    if !out.is_empty() { out.push_byte(',') }
+}
+
+/// Something that is wrong with a file, or may be.
+priv struct Found { error: pmd.Error, warning: bool }
+
+priv fn push_problem(mut out: std.text.Builder, found: Found) {
+    out.push_str("{\"line\":${found.error.line},\"code\":")
+    push_string(mut out, found.error.code)
+    out.push_str(",\"message\":")
+    push_string(mut out, found.error.message)
+    out.push_str(",\"warning\":${found.warning}}")
+}
+
+/// Lays a document out, or paints what its layout section says: a viewer
+/// does not lay out a document that has its layout recorded.
+priv fn pages(doc: pmd.Document) -> pmd.layout.Layout fails { pmd.Error } {
+    if doc.layout.is_some() { pmd.layout.paint(doc)? } else { pmd.layout.layout(doc)? }
+}
+
+/// Opens a file, and says as JSON what a page shows of it before any of its
+/// pages: whether it is valid, with every problem found; its title and
+/// language; how many pages it has and how large they are; the label of each
+/// page; how many fonts it embeds; the place of every id; and its headings
+/// with their places.
+///
+/// A layout section is painted as it is, and checked: `stale` says whether it
+/// is another layout than that of the document, and the problems then say
+/// where the two part.
+pub fn Viewer.open(mut viewer: Viewer, move source: str) -> str {
+    viewer = Viewer { source: move source }
+    let problems: Vec<Found> = []
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    match try pmd.parse(viewer.source) {
+        .Err(error) => problems.push(Found { error: error.clone(), warning: false })
+        .Ok(doc) => {
+            for error in pmd.check(doc) { problems.push(Found { error: error.clone(), warning: false }) }
+            for key in ["title", "lang"] {
+                let .Some(value) = doc.meta_value(key) else { continue }
+                out.push_str("\"$key\":")
+                push_string(mut out, value)
+                out.push_byte(',')
+            }
+            out.push_str("\"recorded\":${doc.layout.is_some()},")
+            if problems.is_empty() { lay_out(mut viewer, doc, mut out, mut problems) }
+            viewer.doc = .Some(doc)
+        }
+    }
+    out.push_str("\"stale\":${viewer.stale},")
+    out.push_str("\"valid\":${viewer.layout.is_some()},\"problems\":[")
+    for i in 0..problems.len() {
+        if i > 0 { out.push_byte(',') }
+        push_problem(mut out, problems[i])
+    }
+    out.push_str("]}")
+    out.finish()
+}
+
+/// Gives the viewer the pages of its document, and writes what
+/// [[pmd.web.Viewer.open]] says of them.
+priv fn lay_out(mut viewer: Viewer, doc: pmd.Document, mut out: std.text.Builder, mut problems: Vec<Found>) {
+    let layout = pages(doc) catch {
+        error => {
+            problems.push(Found { error, warning: false })
+            return
+        }
+    }
+    if doc.layout is .Some(section) {
+        match try pmd.layout.layout(doc) {
+            .Ok(fresh) => {
+                if (try fresh.confirm(section)) is .Err(error) {
+                    problems.push(Found { error: error.clone(), warning: false })
+                    viewer.stale = true
+                    viewer.fresh = .Some(fresh)
+                }
+            }
+            .Err(error) => {
+                problems.push(Found { error: error.clone(), warning: false })
+                viewer.stale = true
+            }
+        }
+    }
+    describe(mut out, layout, doc)
+    for warning in layout.warnings { problems.push(Found { error: warning.clone(), warning: true }) }
+    viewer.layout = .Some(layout)
+}
+
+/// Where something is: the page, counted from zero, and how far down it is.
+@derive(Copy)
+priv struct Place { page: u64, y: i64 }
+
+/// Writes what [[pmd.web.Viewer.open]] says of the pages, each entry before a
+/// comma.
+priv fn describe(mut out: std.text.Builder, layout: pmd.layout.Layout, doc: pmd.Document) {
+    out.push_str("\"pages\":${layout.pages.len()},\"width\":")
+    push_points(mut out, layout.page.width)
+    out.push_str(",\"height\":")
+    push_points(mut out, layout.page.height)
+    out.push_str(",\"labels\":[")
+    for i in 0..layout.labels.len() {
+        if i > 0 { out.push_byte(',') }
+        push_string(mut out, layout.labels[i])
+    }
+    out.push_str("],\"faces\":${layout.faces().len()},")
+
+    // The place of each id is where it is first, and the place of each
+    // heading where the heading starts.
+    let headings = doc.heading_list()
+    let places: Vec<Option<Place>> = Vec.filled(headings.len(), .None)
+    let anchors = std.text.Builder.new()
+    let seen: Set<str> = Set.new()
+    for page in 0..layout.pages.len() {
+        for item in layout.pages[page] {
+            match item {
+                .Anchor { y, id, .. } => {
+                    if !seen.insert(id.clone()) { continue }
+                    push_comma(mut anchors)
+                    push_string(mut anchors, id)
+                    anchors.push_str(":[$page")
+                    push_numbers(mut anchors, [y])
+                    anchors.push_byte(']')
+                }
+                .Heading { y, heading, .. } => {
+                    if heading < places.len() && places[heading].is_none() {
+                        places[heading] = .Some(Place { page, y })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let outline = std.text.Builder.new()
+    for i in 0..headings.len() {
+        let .Some(place) = places[i] else { continue }
+        push_comma(mut outline)
+        outline.push_str("[${headings[i].level},")
+        push_string(mut outline, pmd.text_of(headings[i].content))
+        outline.push_str(",${place.page}")
+        push_numbers(mut outline, [place.y])
+        outline.push_byte(']')
+    }
+    out.push_str("\"anchors\":{")
+    out.push_str(anchors.finish())
+    out.push_str("},\"outline\":[")
+    out.push_str(outline.finish())
+    out.push_str("],")
+}
+
+/// A page as an SVG document. Pages are counted from zero.
+pub fn Viewer.page(viewer: Viewer, index: u64) -> Option<str> {
+    if viewer.layout is .Some(layout) && index < layout.pages.len() { .Some(layout.page_svg(index)) } else { .None }
+}
+
+/// What a reader selects and follows on a page, as JSON: every word with its
+/// left end, its baseline, its size, its face and its text, every part of a
+/// link with its box and what it leads to, and every form field with its
+/// name, its kind, the value it stands for if it is a choice, what the form
+/// section gives it, its box, and the face and the size of what is typed into
+/// it. Lengths are in points from the top left corner of the page.
+pub fn Viewer.text(viewer: Viewer, index: u64) -> Option<str> {
+    let .Some(layout) = viewer.layout else { return .None }
+    let .Some(doc) = viewer.doc else { return .None }
+    if index >= layout.pages.len() { return .None }
+    let kinds: Map<str, str> = Map.new()
+    for field in doc.field_list() {
+        if !kinds.contains(field.name) { kinds.insert(field.name.clone(), field.kind.clone()) }
+    }
+    let words = std.text.Builder.new()
+    let links = std.text.Builder.new()
+    let fields = std.text.Builder.new()
+    for item in layout.pages[index] {
+        match item {
+            .Text(run) => {
+                push_comma(mut words)
+                words.push_str("[${run.face}")
+                push_numbers(mut words, [run.x, run.baseline, run.size])
+                words.push_byte(',')
+                push_string(mut words, run.text)
+                words.push_byte(']')
+            }
+            .Link { x, y, width, height, target } => {
+                push_comma(mut links)
+                links.push_byte('[')
+                push_string(mut links, target)
+                push_numbers(mut links, [x, y, width, height])
+                links.push_byte(']')
+            }
+            .Field(box) => {
+                let .Some(kind) = kinds.get_view(box.name) else { continue }
+                push_comma(mut fields)
+                fields.push_byte('[')
+                push_string(mut fields, box.name)
+                fields.push_byte(',')
+                push_string(mut fields, kind)
+                fields.push_byte(',')
+                if box.value is .Some(value) { push_string(mut fields, value) } else { fields.push_str("null") }
+                fields.push_byte(',')
+                if doc.form_value(box.name) is .Some(value) { push_string(mut fields, value) } else { fields.push_str("null") }
+                push_numbers(mut fields, [box.x, box.y, box.width, box.height])
+                fields.push_str(",${box.face}")
+                push_numbers(mut fields, [box.size])
+                fields.push_byte(']')
+            }
+            _ => {}
+        }
+    }
+    .Some("{\"words\":[${words.finish()}],\"links\":[${links.finish()}],\"fields\":[${fields.finish()}]}")
+}
+
+/// The font file of a face, as the document embeds it. Faces are counted as
+/// the words of [[pmd.web.Viewer.text]] count them.
+pub fn Viewer.face(viewer: Viewer, index: u64) -> Option<Vec<u8>> {
+    let .Some(layout) = viewer.layout else { return .None }
+    let .Some(doc) = viewer.doc else { return .None }
+    let faces = layout.faces()
+    if index >= faces.len() { return .None }
+    let .Some(asset) = doc.asset(faces[index]) else { return .None }
+    (try asset.bytes()).ok()
+}
+
+/// Why the file has no document.
+priv fn unreadable(viewer: Viewer) -> Failure {
+    match try pmd.parse(viewer.source) {
+        .Ok(_) => Failure { why: "no document is open" }
+        .Err(e) => failure(e)
+    }
+}
+
+/// The pages as a PDF file. A layout section that is not the layout of the
+/// document gives none: the file would show what the document does not say.
+pub fn Viewer.pdf(viewer: Viewer) -> Vec<u8> fails { Failure } {
+    let .Some(layout) = viewer.layout else { fail Failure { why: "no document is open" } }
+    if viewer.stale { fail Failure { why: "the layout section is not the layout of this document" } }
+    let .Some(doc) = viewer.doc else { fail unreadable(viewer) }
+    layout.pdf(doc) catch { e => fail failure(e) }
+}
+
+/// The structure of the document as JSON.
+pub fn Viewer.json(viewer: Viewer) -> str fails { Failure } {
+    if viewer.doc is .Some(doc) { pmd.to_json(doc) } else { fail unreadable(viewer) }
+}
+
+/// The layout section that the layout of the document gives: not what a stale
+/// layout section says.
+pub fn Viewer.record(viewer: Viewer) -> Option<str> {
+    let own: view Option<pmd.layout.Layout> = if viewer.stale { viewer.fresh } else { viewer.layout }
+    if own is .Some(layout) { .Some(layout.record()) } else { .None }
+}
+
+/// The file with the layout of its document in its layout section.
+pub fn Viewer.recorded(viewer: Viewer) -> str fails { Failure } {
+    let .Some(record) = viewer.record() else { fail Failure { why: "there is no layout to record" } }
+    pmd.with_layout(viewer.source, .Some(record)) catch { e => fail failure(e) }
+}
+
+/// The file with `value` as what its form section gives the field `name`, and
+/// nothing else changed. An empty value leaves the field with no entry. The
+/// open file stays as it is. A layout section is recorded again.
+pub fn Viewer.fill(viewer: Viewer, name: str, value: str) -> str fails { Failure } {
+    let filled = pmd.with_field(viewer.source, name, .Some(value)) catch { e => fail failure(e) }
+    record_again(move filled)?
+}
+
+/// The file with every cell that a formula is about holding what the formula
+/// gives. The open file stays as it is. A layout section is recorded again.
+pub fn Viewer.recalculate(viewer: Viewer) -> str fails { Failure } {
+    let text = pmd.recalculated(viewer.source) catch { e => fail failure(e) }
+    record_again(move text)?
+}
+
+/// A text that was changed, with its layout recorded again if it has one
+/// recorded: section 10.3 of `LAYOUT.md`. A text that is not valid is given
+/// back as it is, for [[pmd.web.Viewer.open]] to say why.
+priv fn record_again(move text: str) -> str fails { Failure } {
+    let doc = pmd.parse(text) catch { pmd.Error { .. } => return text }
+    if doc.layout.is_none() || !pmd.check(doc).is_empty() { return text }
+    let layout = pmd.layout.layout(doc) catch { e => fail failure(e) }
+    pmd.with_layout(text, .Some(layout.record())) catch { e => fail failure(e) }
+}

@@ -1,0 +1,176 @@
+/// The functions of the WebAssembly module.
+///
+/// A page and the module share the module's memory and nothing else. To open
+/// a file, a page asks `pmd_input` for room, writes the file there and calls
+/// `pmd_open`. Every function leaves its answer in one buffer, which
+/// `pmd_result` and `pmd_result_len` give, and returns 1, or 0 if the answer
+/// is a message that says what went wrong. The buffer holds until the next
+/// call.
+namespace pmd.web
+
+/// What the functions share.
+@derive(Default)
+priv struct State {
+    viewer: Viewer = .{}
+    input: Vec<u8> = []
+    result: Vec<u8> = []
+}
+
+/// The functions of `kept.c`.
+extern service Kept {
+    fn state() -> u64 = "pmd_kept_state"
+    fn keep_state(handle: u64) = "pmd_keep_state"
+    fn address(bytes: [u8]) -> std.ffi.Ptr<u8> = "pmd_address"
+}
+
+/// The handle of the state, which is made when it is first asked for.
+priv fn state() -> u64 needs { Kept } {
+    let kept = Kept.state()
+    if kept != 0 { return kept }
+    let made = std.hot.box_new(State {})
+    Kept.keep_state(made)
+    made
+}
+
+/// Runs `answer` on the open file and keeps what it gives.
+priv fn reply(answer: (mut State) -> Result<Vec<u8>, Failure>) -> u32 needs { Kept } {
+    let handle = state()
+    let now = std.hot.box_take<State>(handle)
+    let ok: u32 = match move answer(mut now) {
+        .Ok(result) => {
+            now.result = move result
+            1
+        }
+        .Err(failure) => {
+            now.result = std.bytes.of_str(failure.why)
+            0
+        }
+    }
+    std.hot.box_put(handle, move now)
+    ok
+}
+
+/// An answer that is text.
+priv fn text_bytes(move answer: Result<str, Failure>) -> Result<Vec<u8>, Failure> {
+    match move answer {
+        .Ok(text) => .Ok(std.bytes.Bytes.into_vec(std.text.into_bytes(move text)))
+        .Err(failure) => .Err(move failure)
+    }
+}
+
+/// An answer that there may be none of.
+priv fn numbered<T>(move answer: Option<T>, what: str) -> Result<T, Failure> {
+    match move answer {
+        .Some(found) => .Ok(move found)
+        .None => .Err(Failure { why: "the open document has no $what with that number" })
+    }
+}
+
+/// The text that a page wrote into the room of `pmd_input`.
+priv fn input_text(mut now: State, what: str) -> Result<str, Failure> {
+    let input = std.mem.take(mut now.input)
+    match try std.text.from_utf8_slice(input) {
+        .Ok(text) => .Ok(text.clone())
+        .Err(_) => .Err(Failure { why: "the $what is not UTF-8 text" })
+    }
+}
+
+/// Gives room for a file of `len` bytes.
+@export("pmd_input")
+pub fn module_input(len: u32) -> std.ffi.Ptr<u8> needs { Kept } {
+    let handle = state()
+    let now = std.hot.box_take<State>(handle)
+    now.input = Vec.filled(len.to_u64(), 0)
+    let at = Kept.address(now.input)
+    std.hot.box_put(handle, move now)
+    at
+}
+
+/// Where the answer of the last call is.
+@export("pmd_result")
+pub fn module_result() -> std.ffi.Ptr<u8> needs { Kept } {
+    let handle = state()
+    let now = std.hot.box_take<State>(handle)
+    let at = Kept.address(now.result)
+    std.hot.box_put(handle, move now)
+    at
+}
+
+/// How many bytes the answer of the last call has.
+@export("pmd_result_len")
+pub fn module_result_len() -> u32 needs { Kept } {
+    std.hot.with_box<State, u32>(state()) { now => now.result.len().to_u32() }
+}
+
+/// Opens the file that the room of `pmd_input` holds: [[pmd.web.Viewer.open]].
+@export("pmd_open")
+pub fn module_open() -> u32 needs { Kept } {
+    reply { now =>
+        match move input_text(mut now, "file") {
+            .Ok(source) => text_bytes(.Ok(now.viewer.open(move source)))
+            .Err(failure) => .Err(move failure)
+        }
+    }
+}
+
+/// A page as SVG: [[pmd.web.Viewer.page]].
+@export("pmd_page")
+pub fn module_page(index: u32) -> u32 needs { Kept } {
+    reply { now => text_bytes(numbered(now.viewer.page(index.to_u64()), "page")) }
+}
+
+/// The words and links of a page as JSON: [[pmd.web.Viewer.text]].
+@export("pmd_text")
+pub fn module_text(index: u32) -> u32 needs { Kept } {
+    reply { now => text_bytes(numbered(now.viewer.text(index.to_u64()), "page")) }
+}
+
+/// The font file of a face: [[pmd.web.Viewer.face]].
+@export("pmd_face")
+pub fn module_face(index: u32) -> u32 needs { Kept } {
+    reply { now => numbered(now.viewer.face(index.to_u64()), "face") }
+}
+
+/// The pages as a PDF file: [[pmd.web.Viewer.pdf]].
+@export("pmd_pdf")
+pub fn module_pdf() -> u32 needs { Kept } { reply { now => try now.viewer.pdf() } }
+
+/// The structure of the document as JSON: [[pmd.web.Viewer.json]].
+@export("pmd_json")
+pub fn module_json() -> u32 needs { Kept } { reply { now => text_bytes(try now.viewer.json()) } }
+
+/// The file with its layout recorded: [[pmd.web.Viewer.recorded]].
+@export("pmd_recorded")
+pub fn module_recorded() -> u32 needs { Kept } { reply { now => text_bytes(try now.viewer.recorded()) } }
+
+/// The open file with a form field filled in: [[pmd.web.Viewer.fill]]. The
+/// room of `pmd_input` holds the name of the field, a line end and the value.
+@export("pmd_fill")
+pub fn module_fill() -> u32 needs { Kept } {
+    reply { now =>
+        match move input_text(mut now, "value") {
+            .Ok(input) => {
+                let end = input.find("\n") ?? input.len()
+                let from = std.num.min(end + 1, input.len())
+                text_bytes(try now.viewer.fill(input[..end], input[from..]))
+            }
+            .Err(failure) => .Err(move failure)
+        }
+    }
+}
+
+/// The open file with its tables worked out again:
+/// [[pmd.web.Viewer.recalculate]].
+@export("pmd_recalculate")
+pub fn module_recalculate() -> u32 needs { Kept } { reply { now => text_bytes(try now.viewer.recalculate()) } }
+
+/// The layout section that the pages give: [[pmd.web.Viewer.record]].
+@export("pmd_record")
+pub fn module_record() -> u32 needs { Kept } {
+    reply { now =>
+        match move now.viewer.record() {
+            .Some(record) => text_bytes(.Ok(move record))
+            .None => .Err(Failure { why: "no document is open" })
+        }
+    }
+}

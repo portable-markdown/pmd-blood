@@ -1,0 +1,169 @@
+namespace pmd.web
+
+priv fn sample(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    pmd.testing.read_text("spec/samples/$name.pmd")?
+}
+
+test "numbers and text are written as JSON reads them" {
+    let out = std.text.Builder.new()
+    push_numbers(mut out, [70866, 11000, -500, 0, 1050])
+    assert out.finish() == ",70.866,11,-0.5,0,1.05"
+    let out = std.text.Builder.new()
+    push_string(mut out, "a \"b\" \\ c\n\u{1}é")
+    assert out.finish() == "\"a \\\"b\\\" \\\\ c\\n\\u0001é\""
+}
+
+test "a file is opened and its pages are given" {
+    provide { std.sys.SystemFs } {
+        let viewer = Viewer {}
+        let info = viewer.open(sample("report")?)
+        for part in [
+            "{\"title\":\"Q3 2026 revenue report\",\"lang\":\"en\",\"recorded\":false,",
+            "\"pages\":2,\"width\":595.276,\"height\":841.89,\"labels\":[\"1\",\"2\"],\"faces\":4,",
+            // Every id has its page and how far down the page it is.
+            "\"anchors\":{",
+            "\"appendix\":[1,",
+            // The headings are in the order of the body.
+            "\"outline\":[[1,\"Q3 2026 revenue report\",0,",
+            "[2,\"Results\",0,",
+            "\"valid\":true,\"problems\":[]}",
+        ] {
+            assert info.contains(part)
+        }
+        let page = viewer.page(0).get()?
+        assert page.starts_with("<svg ") && page.ends_with("</svg>\n")
+        assert viewer.page(1).is_some() && viewer.page(2).is_none()
+
+        // A word has its face, its left end, its baseline, its size and its
+        // text, and a link its target and its box.
+        let text = viewer.text(0).get()?
+        assert text.starts_with("{\"words\":[[2,70.866,90.626,20,\"Q3\"],[")
+        assert text.contains(",\"Revenue\"],[")
+        assert text.contains("\"links\":[[\"#appendix\",")
+        assert viewer.text(2).is_none()
+
+        // The fonts are the files that the document embeds.
+        let font = viewer.face(0).get()?
+        assert font[..4] == [0, 1, 0, 0]
+        assert viewer.face(3).is_some() && viewer.face(4).is_none()
+        assert viewer.pdf()?[..9] == b"%PDF-1.7\n"
+        assert viewer.json()?.starts_with("{")
+    }
+}
+
+test "a form says where its fields are and is filled in" {
+    provide { std.sys.SystemFs } {
+        let viewer = Viewer {}
+        let _ = viewer.open(sample("form")?)
+        let text = viewer.text(0).get()?
+        let fields = text[text.find("\"fields\":")?..]
+        // A field has its name, its kind, the value it stands for, the value
+        // it holds, its box, and the face and size of its text.
+        assert fields.starts_with("\"fields\":[[\"full-name\",\"field\",null,\"Ada Lovelace\",")
+        assert fields.contains("[\"organisation\",\"field\",null,null,")
+        assert fields.contains("[\"day-2\",\"check\",null,\"no\",")
+        assert fields.contains("[\"lunch\",\"choice\",\"none\",\"vegetarian\",")
+
+        let filled = viewer.fill("organisation", "Analytical Engines")?
+        assert filled.contains("\nlunch: vegetarian\norganisation: Analytical Engines\n%PMD:end\n")
+        assert viewer.open(filled).contains("\"valid\":true,")
+        assert viewer.text(0).get()?.contains(",\"Analytical\"],[")
+    }
+}
+
+test "a table is worked out again after a change" {
+    provide { std.sys.SystemFs } {
+        let viewer = Viewer {}
+        let changed = sample("invoice")?.replace("|   20 |      61.90 |", "|   21 |      61.90 |")
+        assert viewer.open(changed).contains("\"code\":\"wrong-value\"")
+        let again = viewer.recalculate()?
+        assert viewer.open(again).contains("\"valid\":true,")
+        assert viewer.text(0).get()?.contains(",\"8.203,16\"]")
+    }
+}
+
+test "a file with its layout recorded is painted from it" {
+    provide { std.sys.SystemFs } {
+        let viewer = Viewer {}
+        let _ = viewer.open(sample("invoice")?)
+        let page = viewer.page(0).get()?
+        let recorded = viewer.recorded()?
+        assert recorded.contains("\n%PMD:layout\n")
+        let info = viewer.open(recorded)
+        assert info.contains("\"recorded\":true,")
+        assert info.contains("\"stale\":false,\"valid\":true,\"problems\":[]}")
+        assert viewer.page(0).get()? == page
+        assert (try viewer.pdf()) is .Ok(_)
+    }
+}
+
+test "a layout that is not the document's is told apart" {
+    provide { std.sys.SystemFs } {
+        let viewer = Viewer {}
+        let _ = viewer.open(sample("form")?)
+        let page = viewer.page(0).get()?
+        let recorded = viewer.recorded()?
+
+        // An answer is changed by hand, and the layout section is left.
+        let changed = recorded.replace("\nfull-name: Ada Lovelace\n", "\nfull-name: Grace Hopper\n")
+        assert changed != recorded
+        let info = viewer.open(changed)
+        assert info.contains("\"recorded\":true,")
+        assert info.contains("\"stale\":true,\"valid\":true,\"problems\":[{\"line\":")
+        assert info.contains("\"code\":\"stale-layout\"")
+        // The pages are those of the section, and no PDF is made of them.
+        assert viewer.page(0).get()? == page
+        assert viewer.text(0).get()?.contains(",\"Lovelace\"],[")
+        assert (try viewer.pdf()) is .Err(refused) && refused.why.contains("not the layout")
+        assert viewer.json()?.contains("Grace Hopper")
+
+        // Recorded again, the pages are those of the document.
+        let again = viewer.recorded()?
+        assert viewer.open(again).contains("\"stale\":false,\"valid\":true,")
+        assert viewer.text(0).get()?.contains(",\"Hopper\"],[")
+        assert (try viewer.pdf()) is .Ok(_)
+    }
+}
+
+test "a change to a recorded file records its layout again" {
+    provide { std.sys.SystemFs } {
+        let viewer = Viewer {}
+        let _ = viewer.open(sample("form")?)
+        let recorded = viewer.recorded()?
+        let _ = viewer.open(recorded)
+        let filled = viewer.fill("organisation", "Analytical Engines")?
+        let info = viewer.open(filled)
+        assert info.contains("\"recorded\":true,")
+        assert info.contains("\"stale\":false,\"valid\":true,")
+        assert viewer.text(0).get()?.contains(",\"Analytical\"],[")
+        // An answer that the fonts of the file cannot show is refused, and
+        // not written into a file that then has no pages.
+        assert (try viewer.fill("organisation", "\u{141}\u{f3}d\u{17a}")) is .Err(refused)
+            && refused.why.contains("[missing-glyph]")
+
+        let _ = viewer.open(sample("invoice")?)
+        let changed = viewer.recorded()?.replace("|   20 |      61.90 |", "|   21 |      61.90 |")
+        assert viewer.open(changed).contains("\"code\":\"wrong-value\"")
+        let again = viewer.recalculate()?
+        assert viewer.open(again).contains("\"stale\":false,\"valid\":true,")
+        assert viewer.text(0).get()?.contains(",\"8.203,16\"]")
+    }
+}
+
+test "a file that is not valid says why and has no pages" {
+    provide { std.sys.SystemFs } {
+        let viewer = Viewer {}
+        let info = viewer.open("%PMD-0.1\n%PMD:body\nText.\n")
+        assert info.contains("\"valid\":false,\"problems\":[{\"line\":")
+        assert info.contains("\"code\":\"missing-end\"")
+        assert viewer.page(0).is_none() && viewer.text(0).is_none()
+        assert (try viewer.pdf()) is .Err(_)
+
+        // A file that is valid but cannot be laid out, here for want of a
+        // font, says so as well.
+        let info = viewer.open(sample("minimal")?)
+        assert info.contains("\"title\":\"Hello\",")
+        assert info.contains("\"valid\":false,")
+        assert info.contains("\"code\":\"no-font\"")
+    }
+}
