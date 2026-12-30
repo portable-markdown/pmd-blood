@@ -1,0 +1,56 @@
+namespace pmd.flate
+
+priv fn next_byte(mut state: u32) -> u8 {
+    state = state.wrapping_mul(1_103_515_245).wrapping_add(12345)
+    (state >> 16).to_u8()
+}
+
+/// Bytes with long repeats, short repeats and none, in turn.
+priv fn sample_bytes(length: u64) -> Vec<u8> {
+    let state: u32 = 12345
+    let out: Vec<u8> = Vec.with_capacity(length)
+    while out.len() < length {
+        match next_byte(mut state) % 4 {
+            0 => { for _ in 0..next_byte(mut state) { out.push('a') } },
+            1 => out.push_bytes(b"the same words again and again. "),
+            2 => { for i in 0..next_byte(mut state) % 40 { out.push(i.wrapping_mul(7)) } },
+            _ => { for _ in 0..next_byte(mut state) % 20 { out.push(next_byte(mut state)) } },
+        }
+    }
+    out.truncate(length)
+    out
+}
+
+test "what is written reads back and is smaller" {
+    for length in [0u64, 1, 2, 3, 4, 100, 1000, 70_000, 200_000] {
+        let data = sample_bytes(length)
+        let packed = deflate(data)
+        assert inflate(packed) is .Some(read) && read == data
+        if length >= 1000 { assert packed.len() < data.len() / 2 }
+    }
+    // One byte many times, and every byte once.
+    let same: Vec<u8> = Vec.filled(100_000, 7)
+    assert deflate(same).len() < 500
+    assert inflate(deflate(same)) is .Some(read) && read == same
+    let all: Vec<u8> = Vec.from_fn(256, { i => i.to_u8() })
+    assert inflate(deflate(all)) is .Some(read) && read == all
+    // The same bytes are always written the same way.
+    assert deflate(sample_bytes(5000)) == deflate(sample_bytes(5000))
+}
+
+test "no code is longer than its limit" {
+    // Uses that double each time make the deepest tree there is.
+    let uses: Vec<u32> = Vec.from_fn(30, { power => 1 << power.to_u32() })
+    let lengths = code_lengths(uses, 15)
+    let longest: u8 = 0
+    for length in lengths { longest = std.num.max(longest, length) }
+    assert longest == 15
+    assert build_code(lengths).is_some()
+    let lengths = code_lengths(uses[..19], 7)
+    assert lengths.all { length => length >= 1 && length <= 7 }
+    // One symbol in use still gives a code that is complete.
+    let one: [u32; 30] = [0; 30]
+    one[5] = 9
+    let lengths = code_lengths(one, 15)
+    assert [length for length in lengths if length == 1].len() == 2
+}

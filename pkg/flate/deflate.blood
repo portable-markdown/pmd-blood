@@ -1,0 +1,286 @@
+namespace pmd.flate
+
+/// Writes bits from the least significant end of each byte.
+priv struct BitWriter {
+    out: Vec<u8> = []
+    buffer: u64 = 0
+    count: u32 = 0
+}
+
+priv fn BitWriter.bits(mut w: BitWriter, value: u32, count: u32) {
+    w.buffer = w.buffer | value.to_u64() << w.count.to_u64()
+    w.count += count
+    while w.count >= 8 {
+        w.out.push(w.buffer.to_u8())
+        w.buffer = w.buffer >> 8
+        w.count -= 8
+    }
+}
+
+/// Writes the code of a symbol, and the extra bits that go with it.
+priv fn BitWriter.symbol(mut w: BitWriter, code: WrittenCode, symbol: u64, extra: u32, count: u32) {
+    w.bits(code.codes[symbol], code.lengths[symbol].to_u32())
+    w.bits(extra, count)
+}
+
+priv fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    if w.count > 0 { w.out.push(w.buffer.to_u8()) }
+    move w.out
+}
+
+/// The length of each symbol's code in a prefix code that suits how often each
+/// symbol is used, with no code longer than `limit` bits.
+priv fn code_lengths(uses: [u32], limit: u8) -> Vec<u8> {
+    let weights = uses.to_vec()
+    // A code needs two symbols to be complete.
+    let in_use: u64 = 0
+    for weight in weights { if weight > 0 { in_use += 1 } }
+    for symbol in 0..2u64 {
+        if in_use < 2 && weights[symbol] == 0 {
+            weights[symbol] = 1
+            in_use += 1
+        }
+    }
+    loop {
+        // The parent of each tree node. Leaves come first, and the root is its
+        // own parent.
+        let parents: Vec<u64> = Vec.with_capacity(weights.len() * 2)
+        let open: Vec<std.Reverse<(u64, u64)>> = Vec.with_capacity(weights.len())
+        let leaves: Vec<u64> = []
+        for symbol in 0..weights.len() {
+            if weights[symbol] == 0 { continue }
+            open.push(std.Reverse.new((weights[symbol].to_u64(), leaves.len())))
+            parents.push(leaves.len())
+            leaves.push(symbol)
+        }
+        // Join the two lightest nodes until one is left. Among nodes of one
+        // weight the earlier one is taken, so the result is always the same.
+        let open = std.BinaryHeap.from_vec(move open)
+        while open.len() > 1 {
+            let (.Some(a), .Some(b)) = (open.pop(), open.pop()) else { break }
+            let (weight_a, a) = a.into_inner()
+            let (weight_b, b) = b.into_inner()
+            let parent = parents.len()
+            parents[a] = parent
+            parents[b] = parent
+            parents.push(parent)
+            open.push(std.Reverse.new((weight_a + weight_b, parent)))
+        }
+        let lengths: Vec<u8> = Vec.filled(weights.len(), 0)
+        let longest: u8 = 0
+        for leaf in 0..leaves.len() {
+            let node = leaf
+            let depth: u8 = 0
+            while parents[node] != node {
+                node = parents[node]
+                depth = depth.saturating_add(1)
+            }
+            lengths[leaves[leaf]] = depth
+            longest = std.num.max(longest, depth)
+        }
+        if longest <= limit { return lengths }
+        // Too deep: even the weights out, and build again.
+        for symbol in 0..weights.len() {
+            weights[symbol] = weights[symbol] / 2 + weights[symbol] % 2
+        }
+    }
+}
+
+/// A prefix code to write with: the length of each symbol's code, and the code
+/// itself with its bits in the order they are written.
+priv struct WrittenCode { lengths: Vec<u8>, codes: Vec<u32> }
+
+/// A code that suits how often each symbol is used.
+priv fn WrittenCode.of(uses: [u32], limit: u8) -> WrittenCode {
+    let lengths = code_lengths(uses, limit)
+    let codes = codes_of(lengths)
+    WrittenCode { lengths, codes }
+}
+
+/// The code of each symbol, with its bits in the order they are written.
+priv fn codes_of(lengths: [u8]) -> Vec<u32> {
+    let count: [u32; 16] = [0; 16]
+    for length in lengths { count[length.to_u64()] += 1 }
+    count[0] = 0
+    let next: [u32; 16] = [0; 16]
+    for length in 1..16u64 { next[length] = (next[length - 1] + count[length - 1]) << 1 }
+    let codes: Vec<u32> = Vec.filled(lengths.len(), 0)
+    for symbol in 0..lengths.len() {
+        let length = lengths[symbol].to_u64()
+        if length == 0 { continue }
+        codes[symbol] = next[length].reverse_bits() >> (32 - lengths[symbol].to_u32())
+        next[length] += 1
+    }
+    codes
+}
+
+/// A copy of earlier bytes, or one byte as it is.
+@derive(Copy) priv enum Token { Byte(u8), Copy { length: u16, back: u16 } }
+
+/// The place of a length or a distance in its table: the last entry that is
+/// not above it.
+priv fn place(base: [u16], value: u16) -> u64 { base.partition_point { b => b <= value } - 1 }
+
+priv const WINDOW: u64 = 32768
+priv const LONGEST: u64 = 258
+/// How many earlier places are tried for a copy.
+priv const CHAIN: u64 = 48
+priv const NO_PLACE: u64 = std.u64.MAX
+
+/// The chain of places that the three bytes at `at` belong to.
+priv fn chain_of(data: [u8], at: u64) -> u64 {
+    let key = data[at].to_u32() << 16 | data[at + 1].to_u32() << 8 | data[at + 2].to_u32()
+    (key.wrapping_mul(0x9e37_79b1) >> 17).to_u64()
+}
+
+/// Finds the copies: for each place, the longest run of bytes that was seen
+/// before, among the latest places that start with the same three bytes.
+priv fn tokens_of(data: [u8]) -> Vec<Token> {
+    let head: Vec<u64> = Vec.filled(1 << 15, NO_PLACE)
+    let before: Vec<u64> = Vec.filled(data.len(), NO_PLACE)
+    let tokens: Vec<Token> = Vec.with_capacity(data.len() / 2)
+    // The last two bytes start no three.
+    let chained = data.len().saturating_sub(2)
+    let at: u64 = 0
+    while at < data.len() {
+        let best: u64 = 0
+        let best_back: u64 = 0
+        if at < chained {
+            let longest = std.num.min(LONGEST, data.len() - at)
+            let from = head[chain_of(data, at)]
+            let tries = CHAIN
+            while from != NO_PLACE && at - from <= WINDOW && tries > 0 {
+                let seen = data[from..from + longest]
+                let length = std.bytes.common_prefix_len(seen, data[at..at + longest])
+                if length > best {
+                    best = length
+                    best_back = at - from
+                    if length == longest { break }
+                }
+                from = before[from]
+                tries -= 1
+            }
+        }
+        let next = at + 1
+        if best >= 3 {
+            tokens.push(.Copy { length: best.to_u16(), back: best_back.to_u16() })
+            next = at + best
+        } else {
+            tokens.push(.Byte(data[at]))
+        }
+        for seen in at..std.num.min(next, chained) {
+            let chain = chain_of(data, seen)
+            before[seen] = head[chain]
+            head[chain] = seen
+        }
+        at = next
+    }
+    tokens
+}
+
+/// How many of `lengths` a block states: all up to the last that is not zero,
+/// and no fewer than `least`.
+priv fn stated_count(lengths: [u8], least: u64) -> u64 {
+    let count = lengths.len()
+    while count > least && lengths[count - 1] == 0 { count -= 1 }
+    count
+}
+
+/// A symbol of the code length code and its extra bits.
+@derive(Copy) priv struct StatedLength { symbol: u64, extra: u32 = 0 }
+
+/// The lengths of a block's codes as it states them, with runs of one length
+/// written short.
+priv fn stated_lengths(lengths: [u8]) -> Vec<StatedLength> {
+    let stated: Vec<StatedLength> = []
+    let at: u64 = 0
+    while at < lengths.len() {
+        let value = lengths[at]
+        let from = at
+        while at < lengths.len() && lengths[at] == value { at += 1 }
+        let run = at - from
+        if value == 0 {
+            while run >= 11 {
+                let taken = std.num.min(run, 138)
+                stated.push(StatedLength { symbol: 18, extra: taken.to_u32() - 11 })
+                run -= taken
+            }
+            if run >= 3 {
+                stated.push(StatedLength { symbol: 17, extra: run.to_u32() - 3 })
+                run = 0
+            }
+        } else {
+            stated.push(StatedLength { symbol: value.to_u64() })
+            run -= 1
+            while run >= 3 {
+                let taken = std.num.min(run, 6)
+                stated.push(StatedLength { symbol: 16, extra: taken.to_u32() - 3 })
+                run -= taken
+            }
+        }
+        for _ in 0..run { stated.push(StatedLength { symbol: value.to_u64() }) }
+    }
+    stated
+}
+
+/// Makes a zlib stream of `data`, as one block with codes of its own. The same
+/// data always gives the same bytes.
+pub fn deflate(data: [u8]) -> Vec<u8> {
+    let tokens = tokens_of(data)
+    let literal_uses: [u32; 286] = [0; 286]
+    let distance_uses: [u32; 30] = [0; 30]
+    literal_uses[END_OF_BLOCK] = 1
+    for token in tokens {
+        match token {
+            .Byte(byte) => literal_uses[byte.to_u64()] += 1,
+            .Copy { length, back } => {
+                literal_uses[257 + place(LENGTH_BASE, length)] += 1
+                distance_uses[place(DISTANCE_BASE, back)] += 1
+            },
+        }
+    }
+    let literal = WrittenCode.of(literal_uses, 15)
+    let distance = WrittenCode.of(distance_uses, 15)
+    let literals = stated_count(literal.lengths, 257)
+    let distances = stated_count(distance.lengths, 1)
+
+    let lengths = literal.lengths[..literals].to_vec()
+    lengths.push_bytes(distance.lengths[..distances])
+    let stated = stated_lengths(lengths)
+    let stated_uses: [u32; 19] = [0; 19]
+    for s in stated { stated_uses[s.symbol] += 1 }
+    let of_lengths = WrittenCode.of(stated_uses, 7)
+    let shown = stated_count([of_lengths.lengths[symbol] for symbol in LENGTH_ORDER], 4)
+
+    let out = BitWriter {}
+    // Deflate with a window of 32 kilobytes, and the check bits of the header.
+    out.bits(0x78, 8)
+    out.bits(0x9c, 8)
+    out.bits(1, 1)
+    out.bits(2, 2)
+    out.bits(literals.to_u32() - 257, 5)
+    out.bits(distances.to_u32() - 1, 5)
+    out.bits(shown.to_u32() - 4, 4)
+    for symbol in LENGTH_ORDER[..shown] { out.bits(of_lengths.lengths[symbol].to_u32(), 3) }
+    for s in stated {
+        let count: u32 = match s.symbol { 16 => 2, 17 => 3, 18 => 7, _ => 0 }
+        out.symbol(of_lengths, s.symbol, s.extra, count)
+    }
+    for token in tokens {
+        match token {
+            .Byte(byte) => out.symbol(literal, byte.to_u64(), 0, 0),
+            .Copy { length, back } => {
+                let n = place(LENGTH_BASE, length)
+                let extra = (length - LENGTH_BASE[n]).to_u32()
+                out.symbol(literal, 257 + n, extra, LENGTH_EXTRA[n].to_u32())
+                let n = place(DISTANCE_BASE, back)
+                let extra = (back - DISTANCE_BASE[n]).to_u32()
+                out.symbol(distance, n, extra, DISTANCE_EXTRA[n].to_u32())
+            },
+        }
+    }
+    out.symbol(literal, END_OF_BLOCK, 0, 0)
+    let out = out.finish()
+    out.push_u32_be(std.compress.deflate.adler32(data))
+    out
+}
