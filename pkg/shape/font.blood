@@ -16,6 +16,7 @@ pub struct Font {
     /// The glyphs that `cmap` gives to characters.
     priv glyphs: CharMap
     priv outlines: Outlines
+    priv shaping: ShapingData
 }
 
 /// Reads the font file `data`, or gives `None` if it is not one.
@@ -28,6 +29,7 @@ pub fn Font.read(move data: Vec<u8>) -> Option<Font> {
         other_glyphs: CharMap.default(),
         glyphs: CharMap.default(),
         outlines: Outlines.default(),
+        shaping: ShapingData.default(),
     }
     if directory is .Some(directory) { font.tables = table_ranges(font.data, directory) }
     font.metrics = metrics_of_tables(font)
@@ -36,6 +38,7 @@ pub fn Font.read(move data: Vec<u8>) -> Option<Font> {
     font.outlines = outlines_of_tables(font)
     // A file without tables may still be what the table `CFF ` holds.
     if directory.is_none() { read_bare_programs(mut font)? }
+    font.shaping = shaping_data(font)
     .Some(font)
 }
 

@@ -1,0 +1,24 @@
+/// What shaping needs of the tables of a font.
+///
+/// All words of a document are shaped with the same few fonts, so this is
+/// worked out once, when the font is read.
+namespace pmd.shape
+
+@derive(Default)
+priv struct ShapingData {
+    /// The glyphs for characters with a selector in `cmap`, and those in `DMAP`
+    /// that come before them.
+    selectors: SelectorMap = SelectorMap {}
+    other_selectors: SelectorMap = SelectorMap {}
+}
+
+priv fn shaping_data(font: Font) -> ShapingData {
+    let shaping = ShapingData.default()
+    if table_range(font, b"cmap") is .Some(range) {
+        shaping.selectors = selector_map(font.data, range)
+    }
+    if table_range(font, b"DMAP") is .Some(range) {
+        shaping.other_selectors = selector_map(font.data, range)
+    }
+    shaping
+}

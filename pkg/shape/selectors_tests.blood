@@ -1,0 +1,64 @@
+namespace pmd.shape
+
+/// The entry of a selector: its lists start at these places of the subtable.
+priv fn push_selector(mut out: std.bytes.Bytes, selector: u32, usual: u32, others: u32) {
+    out.push_u24_be(selector)
+    out.push_u32_be(usual)
+    out.push_u32_be(others)
+}
+
+/// A table `cmap` in which `A` and `B` have the glyphs 3 and 4, with a subtable
+/// that has two selectors. `count` is what it states as their number.
+priv fn map_with_selectors(format: u32, count: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(table_words([0, 2, 0, 5, 0, 34, 3, 1, 0, 20]))
+    out.push_bytes(table_words([6, 14, 0, 'A', 2, 3, 4]))
+    out.push_bytes(table_words([format, 0, 0, 0, count]))
+    push_selector(mut out, 0xfe00, 32, 40)
+    push_selector(mut out, 0xfe0f, 0, 49)
+    // From `A` to `C` the glyphs are the usual ones.
+    out.push_u32_be(1)
+    out.push_u24_be('A')
+    out.push_byte(2)
+    out.push_u32_be(1)
+    out.push_u24_be('P')
+    out.push_u16_be(7)
+    out.push_u32_be(2)
+    out.push_u24_be('A')
+    out.push_u16_be(9)
+    out.push_u24_be('a')
+    out.push_u16_be(0)
+    out.into_vec()
+}
+
+priv fn font_with_selectors(format: u32, count: u32) -> Font fails { std.NotFound } {
+    let bytes = map_with_selectors(format, count)
+    let tables: Vec<MadeTable> = [MadeTable { name: "cmap", bytes }]
+    Font.read(made_font(tables)).get()?
+}
+
+test "a character with a selector has its usual glyph or another" {
+    let font = font_with_selectors(14, 2)?
+    assert glyph_with_selector(font, 'A', 0xfe00) == .Some(3)
+    assert glyph_with_selector(font, 'P', 0xfe00) == .Some(7)
+    assert glyph_with_selector(font, 'A', 0xfe0f) == .Some(9)
+    assert glyph_with_selector(font, 'B', 0xfe0f) == .None
+    assert glyph_with_selector(font, 'A', 0xfe01) == .None
+}
+
+test "a glyph of zero is none" {
+    let font = font_with_selectors(14, 2)?
+    // The usual glyph of the first is missing, the other one is stated so.
+    assert glyph_with_selector(font, 'C', 0xfe00) == .None
+    assert glyph_with_selector(font, 'a', 0xfe0f) == .None
+}
+
+test "a subtable that ends too soon has no selectors" {
+    assert glyph_with_selector(font_with_selectors(14, 9)?, 'A', 0xfe00) == .None
+    assert glyph_with_selector(font_with_selectors(13, 2)?, 'A', 0xfe00) == .None
+    let bytes = map_with_selectors(14, 2)
+    let cut: Vec<MadeTable> = [MadeTable { name: "cmap", bytes: bytes[0..95].to_vec() }]
+    let font = Font.read(made_font(cut)).get()?
+    assert glyph_with_selector(font, 'P', 0xfe00) == .Some(7)
+    assert glyph_with_selector(font, 'A', 0xfe0f) == .None
+}

@@ -1,0 +1,127 @@
+/// The glyphs for characters that have a variation selector after them, such
+/// as the one that asks for the picture of an emoji.
+///
+/// The table `cmap` has a subtable for them. For each selector it lists the
+/// characters that keep their glyph, and those that get another one.
+namespace pmd.shape
+
+/// A subtable with the glyphs for characters with a selector. Without one
+/// there are no selectors.
+@derive(Copy, Default)
+priv struct SelectorMap {
+    /// Where the subtable starts in the file.
+    at: u64 = 0
+    /// How many selectors it has.
+    count: u64 = 0
+    /// Where the table ends.
+    end: u64 = 0
+    /// Whether the numbers of glyphs have three bytes, and not two.
+    is_wide: bool = false
+}
+
+/// How long the entry of a selector is, and where its list starts.
+priv const SELECTOR_LEN: u64 = 11
+priv const SELECTORS_START: u64 = 10
+
+/// The last such subtable of the table `cmap` at `table`. One with long
+/// numbers is better.
+priv fn selector_map(data: [u8], table: TableRange) -> SelectorMap {
+    let found = SelectorMap.default()
+    let len = table.end - table.start
+    if len < 4 { return found }
+    let i = std.bytes.load_u16_be(data, table.start + 2).to_u64()
+    if len - 4 < 8 * i { return found }
+    while i > 0 {
+        i -= 1
+        let record = table.start + 4 + 8 * i
+        if std.bytes.load_u32_be(data, record) != 5 { continue }
+        let offset = std.bytes.load_u32_be(data, record + 4).to_u64()
+        if offset == 0 || offset + SELECTORS_START > len { continue }
+        let at = table.start + offset
+        let format = std.bytes.load_u16_be(data, at)
+        if format != 15 && (format != 14 || found.end != 0) { continue }
+        let count = std.bytes.load_u32_be(data, at + 6).to_u64()
+        if at + SELECTORS_START + SELECTOR_LEN * count > table.end { count = 0 }
+        found = SelectorMap { at, count, end: table.end, is_wide: format == 15 }
+        if found.is_wide { return found }
+    }
+    found
+}
+
+/// The glyph for a character with a selector.
+@derive(Copy, Eq, Show)
+priv enum SelectedGlyph {
+    /// The font does not know the two together.
+    Unknown
+    /// The one that the character has by itself.
+    Usual
+    Other(u32)
+}
+
+priv fn selected_glyph(data: [u8], map: SelectorMap, ch: u32, selector: u32) -> SelectedGlyph {
+    let list = map.at + SELECTORS_START
+    let .Some(record) = place_of_code(data, list, map.count, SELECTOR_LEN, selector) else {
+        return .Unknown
+    }
+    let usual = std.bytes.load_u32_be(data, record + 3).to_u64()
+    if usual != 0 && has_usual_glyph(data, map.at + usual, map.end, ch) { return .Usual }
+    let others = std.bytes.load_u32_be(data, record + 7).to_u64()
+    let at = map.at + others
+    if others == 0 || at + 4 > map.end { return .Unknown }
+    let count = std.bytes.load_u32_be(data, at).to_u64()
+    let size: u64 = if map.is_wide { 6 } else { 5 }
+    if at + 4 + size * count > map.end { return .Unknown }
+    let .Some(entry) = place_of_code(data, at + 4, count, size, ch) else { return .Unknown }
+    if map.is_wide { return .Other(std.bytes.load_u24_be(data, entry + 3)) }
+    .Other(std.bytes.load_u16_be(data, entry + 3).to_u32())
+}
+
+/// Where the entry for `code` is in the sorted list at `at`. Each entry has
+/// `size` bytes and starts with its code in three.
+priv fn place_of_code(data: [u8], at: u64, count: u64, size: u64, code: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = (low + high) / 2
+        let found = std.bytes.load_u24_be(data, at + size * middle)
+        if found == code { return .Some(at + size * middle) }
+        if found < code { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+/// Whether the list at `at` has the character. Its entries are a first
+/// character and how many follow it.
+priv fn has_usual_glyph(data: [u8], at: u64, end: u64, ch: u32) -> bool {
+    if at + 4 > end { return false }
+    let count = std.bytes.load_u32_be(data, at).to_u64()
+    if at + 4 + 4 * count > end { return false }
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let middle = (low + high) / 2
+        let first = std.bytes.load_u24_be(data, at + 4 + 4 * middle)
+        if ch < first {
+            high = middle
+        } else if ch - first > data[at + 7 + 4 * middle] {
+            low = middle + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// The glyph that the font has for a character with a selector after it, or
+/// `None` if it does not know the two together.
+priv fn glyph_with_selector(font: Font, ch: u32, selector: u32) -> Option<u32> {
+    let found = selected_glyph(font.data, font.shaping.other_selectors, ch, selector)
+    if found is .Unknown {
+        found = selected_glyph(font.data, font.shaping.selectors, ch, selector)
+    }
+    match found {
+        .Unknown => .None
+        .Usual => font.glyph(ch)
+        .Other(glyph) => if glyph == 0 { .None } else { .Some(glyph) }
+    }
+}
