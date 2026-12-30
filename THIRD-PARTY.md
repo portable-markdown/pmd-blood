@@ -16,6 +16,7 @@ The tables of characters in the files below come from the [Unicode Character Dat
 - [`pkg/unicode/script_data.blood`](pkg/unicode/script_data.blood): the script of each character.
 - [`pkg/style/parse.blood`](pkg/style/parse.blood): the letters that are numbers.
 - [`pkg/markdown/punctuation.blood`](pkg/markdown/punctuation.blood): which characters are punctuation in Markdown.
+- [`pkg/markdown/casefold.blood`](pkg/markdown/casefold.blood): the characters that are compared as two or three others where case does not count.
 
 They are under this licence:
 

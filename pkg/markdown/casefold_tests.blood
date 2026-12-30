@@ -1,0 +1,33 @@
+namespace pmd.markdown
+
+test "letters without a case stay" {
+    assert fold_label("") == ""
+    assert fold_label("a b-1_é") == "a b-1_é"
+    assert fold_label("日本語") == "日本語"
+}
+
+test "upper and lower case are the same" {
+    assert fold_label("Foo BAR") == "foo bar"
+    assert fold_label("ТОЛПОЙ") == fold_label("толпой")
+    // The two small forms of a sigma are the same letter, and the sign of the
+    // unit kelvin is a k.
+    assert fold_label("ΑΓΩΣ") == fold_label("αγως")
+    assert fold_label("\u{212a}") == "k"
+}
+
+test "a character can fold to more than one" {
+    assert fold_label("ẞ") == "ss"
+    assert fold_label("Straße") == fold_label("STRASSE")
+    assert fold_label("ŉ") == "\u{2bc}n"
+    assert fold_label("ΐ") == "\u{3b9}\u{308}\u{301}"
+    assert fold_label("\u{1fd3}") == "\u{3b9}\u{308}\u{301}"
+    assert fold_label("ᾈ") == "\u{1f00}\u{3b9}"
+    assert fold_label("ﬅ") == "st"
+    assert fold_label("ﬗ") == "\u{574}\u{56d}"
+}
+
+test "the foldings are in order" {
+    for row in 1..FULL_FOLDINGS.len() {
+        assert FULL_FOLDINGS[row - 1][0] < FULL_FOLDINGS[row][0]
+    }
+}
