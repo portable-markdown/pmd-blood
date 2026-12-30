@@ -1,0 +1,77 @@
+/// Makes a font file smaller for a PDF: it keeps only the tables that draw
+/// glyphs, and only the outlines of the glyphs in use. Every glyph keeps its
+/// number, so the pages name glyphs as they did before.
+namespace pmd.font
+
+/// A smaller font file, and six letters that stand for the glyphs it keeps.
+pub struct Subset {
+    pub bytes: Vec<u8>
+    pub tag: str
+}
+
+/// Gives `None` for a font whose outlines are not in a `glyf` table, and
+/// for one that cannot be read. Such a font goes in the PDF whole.
+pub fn subset(data: [u8], used: [u16]) -> Option<Subset> {
+    let sfnt = Sfnt { data }
+    if sfnt.cff() { return .None }
+    let outlines = read_outlines(sfnt)?
+    let head = sfnt.table(b"head")?
+    let maxp = sfnt.table(b"maxp")?
+    let hhea = sfnt.table(b"hhea")?
+    let hmtx = sfnt.table(b"hmtx")?
+    let count = outlines.count
+    let kept = glyphs_with_parts(outlines, [glyph.to_u64() for glyph in used])?
+
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = Vec.with_capacity(4 * (count + 1))
+    for glyph in 0..count {
+        loca.push_u32_be(glyf.len().to_u32())
+        if kept.contains(glyph) {
+            glyf.push_bytes(outline_of(outlines, glyph)?)
+            fill_word(mut glyf)
+        }
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+
+    // The measures of the glyphs that are left out compress to nothing.
+    // The last of the long records stays, since later glyphs share it.
+    let long_records = u16_at(hhea, 34)?.to_u64()
+    let measures = hmtx.to_vec()
+    for glyph in 0..count {
+        if kept.contains(glyph) { continue }
+        if glyph + 1 < long_records {
+            if 4 * glyph + 4 <= measures.len() { measures.put_u32_be(4 * glyph, 0) }
+        } else if glyph >= long_records {
+            let at = 2 * (glyph + long_records)
+            if at + 2 <= measures.len() { measures.put_u16_be(at, 0) }
+        }
+    }
+
+    // The tables in the order of their names.
+    let tables: Vec<FontTable> = []
+    for name in [b"cvt ", b"fpgm"] {
+        if sfnt.table(name) is .Some(table) { tables.push(FontTable { name, data: table.to_vec() }) }
+    }
+    tables.push(FontTable { name: b"glyf", data: glyf })
+    tables.push(FontTable { name: b"head", data: new_head(head) })
+    tables.push(FontTable { name: b"hhea", data: hhea.to_vec() })
+    tables.push(FontTable { name: b"hmtx", data: measures })
+    tables.push(FontTable { name: b"loca", data: loca })
+    tables.push(FontTable { name: b"maxp", data: maxp.to_vec() })
+    if sfnt.table(b"prep") is .Some(table) { tables.push(FontTable { name: b"prep", data: table.to_vec() }) }
+    .Some(Subset { bytes: font_file(tables), tag: subset_tag(kept.to_vec_cloned()) })
+}
+
+/// Six letters for a list of glyphs. The same glyphs always give the same.
+priv fn subset_tag(kept: [u64]) -> str {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for glyph in kept {
+        for byte in [glyph >> 8, glyph & 0xFF] { hash = (hash ^ byte).wrapping_mul(0x0100_0000_01b3) }
+    }
+    let tag = std.text.Builder.with_capacity(6)
+    for _ in 0..6u64 {
+        tag.push_byte('A' + (hash % 26).to_u8())
+        hash /= 26
+    }
+    tag.finish()
+}
