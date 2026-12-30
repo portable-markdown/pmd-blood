@@ -1,0 +1,524 @@
+/// The `table` directive: section 3.5 of `SPEC.md`.
+namespace pmd
+
+/// A table of the body, with what a `table` directive around it says of it.
+/// It borrows from the document.
+pub struct Table {
+    /// The line of the table's first row.
+    pub line: u64
+    pub align: [Align]
+    pub head: [TableRow]
+    pub rows: [TableRow]
+    pub caption: Option<Caption>
+    /// One for each column of the table, or none if the directive names none.
+    pub columns: Vec<Column>
+    /// How many columns, from the first, hold the headers of their rows.
+    pub header_columns: u64
+}
+
+/// The paragraph of a `table` directive.
+@derive(Copy)
+pub struct Caption {
+    pub line: u64
+    pub content: [Inline]
+    /// Whether it comes before the table.
+    pub above: bool
+}
+
+/// What a `column` line says of one column.
+pub struct Column {
+    pub line: u64
+    pub name: Option<view str>
+    pub kind: ColumnKind
+    /// What the column's numbers measure, such as `EUR` or `kg`.
+    pub unit: Option<view str>
+    /// The formula that the column's cells follow.
+    pub formula: Option<view str>
+    pub classes: [str]
+}
+
+/// The number that `cell` holds as it is written, if this is a column of
+/// numbers and the cell holds one.
+pub fn Column.number(column: Column, cell: Cell) -> Option<view str> from { cell } {
+    let .Number { decimals } = column.kind else { return .None }
+    let text = cell.text()?
+    if number_of_cell(text, decimals.to_u64()) is .Some(_) { .Some(text) } else { .None }
+}
+
+/// What the cells of a column hold.
+@derive(Copy, Eq, Show)
+pub enum ColumnKind {
+    Text
+    /// Numbers, written with this many digits after the point.
+    Number { decimals: u32 }
+    Date
+}
+
+/// A name of a column or of a row: `[a-z][a-z0-9_]*`.
+priv fn is_table_name(name: [u8]) -> bool {
+    !name.is_empty() && std.text.is_ascii_lower(name[0]) && name.all { b => is_name_byte(b) }
+}
+
+/// A whole number from zero to `most`, written with no sign and no leading zero.
+priv fn count_up_to(value: str, most: u64) -> Option<u64> {
+    if !is_digits(value) || value.len() > 9 || (value.starts_with("0") && value != "0") { return .None }
+    let count = (try std.num.parse_u64(value)).ok()?
+    if count <= most { .Some(count) } else { .None }
+}
+
+priv fn bad_column(line: u64, message: str) -> Error { Error.new(line, "bad-column", message.clone()) }
+
+/// The attributes of a `column` line, if the block is one.
+priv fn column_attrs(block: Block) -> Option<view Attrs> {
+    if block.kind is .Directive { name, attrs, .. } && name == "column" { .Some(attrs) } else { .None }
+}
+
+/// Reads the attributes of a `column` line.
+priv fn read_column(line: u64, attrs: Attrs) -> Column from { attrs } fails { Error } {
+    if attrs.id.is_some() { fail bad_column(line, "a column has no id") }
+    let name: Option<view str> = .None
+    let kind: ColumnKind = .Text
+    let decimals: Option<u32> = .None
+    let unit: Option<view str> = .None
+    let formula: Option<view str> = .None
+    for pair in attrs.pairs {
+        let value: view str = pair.value
+        match pair.key {
+            "name" => {
+                if !is_table_name(value) {
+                    fail bad_column(line, "`$value` is not a name such as `net` or `unit_price`")
+                }
+                name = .Some(value)
+            }
+            "type" => {
+                kind = match value {
+                    "text" => .Text
+                    "number" => .Number { decimals: 0 }
+                    "date" => .Date
+                    _ => fail bad_column(line, "`$value` is not a type: `text`, `number` or `date`")
+                }
+            }
+            "decimals" => {
+                let .Some(count) = count_up_to(value, MAX_DECIMALS) else {
+                    fail bad_column(line, "`decimals` is a number from 0 to $MAX_DECIMALS")
+                }
+                decimals = .Some(count.to_u32())
+            }
+            "unit" => {
+                if value.is_empty() { fail bad_column(line, "`unit` is not empty") }
+                unit = .Some(value)
+            }
+            "is" => { formula = .Some(value) }
+            other => fail bad_column(line, "a column has no `$other`")
+        }
+    }
+    if kind is .Number { .. } {
+        kind = .Number { decimals: decimals ?? 0 }
+    } else if decimals.is_some() || unit.is_some() {
+        fail bad_column(line, "`decimals` and `unit` need `type=number`")
+    } else if formula.is_some() {
+        fail Error.new(line, "bad-formula", "a formula gives numbers, so its column needs `type=number`")
+    }
+    Column { line, name, kind, unit, formula, classes: attrs.classes }
+}
+
+/// Says how a number column with `decimals` wants `text` written.
+priv fn not_a_number(text: str, decimals: u32) -> str {
+    match decimals {
+        0 => "`$text` is not a whole number such as `-1250`"
+        1 => "`$text` is not a number with 1 decimal such as `-1250.5`"
+        _ => {
+            let example = "5".repeat(decimals.to_u64())
+            "`$text` is not a number with $decimals decimals such as `-1250.$example`"
+        }
+    }
+}
+
+/// The table that `block` is, with no directive around it.
+pub fn Table.bare(block: Block) -> Option<Table> {
+    let .Table { align, head, rows, .. } = block.kind else { return .None }
+    .Some(Table { line: block.line, align, head, rows, caption: .None, columns: [], header_columns: 0 })
+}
+
+/// The caption that `block` is, if it is a paragraph.
+priv fn caption_of(block: Block, above: bool) -> Option<Caption> from { block } {
+    let .Paragraph(content) = block.kind else { return .None }
+    .Some(Caption { line: block.line, content, above })
+}
+
+priv fn bad_table(line: u64, message: str) -> Error { Error.new(line, "bad-table", message.clone()) }
+
+/// Reads a `table` directive that starts on `line`.
+pub fn Table.read(line: u64, attrs: Attrs, children: [Block]) -> Table from { attrs, children } fails { Error } {
+    let columns: Vec<Column> = []
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let found: Option<Table> = .None
+    let caption: Option<Caption> = .None
+    for i in 0..children.len() {
+        let child: view Block = children[i]
+        if column_attrs(child) is .Some(given) {
+            if found.is_some() || caption.is_some() {
+                fail bad_column(child.line, "the `column` lines come first in a `table` directive")
+            }
+            let column = read_column(child.line, given)?
+            if column.name is .Some(name) && !names.insert(name.to_owned()) {
+                fail bad_column(child.line, "two columns are named `$name`")
+            }
+            columns.push(column)
+            continue
+        }
+        if child.kind is .Table { .. } {
+            if found.is_some() { fail bad_table(child.line, "a `table` directive holds one table") }
+            found = Table.bare(child)
+        } else if child.kind is .Paragraph(_) {
+            if caption.is_some() {
+                fail bad_table(child.line, "a `table` directive holds one paragraph, its caption")
+            }
+            caption = caption_of(child, found.is_none())
+        } else {
+            fail bad_table(child.line, "a `table` directive holds `column` lines, a table and its caption")
+        }
+    }
+    let .Some(table) = found else { fail bad_table(line, "a `table` directive holds a table") }
+    let width = table.align.len()
+    if !columns.is_empty() && columns.len() != width {
+        let message = "the table has $width columns, and ${columns.len()} `column` lines"
+        fail bad_column(columns[0].line, message)
+    }
+    table.header_columns = match attrs.value("header-columns") {
+        .Some(value) => match count_up_to(value, width) {
+            .Some(count) => count
+            .None => fail bad_table(line, "`header-columns` is a number of the table's columns")
+        }
+        .None => 0
+    }
+    table.caption = caption
+    table.columns = columns
+    table
+}
+
+/// Checks the cells of the rows below the header against their columns, and
+/// against the formulas of the columns and of the rows.
+priv fn check_table(table: Table, mut errors: Vec<Error>, mut fixes: Vec<Fix>) {
+    if (try table.spans()) is .Err(error) { errors.push(error.clone()) }
+    for row in table.rows {
+        for i in 0..table.columns.len() {
+            if cell_problem(table.columns[i].kind, row.cells[i]) is .Some(message) {
+                errors.push(Error.new(row.line, "bad-cell", message.clone()))
+            }
+        }
+    }
+    check_formulas(table, mut errors, mut fixes)
+}
+
+/// What is wrong with a cell of a column of this kind.
+priv fn cell_problem(kind: ColumnKind, cell: Cell) -> Option<str> {
+    if kind == .Text { return .None }
+    let text = cell.text()
+    if text == .Some("") { return .None }
+    match kind {
+        .Number { decimals } => {
+            let .Some(text) = text else { return .Some("a cell of a number column holds a number and nothing else") }
+            if number_of_cell(text, decimals.to_u64()).is_some() { .None } else { .Some(not_a_number(text, decimals)) }
+        }
+        _ => {
+            let .Some(text) = text else { return .Some("a cell of a date column holds a date and nothing else") }
+            if is_date(text) { .None } else { .Some("`$text` is not a date such as `2026-10-05`") }
+        }
+    }
+}
+
+/// The columns and the rows that a cell covers. Both are zero at a place
+/// that belongs to another cell.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub columns: u32
+    pub rows: u32
+}
+
+/// What each cell of a table covers, row by row.
+@derive(Eq, Show)
+pub struct Spans {
+    pub head: Vec<Vec<Span>>
+    pub rows: Vec<Vec<Span>>
+}
+
+/// What each cell of `rows` covers. No cell of them joins a cell outside them.
+priv fn row_spans(rows: [TableRow], width: u64) -> Vec<Vec<Span>> fails { Error } {
+    // The cell that each place belongs to, and how many places each cell has.
+    // Places are counted row after row.
+    let owners: Vec<u64> = Vec.with_capacity(rows.len() * width)
+    let places: Vec<u64> = Vec.filled(rows.len() * width, 0)
+    let spans: Vec<Vec<Span>> = Vec.filled(rows.len(), Vec.filled(width, Span { columns: 0, rows: 0 }))
+    for at in 0..rows.len() {
+        let line = rows[at].line
+        for column in 0..rows[at].cells.len() {
+            let owner = match rows[at].cells[column].join {
+                .None => at * width + column
+                .Some(.Before) => {
+                    if column == 0 {
+                        fail bad_table(line, "`<` joins the cell before it, and this row starts with it")
+                    }
+                    owners[at * width + column - 1]
+                }
+                .Some(.Above) => {
+                    if at == 0 {
+                        let message = "`^` joins the cell above it, and there is no row above this one that it can reach"
+                        fail bad_table(line, message)
+                    }
+                    owners[(at - 1) * width + column]
+                }
+            }
+            owners.push(owner)
+            places[owner] += 1
+            let top = owner / width
+            let start = owner % width
+            let span = spans[top][start]
+            spans[top][start] = Span {
+                columns: std.num.max(span.columns, (column - start + 1).to_u32())
+                rows: std.num.max(span.rows, (at - top + 1).to_u32())
+            }
+        }
+    }
+    for at in 0..rows.len() {
+        for column in 0..width {
+            let span = spans[at][column]
+            if span.columns.to_u64() * span.rows.to_u64() != places[at * width + column] {
+                let message = "the cells joined to the cell in column ${column + 1} do not make a rectangle"
+                fail bad_table(rows[at].line, message)
+            }
+        }
+    }
+    spans
+}
+
+/// What each cell covers, if any cell of the table joins another. Header
+/// rows and the rows below them are apart: no cell is in both.
+pub fn Table.spans(table: Table) -> Option<Spans> fails { Error } {
+    if !has_joined_cells(table.head) && !has_joined_cells(table.rows) { return .None }
+    let width = table.align.len()
+    .Some(Spans { head: row_spans(table.head, width)?, rows: row_spans(table.rows, width)? })
+}
+
+priv fn has_joined_cells(rows: [TableRow]) -> bool {
+    rows.any { row => row.cells.any { cell => cell.join.is_some() } }
+}
+
+/// What a cell should hold to agree with its formula.
+@derive(Eq, Show)
+priv struct Fix {
+    /// 1-based line in the file of the cell's row.
+    line: u64
+    /// The cell's place in its row, from zero.
+    column: u64
+    /// What the formula gives. It is empty if the formula gives nothing.
+    value: str
+}
+
+/// The formula of a row, and the columns that its `for` names.
+priv struct RowFormula {
+    formula: Formula
+    targets: Vec<u64>
+}
+
+/// The columns that the `for` of a row names: number columns, each once, in
+/// which the row has a cell of its own.
+priv fn row_targets(row: TableRow, text: str, names: FormulaNames) -> Vec<u64> fails { BadFormula } {
+    let targets: Vec<u64> = []
+    let taken = Vec.filled(row.cells.len(), false)
+    for name in parts_between(text, ' ') {
+        let .Some(column) = names.columns.get_cloned(name) else {
+            fail BadFormula {
+                message: if name.is_empty() {
+                    "`for` holds the names of columns, with one space between two"
+                } else {
+                    "`for` names `$name`, and no column has that name"
+                }
+            }
+        }
+        if !column.numbers {
+            fail BadFormula { message: "`for` names `$name`, which is not a number column" }
+        }
+        if taken[column.index] { fail BadFormula { message: "`for` names `$name` twice" } }
+        if row.cells[column.index].join.is_some() {
+            fail BadFormula { message: "`for` names `$name`, where the row has no cell of its own" }
+        }
+        taken[column.index] = true
+        targets.push(column.index)
+    }
+    targets
+}
+
+/// Reads the formula of a row that has an `is`, a `for` or both.
+priv fn read_row_formula(table: Table, row: TableRow, names: FormulaNames) -> RowFormula fails { BadFormula } {
+    if table.columns.is_empty() {
+        fail BadFormula { message: "a formula needs the `column` lines of its table" }
+    }
+    let .Some(targets) = row.attrs.value("for") else {
+        fail BadFormula { message: "a row's formula needs a `for` that names the columns it is about" }
+    }
+    let .Some(text) = row.attrs.value("is") else {
+        fail BadFormula { message: "a row with a `for` needs a formula in `is`" }
+    }
+    let formula = read_formula(text, names, true)?
+    RowFormula { formula, targets: row_targets(row, targets, names)? }
+}
+
+/// The names of the columns and of the rows. A row's name that cannot be
+/// used is reported.
+priv fn formula_names(table: Table, mut errors: Vec<Error>) -> FormulaNames {
+    let names = FormulaNames { columns: std.BTreeMap.new(), rows: std.BTreeMap.new() }
+    for i in 0..table.columns.len() {
+        let .Some(name) = table.columns[i].name else { continue }
+        let numbers = table.columns[i].kind is .Number { .. }
+        names.columns.insert(name.to_owned(), NamedColumn { index: i, numbers })
+    }
+    for i in 0..table.rows.len() {
+        let .Some(name) = table.rows[i].attrs.value("name") else { continue }
+        let message = if !is_table_name(name) {
+            "`$name` is not a name such as `total` or `net_total`"
+        } else if names.columns.contains(name) {
+            "a row and a column are both named `$name`"
+        } else if names.rows.replace(name.to_owned(), i).is_some() {
+            "two rows are named `$name`"
+        } else {
+            continue
+        }
+        errors.push(bad_table(table.rows[i].line, message))
+    }
+    names
+}
+
+/// How many digits the numbers of a column have after the point, if it is a
+/// column of numbers.
+priv fn column_decimals(table: Table, column: u64) -> Option<u64> {
+    if column >= table.columns.len() { return .None }
+    if table.columns[column].kind is .Number { decimals } { .Some(decimals.to_u64()) } else { .None }
+}
+
+/// What a formula reads from a cell of a column with so many decimals.
+priv fn formula_input(cell: Cell, decimals: Option<u64>) -> FormulaInput {
+    let .Some(digits) = decimals else { return .Unreadable }
+    let .Some(text) = cell.text() else { return .Unreadable }
+    if text.is_empty() { return .Empty }
+    if number_of_cell(text, digits) is .Some(number) { .Number(number) } else { .Unreadable }
+}
+
+/// Section 3.5: every cell that a formula is about holds what the formula
+/// gives. Formulas read the numbers as the cells hold them, so each cell is
+/// checked on its own, in one pass.
+priv fn check_formulas(table: Table, mut errors: Vec<Error>, mut fixes: Vec<Fix>) {
+    let width = table.align.len()
+    for row in table.head {
+        let about_formulas = row.attrs.pairs.any { pair => pair.key == "name" || pair.key == "is" || pair.key == "for" }
+        if about_formulas {
+            errors.push(bad_table(row.line, "a header row has no `name`, no `is` and no `for`"))
+        }
+    }
+    let names = formula_names(table, mut errors)
+    let of_columns = table.columns.any { column => column.formula.is_some() }
+    let of_rows = table.rows.any { row =>
+        row.attrs.value("is").is_some() || row.attrs.value("for").is_some()
+    }
+    if !of_columns && !of_rows { return }
+
+    let by_column: Vec<Option<Formula>> = Vec.with_capacity(table.columns.len())
+    for column in table.columns {
+        let .Some(text) = column.formula else { by_column.push(.None); continue }
+        match move try read_formula(text, names, false) {
+            .Ok(formula) => by_column.push(.Some(formula))
+            .Err(error) => {
+                errors.push(Error.new(column.line, "bad-formula", error.message))
+                by_column.push(.None)
+            }
+        }
+    }
+    let by_row: Vec<Option<RowFormula>> = Vec.with_capacity(table.rows.len())
+    for row in table.rows {
+        if row.attrs.value("is").is_none() && row.attrs.value("for").is_none() {
+            by_row.push(.None)
+            continue
+        }
+        match move try read_row_formula(table, row, names) {
+            .Ok(formula) => by_row.push(.Some(formula))
+            .Err(error) => {
+                errors.push(Error.new(row.line, "bad-formula", error.message))
+                // A row whose formula cannot be read is still a row with a
+                // formula. It is about no column.
+                by_row.push(.Some(RowFormula { formula: Formula { steps: [] }, targets: [] }))
+            }
+        }
+    }
+
+    // What a formula reads from each cell.
+    let inputs: Vec<FormulaInput> = Vec.with_capacity(table.rows.len() * width)
+    for row in table.rows {
+        for i in 0..width { inputs.push(formula_input(row.cells[i], column_decimals(table, i))) }
+    }
+    let stack: Vec<Option<Number>> = []
+    // The first of the rows that `above` stands for in the next row with a formula.
+    let start: u64 = 0
+    for index in 0..table.rows.len() {
+        let place = FormulaPlace { inputs, width, row: index, column: 0, above_start: start, above_end: index }
+        // A row's formula is about its cells in the columns that its `for`
+        // names, whether they hold a number or nothing.
+        if by_row[index] is .Some(of_row) {
+            for column in of_row.targets {
+                place.column = column
+                check_formula_cell(table, place, of_row.formula, mut stack, mut errors, mut fixes)
+            }
+            start = index + 1
+            continue
+        }
+        // A column's formula is about every other row.
+        for column in 0..by_column.len() {
+            let .Some(formula) = by_column[column] else { continue }
+            // A place that belongs to another cell has no value to hold.
+            if table.rows[index].cells[column].join.is_some() { continue }
+            place.column = column
+            check_formula_cell(table, place, formula, mut stack, mut errors, mut fixes)
+        }
+    }
+}
+
+/// Compares the cell at `place` with what its formula gives there.
+priv fn check_formula_cell(
+    table: Table,
+    place: FormulaPlace,
+    formula: Formula,
+    mut stack: Vec<Option<Number>>,
+    mut errors: Vec<Error>,
+    mut fixes: Vec<Fix>,
+) {
+    let row: view TableRow = table.rows[place.row]
+    let .Some(decimals) = column_decimals(table, place.column) else { return }
+    // A cell that cannot be read is reported as itself.
+    if place.inputs[place.row * place.width + place.column] == .Unreadable { return }
+    let held = row.cells[place.column].text() ?? ""
+    let name = match table.columns[place.column].name {
+        .Some(name) => "column `$name`"
+        .None => "column ${place.column + 1}"
+    }
+    let given = try {
+        match formula_value(formula, place, mut stack)? {
+            .Some(number) => number_text(number, decimals)?
+            .None => ""
+        }
+    } catch {
+        TooLarge {} => {
+            let message = "$name: a number in the formula has more than 18 digits"
+            errors.push(Error.new(row.line, "bad-formula", message))
+            return
+        }
+        UnreadableCell {} => return
+    }
+    if given == held { return }
+    let message = "$name: the formula gives ${held_in_words(given)}, and the cell holds ${held_in_words(held)}"
+    errors.push(Error.new(row.line, "wrong-value", message))
+    // A row with no pipe at its start or at its end has its cells where no
+    // tool looks for them.
+    if !row.bare { fixes.push(Fix { line: row.line, column: place.column, value: given }) }
+}
+
+/// What a cell holds, for a message.
+priv fn held_in_words(text: str) -> str { if text.is_empty() { "nothing" } else { "`$text`" } }

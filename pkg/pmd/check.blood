@@ -10,6 +10,12 @@ pub fn check(doc: Document) -> Vec<Error> {
     move checker.errors
 }
 
+/// What the cells that do not hold what their formulas give should hold.
+priv fn formula_fixes(doc: Document) -> Vec<Fix> {
+    let checker = examine(doc)
+    move checker.fixes
+}
+
 priv fn examine(doc: Document) -> Checker {
     let checker = Checker {}
     checker.collect_ids(doc.body)
@@ -52,6 +58,8 @@ priv struct Checker {
     /// The line that HTML was reported on last.
     html_line: u64 = 0
     errors: Vec<Error> = []
+    /// What the cells that their formulas do not agree with should hold.
+    fixes: Vec<Fix> = []
 }
 
 priv fn Checker.report(mut checker: Checker, line: u64, code: str, message: str) {
@@ -181,7 +189,7 @@ priv fn Checker.blocks(mut checker: Checker, blocks: [Block]) {
             .Directive { name, attrs, children } => {
                 checker.attrs(attrs, line)
                 if name == "table" {
-                    checker.table_directive(children)
+                    checker.table_directive(line, attrs, children)
                 } else {
                     checker.blocks(children)
                 }
@@ -201,8 +209,14 @@ priv fn Checker.blocks(mut checker: Checker, blocks: [Block]) {
     }
 }
 
-/// Checks the blocks in a `table` directive.
-priv fn Checker.table_directive(mut checker: Checker, children: [Block]) {
+/// Checks a `table` directive that starts on `line`, and the blocks in it.
+priv fn Checker.table_directive(mut checker: Checker, line: u64, attrs: Attrs, children: [Block]) {
+    try {
+        let table = Table.read(line, attrs, children)?
+        check_table(table, mut checker.errors, mut checker.fixes)
+    } catch {
+        error => checker.errors.push(error)
+    }
     checker.in_table = true
     checker.blocks(children)
     checker.in_table = false

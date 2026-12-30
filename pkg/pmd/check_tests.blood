@@ -217,6 +217,95 @@ test "a lang attribute is a language tag" {
     assert codes_in(bad)? == "bad-attribute 4, bad-attribute 6, bad-attribute 7, bad-attribute 10"
 }
 
+test "a table directive holds one table and its caption" {
+    let table = "| a |\n|--|\n| 1 |"
+    for body in [
+        "::: table {#t .wide}\n$table\n:::",
+        "::: table\nA caption.\n\n$table\n:::",
+        "::: table\n$table\n\nA caption\nof two lines.\n:::",
+    ] {
+        assert codes_in(body)? == ""
+    }
+    let bad: [(str, u64); 6] = [
+        ("::: table\n:::", 4)
+        ("::: table\nOnly a caption.\n:::", 4)
+        ("::: table\n$table\n\n$table\n:::", 9)
+        ("::: table\nOne.\n\n$table\n\nTwo.\n:::", 11)
+        ("::: table\n$table\n\n- a list\n:::", 9)
+        ("::: table\n# Title\n\n$table\n:::", 5)
+    ]
+    for (body, line) in bad {
+        assert codes_in(body)? == "bad-table $line"
+    }
+}
+
+/// The codes for a `table` directive with these lines before a table of a
+/// text column, a number column and a date column, and this last row.
+priv fn column_codes(attrs: str, columns: str, row: str) -> str fails { Error } {
+    codes_in("::: table $attrs\n$columns\n| Item | Net | Due |\n|--|--|--|\n$row\n:::")?
+}
+
+priv const THREE_COLUMNS: str = ":: column {name=item}\n:: column {name=net type=number decimals=2 unit=EUR .num}\n:: column {type=date}"
+
+test "columns are declared one by one before the table" {
+    assert column_codes("", THREE_COLUMNS, "| a | 1.00 | 2026-10-05 |")? == ""
+    assert column_codes("{header-columns=1}", THREE_COLUMNS, "| a | | |")? == ""
+    assert column_codes("{header-columns=3}", "", "| a | b | c |")? == ""
+    let bad: [(str, u64); 13] = [
+        (":: column\n:: column", 5)
+        (":: column\n:: column\n:: column\n:: column", 5)
+        (":: column {#id}\n:: column\n:: column", 5)
+        (":: column {name=Net}\n:: column\n:: column", 5)
+        (":: column {name=net-total}\n:: column\n:: column", 5)
+        (":: column {name=a}\n:: column {name=b}\n:: column {name=a}", 7)
+        (":: column {type=money}\n:: column\n:: column", 5)
+        (":: column\n:: column {decimals=2}\n:: column", 6)
+        (":: column\n:: column {type=date unit=day}\n:: column", 6)
+        (":: column {type=number decimals=10}\n:: column\n:: column", 5)
+        (":: column {type=number decimals=02}\n:: column\n:: column", 5)
+        (":: column {type=number unit=\"\"}\n:: column\n:: column", 5)
+        (":: column {width=3}\n:: column\n:: column", 5)
+    ]
+    for (columns, line) in bad {
+        assert column_codes("", columns, "| a | b | c |")? == "bad-column $line"
+    }
+    for attrs in ["{header-columns=4}", "{header-columns=one}", "{header-columns=01}"] {
+        assert column_codes(attrs, "", "| a | b | c |")? == "bad-table 4"
+    }
+    // A column line after the table or the caption is too late.
+    assert codes_in("::: table\nCaption.\n\n:: column\n\n| a |\n|--|\n:::")? == "bad-column 7"
+}
+
+test "the cells of a column are of its type" {
+    for row in [
+        "| a | 1238.00 | 2026-10-05 |",
+        "| a | -0.05 | 2024-02-29 |",
+        "| *a* `b` | | |",
+    ] {
+        assert column_codes("", THREE_COLUMNS, row)? == ""
+    }
+    for row in [
+        "| a | 1238 | |",
+        "| a | 1238.0 | |",
+        "| a | 1,238.00 | |",
+        "| a | 1238,00 | |",
+        "| a | 01.00 | |",
+        "| a | +1.00 | |",
+        "| a | -0.00 | |",
+        "| a | **1.00** | |",
+        "| a | 1\\.00 | |",
+        "| a | n/a | |",
+        "| a | | 05/10/2026 |",
+        "| a | | 2026-02-30 |",
+        "| a | | *2026-10-05* |",
+    ] {
+        assert column_codes("", THREE_COLUMNS, row)? == "bad-cell 10"
+    }
+    // Header rows are not held to the types, and each bad cell is reported.
+    let two = "| a | x | y |\n| b | 2.00 | 2026-01-01 |\n| c | 3 | 2026-01-01 |"
+    assert column_codes("", THREE_COLUMNS, two)? == "bad-cell 10, bad-cell 10, bad-cell 12"
+}
+
 test "a page reference names an id and holds nothing" {
     let good = "# A {#a}\n\nsee :page{of=a} and :page{of=b .wide}\n\n:span[x]{#b}"
     assert codes_in(good)? == ""

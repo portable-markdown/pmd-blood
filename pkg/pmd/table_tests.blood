@@ -1,0 +1,355 @@
+namespace pmd
+
+/// Rows are on lines 12 to 16.
+priv const INVOICE: str = """
+    ::: table
+    :: column {name=item}
+    :: column {name=qty type=number}
+    :: column {name=price type=number decimals=2}
+    :: column {name=net type=number decimals=2 is="qty * price"}
+
+    | Item | Qty | Price | Net |
+    |--|--|--|--|
+    | Paper | 12 | 4.50 | 54.00 |
+    | Toner | 20 | 61.90 | 1238.00 |
+    | Subtotal | | | 1292.00 | {name=subtotal for=net is="sum(above)"}
+    | VAT 22% | | | 284.24 | {name=vat for=net is="round(subtotal * 0.22, 2)"}
+    | Total | | | 1576.24 | {for=net is="subtotal + vat"}
+    :::
+    """
+
+/// What each cell of the table in `rows` covers, as columns and rows: the
+/// header rows, then the rows below them.
+priv fn covered(rows: str) -> Vec<str> fails { Error } {
+    let doc = parse(with_body("::: table\n$rows\n:::"))?
+    let .Directive { attrs, children, .. } = doc.body[0].kind else { assert false; return [] }
+    let table = Table.read(4, attrs, children)?
+    let .Some(spans) = table.spans()? else { return [] }
+    let lines: Vec<str> = []
+    for part in [spans.head, spans.rows] {
+        for row in part {
+            let line = ""
+            for span in row { line.push(" ${span.columns}x${span.rows}") }
+            lines.push(line[1..].clone())
+        }
+    }
+    lines
+}
+
+/// The line and the message of the error for the joined cells in `rows`.
+priv fn joining_problem(rows: str) -> str {
+    let .Err(error) = try covered(rows) else { return "none" }
+    assert error.code == "bad-table"
+    "${error.line}: ${error.message}"
+}
+
+test "a cell takes the places that join it" {
+    let found = covered("| a | b | < | c |\n| ^ | d | e | ^ |\n|--|--|--|--|\n| f | < | < | g |\n| h | i | < | ^ |\n| ^ | ^ | ^ | j |\n| k | ^ | < | l |")?
+    assert found == [
+        "1x2 2x1 0x0 1x2",
+        "0x0 1x1 1x1 0x0",
+        "3x1 0x0 0x0 1x2",
+        "1x2 2x3 0x0 0x0",
+        "0x0 0x0 0x0 1x1",
+        "1x1 0x0 0x0 1x1",
+    ]
+    // A place below a wide cell may join the cell above it or the place before it.
+    let square = covered("| a | b |\n|--|--|\n| c | < |\n| ^ | < |\n| d | e |")?
+    assert square[1] == "2x2 0x0"
+    assert square[2] == "0x0 0x0"
+    // A table with no such place has nothing to work out.
+    assert covered("| a |\n|--|\n| \\< |")?.is_empty()
+}
+
+test "joined places make a rectangle inside the header or below it" {
+    // Nothing is before the first cell of a row, or above the first row.
+    assert joining_problem("| a | b |\n|--|--|\n| < | c |").starts_with("7: `<` joins")
+    assert joining_problem("| ^ | b |\n|--|--|\n| a | c |").starts_with("5: `^` joins")
+    // The first row below the header rows cannot reach into them.
+    assert joining_problem("| a | b |\n|--|--|\n| c | ^ |").starts_with("7: `^` joins")
+    // An L is not a rectangle, and neither is a cell that reaches under another.
+    let l = joining_problem("| a | b |\n|--|--|\n| c | < |\n| ^ | d |")
+    assert l == "7: the cells joined to the cell in column 1 do not make a rectangle"
+    let under = joining_problem("| a | b |\n|--|--|\n| c | < |\n| d | ^ |")
+    assert under.starts_with("7: the cells joined")
+
+    // The checker says the same, and a table with no directive has no such places.
+    let joined = "| a | b |\n|--|--|\n| < | c |"
+    assert codes_in("::: table\n$joined\n:::")? == "bad-table 7"
+    assert codes_in(joined)? == ""
+}
+
+test "a joined place holds no number" {
+    // The second line's net is part of the cell above it, so the column's
+    // formula is not about it. The total's label takes the places of two numbers.
+    let table = """
+        ::: table
+        :: column {name=item}
+        :: column {name=qty type=number}
+        :: column {name=price type=number decimals=2}
+        :: column {name=net type=number decimals=2 is="qty * price"}
+
+        | Item | Qty | Price | Net |
+        |--|--|--|--|
+        | Paper | 12 | 4.50 | 54.00 |
+        | Free sample | 1 | 2.00 | ^ |
+        | Total | < | < | 54.00 | {name=total for=net is="sum(above)"}
+        :::
+        """
+    assert codes_in(table)? == ""
+    // A formula that reads such a place has no value.
+    let found = errors_in(table.replace("sum(above)", "sum(above) + qty@total"))?
+    assert found.len() == 1
+    assert found[0].message.contains("gives nothing")
+    // And a formula is not about one.
+    let found = errors_in(table.replace("for=net", "for=\"qty net\""))?
+    assert codes_of(found) == "bad-formula 14"
+    assert found[0].message.contains("no cell of its own")
+}
+
+test "a table whose numbers follow its formulas is valid" {
+    assert codes_in(INVOICE)? == ""
+}
+
+test "a cell that does not hold what its formula gives is an error" {
+    // The line's net is wrong, and so the subtotal no longer sums what is above it.
+    let found = errors_in(INVOICE.replace("| 54.00 |", "| 54.10 |"))?
+    assert codes_of(found) == "wrong-value 12, wrong-value 14"
+    assert found[0].message == "column `net`: the formula gives `54.00`, and the cell holds `54.10`"
+    assert found[1].message == "column `net`: the formula gives `1292.10`, and the cell holds `1292.00`"
+    // Every formula reads the numbers as they are written, so a wrong
+    // subtotal is reported with each row that was worked out from the right one.
+    let found = codes_in(INVOICE.replace("1292.00", "1293.00"))?
+    assert found == "wrong-value 14, wrong-value 15, wrong-value 16"
+    assert codes_in(INVOICE.replace("284.24", "284.25"))? == "wrong-value 15, wrong-value 16"
+    // A cell that a column's formula is about may not be left empty.
+    let found = errors_in(INVOICE.replace("| 54.00 |", "| |"))?
+    assert found[0].code == "wrong-value"
+    assert found[0].message == "column `net`: the formula gives `54.00`, and the cell holds nothing"
+}
+
+test "a formula with no value wants an empty cell" {
+    let table = """
+        ::: table
+        :: column {name=a type=number}
+        :: column {name=b type=number}
+        :: column {type=number decimals=1 is="a / b"}
+        | a | b | c |
+        |--|--|--|
+        ROW
+        :::
+        """
+    assert codes_in(table.replace("ROW", "| 1 | 4 | 0.3 |"))? == ""
+    assert codes_in(table.replace("ROW", "| 1 | 0 | |"))? == ""
+    assert codes_in(table.replace("ROW", "| | 4 | |"))? == ""
+    assert codes_in(table.replace("ROW", "| | | |"))? == ""
+    let found = errors_in(table.replace("ROW", "| 1 | 0 | 0.0 |"))?
+    assert codes_of(found) == "wrong-value 10"
+    assert found[0].message == "column 3: the formula gives nothing, and the cell holds `0.0`"
+    assert codes_in(table.replace("ROW", "| 1 | | 1.0 |"))? == "wrong-value 10"
+    // A cell that is not a number is reported once, as itself.
+    assert codes_in(table.replace("ROW", "| x | 4 | 0.3 |"))? == "bad-cell 10"
+    assert codes_in(table.replace("ROW", "| 1 | 4 | 0.25 |"))? == "bad-cell 10"
+}
+
+test "a result is rounded once with halves away from zero" {
+    let table = """
+        ::: table
+        :: column {name=a type=number decimals=3}
+        :: column {type=number decimals=2 is="a / 3 * 3"}
+        | a | b |
+        |--|--|
+        | A | HELD |
+        :::
+        """
+    let rounded: [(str, str); 6] = [
+        ("0.125", "0.13")
+        ("-0.125", "-0.13")
+        ("0.124", "0.12")
+        ("2.675", "2.68")
+        ("-0.004", "0.00")
+        ("1.000", "1.00")
+    ]
+    for (a, held) in rounded {
+        assert codes_in(table.replace("A", a).replace("HELD", held))? == ""
+    }
+    assert codes_in(table.replace("A", "0.125").replace("HELD", "0.12"))? == "wrong-value 9"
+    assert codes_in(table.replace("A", "1.000").replace("HELD", "0.99"))? == "wrong-value 9"
+}
+
+test "a row with a formula is checked in the columns it names" {
+    let body = """
+        ::: table
+        :: column {name=region}
+        :: column {name=y2025 type=number}
+        :: column {name=y2026 type=number}
+        :: column {name=change type=number decimals=1 unit=% is="(y2026 - y2025) / y2025 * 100"}
+        :: column {name=share type=number decimals=1 unit=% is="y2026 / y2026@all * 100"}
+
+        | Region | 2025 | 2026 | Change | Share |
+        |--|--|--|--|--|
+        | North | 120 | 135 | 12.5 | 58.4 |
+        | South | 80 | 96 | 20.0 | 41.6 |
+        | All | 200 | 231 | | 100.0 | {name=all for="y2025 y2026 share" is="sum(above)"}
+        | Mean | 100 | 115.5 | | | {for="y2025 y2026" is="all / 2"}
+        :::
+        """
+    // The last row has a number that is not whole, in a column of whole numbers.
+    assert codes_in(body)? == "bad-cell 16"
+    let whole = body.replace("115.5", "116")
+    assert codes_in(whole)? == ""
+    // 231 / 2 is 115.5, which goes up.
+    assert codes_in(whole.replace("116", "115"))? == "wrong-value 16"
+    assert errors_in(whole.replace("| 231 |", "| 230 |"))?.len() == 4
+    // The row's formula is not about the change, which `for` leaves out, and
+    // the column's formula is not about a row with its own.
+    assert codes_in(whole.replace("| 231 | |", "| 231 | 16.3 |"))? == ""
+    // Named, the cell must hold the sum of the changes, which is 32.5.
+    let named = whole.replace("y2026 share", "y2026 change share")
+    assert codes_in(named)? == "wrong-value 15"
+    assert codes_in(named.replace("| 231 | |", "| 231 | 16.3 |"))? == "wrong-value 15"
+    assert codes_in(named.replace("| 231 | |", "| 231 | 32.5 |"))? == ""
+}
+
+test "a cell that a row names cannot be left empty" {
+    let found = errors_in(INVOICE.replace("| 1576.24 |", "| |"))?
+    assert codes_of(found) == "wrong-value 16"
+    assert found[0].message == "column `net`: the formula gives `1576.24`, and the cell holds nothing"
+    // A formula with no value is the one whose cell is empty.
+    let none = INVOICE.replace(
+        "| 1576.24 | {for=net is=\"subtotal + vat\"}",
+        "| | {for=net is=\"subtotal / 0\"}",
+    )
+    assert none != INVOICE
+    assert codes_in(none)? == ""
+}
+
+test "above stops at the nearest row with a formula" {
+    let body = """
+        ::: table
+        :: column
+        :: column {name=amount type=number}
+
+        | Line | Amount |
+        |--|--|
+        | Revenue | |
+        | Products | 100 |
+        | Services | 50 |
+        | Total revenue | 150 | {name=revenue for=amount is="sum(above)"}
+        | Costs | |
+        | Staff | 80 |
+        | Rent | 20 |
+        | Total costs | 100 | {name=costs for=amount is="sum(above)"}
+        | Profit | 50 | {name=profit for=amount is="revenue - costs"}
+        | Largest cost | 80 | {for=amount is="max(above)"}
+        | Lines | 0 | {for=amount is="count(above)"}
+        :::
+        """
+    // `max(above)` has no rows to read, so it has no value.
+    assert codes_in(body)? == "wrong-value 19"
+    let without = body.replace("| Largest cost | 80 | {for=amount is=\"max(above)\"}\n", "")
+    assert codes_in(without)? == ""
+    let wrong = without.replace("| 100 | {name=costs", "| 250 | {name=costs")
+    assert errors_in(wrong)?.len() == 2
+}
+
+/// A table with a column of text, the column `a` of numbers and a column with
+/// the attributes `column`, whose last row has the attributes `row`.
+priv fn small_table(column: str, row: str) -> str {
+    "::: table\n:: column {name=label}\n:: column {name=a type=number}\n:: column $column\n\n| l | a | b |\n|--|--|--|\n| x | 1 | 1 |\n| y | 2 | 2 | $row\n:::"
+}
+
+test "formulas and names are checked before any number" {
+    let plain = "{name=b type=number}"
+    assert codes_in(small_table(plain, ""))? == ""
+    assert codes_in(small_table(plain, "{name=total for=\"a b\" is=\"sum(above) + 1\"}"))? == ""
+    for column in [
+        "{name=b type=number is=\"a +\"}",
+        "{name=b type=number is=\"c\"}",
+        "{name=b type=number is=\"label\"}",
+        "{name=b type=number is=\"sum(above)\"}",
+        "{name=b type=number is=\"\"}",
+        "{name=b is=\"a\"}",
+        "{name=b type=date is=\"a\"}",
+    ] {
+        assert codes_in(small_table(column, ""))? == "bad-formula 7"
+    }
+    for row in [
+        "{for=a is=\"a\"}",
+        "{for=a is=\"nowhere\"}",
+        "{for=a is=\"sum(below)\"}",
+        "{for=a is=\"2 *\"}",
+        // A formula and the columns it is about go together.
+        "{is=\"sum(above) + 1\"}",
+        "{for=a}",
+        // The columns are number columns of the table, each named once.
+        "{for=label is=\"sum(above) + 1\"}",
+        "{for=nowhere is=\"sum(above) + 1\"}",
+        "{for=\"a a\" is=\"sum(above) + 1\"}",
+        "{for=\"a  b\" is=\"sum(above) + 1\"}",
+        "{for=\"a,b\" is=\"sum(above) + 1\"}",
+        "{for=\"\" is=\"sum(above) + 1\"}",
+    ] {
+        assert codes_in(small_table(plain, row))? == "bad-formula 12"
+    }
+    for row in ["{name=Total}", "{name=a}", "{name=net-total}"] {
+        assert codes_in(small_table(plain, row))? == "bad-table 12"
+    }
+    let twice = "| x | 1 | 1 | {name=t}\n| y | 2 | 2 | {name=t}"
+    let body = small_table(plain, "").replace("| x | 1 | 1 |\n| y | 2 | 2 | ", twice)
+    assert codes_in(body)? == "bad-table 12"
+    for attrs in ["{is=\"a\"}", "{for=a}", "{name=head}"] {
+        let header = small_table(plain, "").replace("| l | a | b |", "| l | a | b | $attrs")
+        assert codes_in(header)? == "bad-table 9"
+    }
+
+    // Without column lines there is nothing for a formula to be about.
+    let bare = "| a |\n|--|\n| 1 | {for=a is=\"sum(above)\"}"
+    assert codes_in(bare)? == "bad-formula 6"
+    assert codes_in("::: table\n$bare\n:::")? == "bad-formula 7"
+}
+
+test "a number that grows past eighteen digits is an error" {
+    let table = """
+        ::: table
+        :: column {name=a type=number}
+        :: column {type=number is="FORMULA"}
+        | a | b |
+        |--|--|
+        | 999999999999999999 | HELD |
+        :::
+        """
+    let less = table.replace("FORMULA", "a - 1")
+    assert codes_in(less.replace("HELD", "999999999999999998"))? == ""
+    let more = table.replace("FORMULA", "a + 1")
+    // The cell is not a number, and that is all that is said of it.
+    assert codes_in(more.replace("HELD", "1000000000000000000"))? == "bad-cell 9"
+    let found = errors_in(more.replace("HELD", ""))?
+    assert codes_of(found) == "bad-formula 9"
+    assert found[0].message == "column 2: a number in the formula has more than 18 digits"
+    let square = table.replace("FORMULA", "a * a / a")
+    assert codes_in(square.replace("HELD", "999999999999999999"))? == "bad-formula 9"
+}
+
+/// A table with formulas for its last column and for each hundredth row.
+priv fn long_table(rows: u64) -> str {
+    let body = "::: table\n:: column {name=a type=number}\n:: column {name=b type=number decimals=2}\n:: column {type=number decimals=2 is=\"a * b + a / 7 - round(b, 1)\"}\n| a | b | c |\n|--|--|--|\n"
+    for row in 0..rows {
+        body.push(if row % 100 == 99 {
+            "| 297 | | | {for=a is=\"sum(above) + max(above) - min(above)\"}\n"
+        } else {
+            "| 3 | 2.25 | 4.88 |\n"
+        })
+    }
+    body.push(":::")
+    body
+}
+
+test "many rows and formulas are checked in one pass" {
+    let codes = pmd.testing.in_line_with_length(
+        10_000,
+        { rows => long_table(rows) },
+        { body => codes_in(body) ?? "unreadable" },
+    )?
+    assert codes == ""
+}
