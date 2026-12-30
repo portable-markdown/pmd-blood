@@ -329,7 +329,7 @@ priv fn parse_paragraph(mut p: FirstPass, text: str, start_ix: u64, task: Option
         if read.brk is .Some(brk) && brk.body is .HardBreak(true) { backslash = .Some(brk.start) }
         if !scan_space(mut line, 4) {
             let ix_new = ix + line.at.ix
-            if in_container && parse_setext_heading(mut p, text, ix_new, node_ix, backslash.is_some()) is .Some(end) {
+            if in_container && parse_setext_heading(mut p, text, ix_new, node_ix) is .Some(end) {
                 if backslash is .Some(at) { append_text(mut p.tree, at, at + 1) }
                 pop_block(mut p, end)
                 return end
@@ -353,17 +353,9 @@ priv fn parse_paragraph(mut p: FirstPass, text: str, start_ix: u64, task: Option
 
 /// Makes a heading of a paragraph if the line at `ix` is one under a heading.
 /// Returns the offset after that line.
-priv fn parse_setext_heading(
-    mut p: FirstPass, text: str, ix: u64, node_ix: u64, has_trailing_backslash: bool
-) -> Option<u64> {
+priv fn parse_setext_heading(mut p: FirstPass, text: str, ix: u64, node_ix: u64) -> Option<u64> {
     let bytes: [u8] = text
     let underline = scan_setext_heading(bytes[ix..])?
-    if p.tree.cur is .Some(cur) && !has_trailing_backslash {
-        // White space at the end of the text is no part of the heading.
-        let start = p.tree.nodes[node_ix].start
-        let end = p.tree.nodes[cur].end
-        p.tree.nodes[cur].end = end - scan_rev_whitespace_no_nl(bytes[start..end])
-    }
     p.tree.nodes[node_ix].body = .Heading(underline.level)
     .Some(ix + underline.len)
 }
@@ -1059,10 +1051,7 @@ priv fn delim_run_can_open(text: str, start: u64, ix: u64, run_len: u64, mode: T
     let next = std.text.decode_char(text, ix + run_len).c
     if std.text.is_whitespace(next) { return false }
     if ix == start { return true }
-    if mode == .Active {
-        if follows_pipe(bytes, start, ix) { return true }
-        if bytes[ix + run_len] == '|' { return false }
-    }
+    if mode == .Active && bytes[ix + run_len] == '|' { return false }
     let delim = bytes[ix]
     if delim == '*' && !is_punctuation(next) { return true }
     if delim == '~' && run_len > 1 { return true }
@@ -1078,20 +1067,12 @@ priv fn delim_run_can_close(text: str, start: u64, ix: u64, run_len: u64, mode: 
     let prev = std.text.decode_char(text, std.text.char_start_before(text, ix)).c
     if std.text.is_whitespace(prev) { return false }
     if ix + run_len >= bytes.len() { return true }
-    if mode == .Active {
-        if follows_pipe(bytes, start, ix) { return false }
-        if bytes[ix + run_len] == '|' { return true }
-    }
+    if mode == .Active && bytes[ix + run_len] == '|' { return true }
     let delim = bytes[ix]
     if (delim == '*' || (delim == '~' && run_len > 1)) && !is_punctuation(prev) { return true }
     if delim == '~' && bytes[ix - 1] == '~' { return true }
     let next = std.text.decode_char(text, ix + run_len).c
     std.text.is_whitespace(next) || is_punctuation(next)
-}
-
-/// Whether there is a pipe before `ix` that is not escaped.
-priv fn follows_pipe(bytes: [u8], start: u64, ix: u64) -> bool {
-    bytes[start..ix].ends_with("|") && !bytes[start..ix].ends_with(r"\|")
 }
 
 /// The bytes that can mean something in a line.

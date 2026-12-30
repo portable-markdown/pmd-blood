@@ -413,7 +413,7 @@ priv fn scan_code_fence(data: [u8]) -> Option<CodeFence> {
 @derive(Copy)
 priv struct ItemStart { len: u64, mark: u8, number: u64 }
 
-/// The marker of a list item and the white space after it.
+/// The marker of a list item, which has white space or nothing after it.
 priv fn scan_listitem(bytes: [u8]) -> Option<ItemStart> {
     if bytes.is_empty() { return .None }
     let mark = bytes[0]
@@ -429,11 +429,8 @@ priv fn scan_listitem(bytes: [u8]) -> Option<ItemStart> {
     } else if mark != '-' && mark != '+' && mark != '*' {
         return .None
     }
-    let indent = calc_indent(bytes[w..], 5)
-    if indent.spaces == 0 && scan_eol(bytes[w..]).is_none() { return .None }
-    // From four more spaces on, there is code in the item.
-    let space = if scan_blank_line(bytes[w..]).is_some() { 0 } else if indent.spaces > 4 { 1 } else { indent.len }
-    .Some(ItemStart { len: w + space, mark, number })
+    if scan_eol(bytes[w..]).is_none() && bytes[w] != ' ' && bytes[w] != '\t' { return .None }
+    .Some(ItemStart { len: w, mark, number })
 }
 
 /// A number, and how many bytes it is long.

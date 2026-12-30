@@ -67,6 +67,7 @@ test "links with a label" {
         )
         ("[a][b][c]\n\n[b]: d\n[c]: e", "<p><a Reference 'd' ''>a</a><a Shortcut 'e' ''>c</a></p>")
         ("> [a\n> b]\n\n[A B]: c", "<quote><p><a Shortcut 'c' ''>a|b</a></p></quote>")
+        ("[a]\\[] [b]\\[a]\n\n[a]: c", "<p><a Collapsed 'c' ''>a</a> <a Reference 'c' ''>b</a></p>")
     ])
 }
 

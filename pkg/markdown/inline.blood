@@ -183,10 +183,9 @@ priv fn resolve_link(mut p: SecondPass, block: str, close: u64, prev: Option<u64
         if !p.allocs.footdefs.contains(fold_label(label.label)) { return close }
         let footnote_ix = open
         if is_image {
-            // The `!` is no part of the reference.
+            // The `!` is no part of the reference, but text.
             let start = p.tree.nodes[open].start
             p.tree.nodes[open].end = start + 1
-            p.tree.nodes[open].body = .SynthesizeChar('!')
             p.tree.nodes[open].next = .Some(close)
             p.tree.nodes[close].start = start + 1
             footnote_ix = close
@@ -564,6 +563,7 @@ priv fn scan_link_label(p: SecondPass, block: str, start: u64) -> Option<Referen
 priv fn scan_reference(p: SecondPass, block: str, next: Option<u64>) -> RefScan {
     let bytes: [u8] = block
     let .Some(next_ix) = next else { return .Failed }
+    // A backslash is in no node, so an escaped bracket starts a label as well.
     let start = p.tree.nodes[next_ix].start
     if bytes[start..].starts_with("[]") {
         let after: Option<u64> = .None
