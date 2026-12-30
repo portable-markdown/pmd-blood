@@ -1,0 +1,128 @@
+namespace pmd.shape
+
+/// A font whose first lookup is this one. The second lookup makes 20 more of
+/// the glyphs 1 to 5, the third one makes 9 of 2 and 3, the fourth one makes 6
+/// and 7 of 1, and the fifth one leaves 2 out.
+priv fn font_with_context(lookup_type: u64, subtable: str) -> Font fails { std.NotFound } {
+    let ligature = table_of_lists([2], [set_of(["9 2 3"])])
+    let lookups: Vec<MadeLookup> = [
+        MadeLookup { lookup_type, subtable: subtable.clone() }
+        MadeLookup { lookup_type: 1, subtable: "1 6 20 | 1 5 1 2 3 4 5" }
+        MadeLookup { lookup_type: 4, subtable: ligature }
+        MadeLookup { lookup_type: 2, subtable: table_of_lists([1], ["2 6 7"]) }
+        MadeLookup { lookup_type: 2, subtable: table_of_lists([2], ["0"]) }
+    ]
+    font_with_lookups(lookups, [], [])?
+}
+
+/// The glyphs after the first lookup of the font.
+priv fn glyphs_in_context(font: Font, glyphs: [u32]) -> str {
+    let b = buffer_of_glyphs(font, glyphs)
+    apply_lookups(mut b, font, [PlanLookup { index: 0, mask: 1 }], false)
+    let out = ""
+    for info in b.info {
+        if out != "" { out.push(" ") }
+        out.push("${info.glyph}")
+    }
+    out
+}
+
+test "a rule uses lookups on glyphs in a row" {
+    // 1 2 3 changes the third and the first, and 1 2 changes the second.
+    let rules = set_of(["3 2 | 2 3 | 2 1 0 1", "2 1 | 2 | 1 1"])
+    let font = font_with_context(5, table_of_lists([1], [rules]))?
+    assert glyphs_in_context(font, [1, 2, 3, 1, 2, 2, 1, 3]) == "21 2 23 1 22 2 1 3"
+    // A rule goes on after its glyphs, so that the second 1 is not seen.
+    font = font_with_context(5, table_of_lists([1], [set_of(["2 1 | 1 | 0 1"])]))?
+    assert glyphs_in_context(font, [1, 1, 1, 1, 1]) == "21 1 21 1 1"
+}
+
+test "rules can be about classes" {
+    // 1 and 2 are of the class 1, and 3 is of the class 2. The rule is 1 2 0.
+    let parts: [str; 3] = ["1 2 1 2", "1 1 3 1 1 2", set_of(["3 1 | 2 0 | 1 1"])]
+    let font = font_with_context(5, with_parts("2 @0 @1 3 0 @2 0", parts))?
+    assert glyphs_in_context(font, [1, 3, 4, 2, 3, 3, 1, 3, 5]) == "1 23 4 2 3 3 1 23 5"
+}
+
+test "rules can have a coverage for each glyph" {
+    // 1 or 2, then 3.
+    let font = font_with_context(5, with_parts("3 2 1 @0 @1 1 1", ["1 2 1 2", "1 1 3"]))?
+    assert glyphs_in_context(font, [2, 3, 1, 1, 3]) == "2 23 1 1 23"
+}
+
+test "a chained rule looks at the glyphs around" {
+    // 2 after 1 and 5 and before 3, with the nearest glyph before first.
+    let rules = set_of(["2 5 1 | 1 | 1 3 | 1 0 1", "0 | 1 | 2 4 4 | 1 0 1"])
+    let font = font_with_context(6, table_of_lists([2], [rules]))?
+    assert glyphs_in_context(font, [1, 5, 2, 3, 5, 1, 2, 3, 2, 4, 4]) == "1 5 22 3 5 1 2 3 22 4 4"
+    // By classes, which can be other ones before and after: 2 after 1 before 3.
+    rules = set_of(["1 7 | 1 | 1 9 | 1 0 1"])
+    let classes: [str; 5] = ["1 2 1 2", "1 1 1 7", "1 2 1 1", "1 3 1 9", rules]
+    font = font_with_context(6, with_parts("2 @0 @1 @2 @3 2 0 @4", classes))?
+    assert glyphs_in_context(font, [1, 2, 3, 2, 3, 1, 2, 2]) == "1 22 3 2 3 1 2 2"
+    // By coverages: 2 3 after 1 before 4 or 5.
+    let coverages: [str; 4] = ["1 1 1", "1 1 2", "1 1 3", "1 2 4 5"]
+    font = font_with_context(6, with_parts("3 1 @0 2 @1 @2 1 @3 1 1 1", coverages))?
+    assert glyphs_in_context(font, [1, 2, 3, 5, 2, 3, 4, 1, 2, 3, 3]) == "1 2 23 5 2 3 4 1 2 3 3"
+}
+
+test "a lookup can change how many glyphs a rule has" {
+    // 2 and 3 become one, so that the third glyph is the 4.
+    let font = font_with_context(5, table_of_lists([1], [set_of(["4 2 | 2 3 4 | 1 2 2 1"])]))?
+    assert glyphs_in_context(font, [1, 2, 3, 4, 1]) == "1 9 24 1"
+    // 1 becomes two, so that the third glyph is the 2, and there is a fourth.
+    font = font_with_context(5, table_of_lists([1], [set_of(["3 3 | 2 3 | 0 3 2 1 3 1"])]))?
+    assert glyphs_in_context(font, [1, 2, 3, 4, 1]) == "6 7 22 23 4 1"
+    // 2 goes, so that the second glyph is the 3, and there is no third.
+    font = font_with_context(5, table_of_lists([1], [set_of(["3 3 | 2 3 | 1 4 1 1 2 1"])]))?
+    assert glyphs_in_context(font, [1, 2, 3, 4, 1]) == "1 23 4 1"
+    // The last glyph can go, and records can be for glyphs that never were.
+    font = font_with_context(5, table_of_lists([1], [set_of(["2 3 | 2 | 1 4 1 1 7 1"])]))?
+    assert glyphs_in_context(font, [1, 2]) == "1"
+}
+
+test "a rule that is not whole does nothing" {
+    // It has too many records. If it fits, those after it are not tried.
+    let rules = set_of(["2 65535 | 2", "2 1 | 3 | 0 1", "2 1 | 2 | 0 1"])
+    let font = font_with_context(5, table_of_lists([1], [rules]))?
+    assert glyphs_in_context(font, [1, 2, 1, 3, 1]) == "1 2 21 3 1"
+    // One whose counts are not there fits everywhere.
+    rules = set_of(["65535 0 0 0", "0 | 1 | 0 | 1 0 1"])
+    font = font_with_context(6, table_of_lists([1], [rules]))?
+    assert glyphs_in_context(font, [1, 2]) == "1 2"
+}
+
+test "a character that shows nothing is passed over or named" {
+    let rules = set_of(["3 1 | 8 3 | 2 1", "2 1 | 3 | 0 1"])
+    let font = font_with_context(5, table_of_lists([1], [rules]))?
+    let b = buffer_of_glyphs(font, [1, 8, 3, 1, 7, 3])
+    b.info[1].char_flags = CHAR_IGNORABLE
+    b.info[4].char_flags = CHAR_IGNORABLE
+    apply_lookups(mut b, font, [PlanLookup { index: 0, mask: 1 }], false)
+    assert glyph_texts(b) == "1:0 8:1 23:2 21:3 7:4 3:5"
+}
+
+test "a rule that uses itself comes to an end" {
+    let font = font_with_context(5, table_of_lists([1], [set_of(["1 1 | 0 0"])]))?
+    let b = buffer_of_glyphs(font, [1, 1])
+    apply_lookups(mut b, font, [PlanLookup { index: 0, mask: 1 }], false)
+    assert !b.ok && b.info.len() == 2
+}
+
+test "after a limit a lookup looks for glyphs in the output that was given up" {
+    // The first lookup makes three glyphs of one, and then uses the third
+    // lookup on them, which uses itself without end.
+    let lookups = [
+        MadeLookup { lookup_type: 5, subtable: with_parts("3 1 2 @0 0 1 0 2", ["1 1 5"]) }
+        MadeLookup { lookup_type: 2, subtable: table_of_lists([5], ["3 1 6 1"]) }
+        MadeLookup { lookup_type: 5, subtable: with_parts("3 1 1 @0 0 2", ["1 1 1"]) }
+        MadeLookup { lookup_type: 8, subtable: with_parts("1 @0 1 @0 0 1 14", ["1 1 1"]) }
+    ]
+    let font = font_with_gsub(lookups, [])?
+    let b = buffer_of_glyphs(font, [2, 5])
+    let planned = [PlanLookup { index: 0, mask: 1 }, PlanLookup { index: 3, mask: 1 }]
+    apply_lookups(mut b, font, planned, false)
+    // The last lookup puts 14 in place of a 1 after a 1. The glyph before is a
+    // 6, but the longer output starts with 2 and 1.
+    assert glyph_texts(b) == "1:1 6:1 14:1"
+}

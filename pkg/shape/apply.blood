@@ -168,6 +168,12 @@ priv fn apply_subtable(
         .Alternate => replace_by_alternate(source, mut b, mut state, at, index)
         .Ligature => replace_by_ligature(source, mut b, mut state, at, index)
         .ReverseChain => replace_between(source, mut b, mut state, at, index)
+        .ContextGlyphs => apply_context_of_glyphs(source, mut b, mut state, at, index, false)
+        .ContextClasses => apply_context_of_classes(source, mut b, mut state, at, false)
+        .ContextCoverages => apply_context_of_coverages(source, mut b, mut state, at, false)
+        .ChainGlyphs => apply_context_of_glyphs(source, mut b, mut state, at, index, true)
+        .ChainClasses => apply_context_of_classes(source, mut b, mut state, at, true)
+        .ChainCoverages => apply_context_of_coverages(source, mut b, mut state, at, true)
         _ => false
     }
 }

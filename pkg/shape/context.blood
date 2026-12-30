@@ -1,0 +1,344 @@
+/// The rules that use other lookups on some glyphs in a row, if these stand
+/// between certain others. `GSUB` and `GPOS` have the same ones.
+///
+/// A rule has a row of numbers for the glyphs after the first one, and a chained
+/// rule has others for those before and after them. Then come its records: each
+/// tells which lookup to use on which of the glyphs.
+namespace pmd.shape
+
+/// One rule of a set. The counts are those that it states, even if the table
+/// ends before.
+@derive(Default)
+priv struct ContextRule {
+    /// For the glyphs before, the nearest first.
+    before: NumberList = NumberList {}
+    /// For those that the rule is about, after the first one.
+    input: NumberList = NumberList {}
+    after: NumberList = NumberList {}
+    /// The place of the records is 0 if there are none.
+    records: NumberList = NumberList {}
+}
+
+/// How long a record is.
+priv const RECORD_LEN: u64 = 4
+
+/// Reads the rule at `at`, which has at least the bytes of an empty one.
+priv fn context_rule(table: [u8], at: u64, is_chained: bool) -> ContextRule {
+    let rule = ContextRule.default()
+    let count = std.bytes.load_u16_be(table, at).to_u64()
+    if !is_chained {
+        rule.input = NumberList { at: at + 4, count: count.saturating_sub(1) }
+        rule.records.at = rule.input.at + 2 * rule.input.count
+        rule.records.count = std.bytes.load_u16_be(table, at + 2).to_u64()
+        return rule
+    }
+    let input = at + 2 + 2 * count
+    let .Some(input_count) = number_at(table, input) else { return rule }
+    rule.before = NumberList { at: at + 2, count }
+    rule.input = NumberList { at: input + 2, count: input_count.saturating_sub(1) }
+    let after = rule.input.at + 2 * rule.input.count
+    rule.after = NumberList { at: after + 2, count: number_at(table, after) ?? 0 }
+    let records = rule.after.at + 2 * rule.after.count
+    if number_at(table, records) is .Some(record_count) {
+        rule.records = NumberList { at: records + 2, count: record_count }
+    }
+    rule
+}
+
+/// Whether the table has all of a rule.
+priv fn is_whole_rule(table: [u8], rule: ContextRule) -> bool {
+    rule.records.at != 0 && rule.records.at + RECORD_LEN * rule.records.count <= table.len()
+}
+
+/// What the numbers in the rules of a set stand for.
+@derive(Copy)
+priv struct ContextNumbers {
+    kind: RowKind
+    before: GlyphClasses = GlyphClasses {}
+    input: GlyphClasses = GlyphClasses {}
+    after: GlyphClasses = GlyphClasses {}
+}
+
+/// Uses the rules for the current glyph, which are found by its number in the
+/// coverage. The numbers in the rules are glyphs.
+priv fn apply_context_of_glyphs(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    at: u64,
+    index: u64,
+    is_chained: bool,
+) -> bool {
+    let .Some(set) = place_in_list(source.table, at, at + 4, index) else { return false }
+    apply_rules(source, mut b, mut state, set, ContextNumbers { kind: .Glyphs }, is_chained)
+}
+
+/// Uses the rules for the current glyph, which are found by its class. The
+/// numbers in the rules are classes.
+priv fn apply_context_of_classes(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    at: u64,
+    is_chained: bool,
+) -> bool {
+    let table = source.table
+    let numbers = ContextNumbers { kind: .Classes }
+    let sets = at + 6
+    if is_chained {
+        numbers.before = classes_of_offset(table, at, at + 4, 2)
+        numbers.input = classes_of_offset(table, at, at + 6, 2)
+        numbers.after = classes_of_offset(table, at, at + 8, 2)
+        sets = at + 10
+    } else {
+        numbers.input = classes_of_offset(table, at, at + 4, 2)
+    }
+    let class = class_of_glyph(table, numbers.input, b.info[b.idx].glyph)
+    let .Some(set) = place_in_list(table, at, sets, class.to_u64()) else { return false }
+    apply_rules(source, mut b, mut state, set, numbers, is_chained)
+}
+
+/// The numbers that stand for a glyph ahead of the current one: among the
+/// glyphs that a rule is about, and among those after them.
+@derive(Copy)
+priv struct NumbersAhead { input: u32, after: u32 }
+
+priv fn numbers_ahead(table: [u8], numbers: ContextNumbers, glyph: u32) -> NumbersAhead {
+    if numbers.kind is .Glyphs { return NumbersAhead { input: glyph, after: glyph } }
+    NumbersAhead {
+        input: class_of_glyph(table, numbers.input, glyph)
+        after: class_of_glyph(table, numbers.after, glyph)
+    }
+}
+
+/// Uses the first rule that fits, of the set at `set`.
+///
+/// Most rules do not fit the next two glyphs. These are looked at first, unless
+/// one of them may be passed over. A rule that is not whole does nothing if the
+/// next glyphs fit, and those after it are not tried.
+priv fn apply_rules(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    set: u64,
+    numbers: ContextNumbers,
+    is_chained: bool,
+) -> bool {
+    let table = source.table
+    let offsets = number_list(table, set)
+    if offsets.count == 0 { return false }
+    let any = GlyphRow { kind: .Any }
+    let ahead: [Option<NumbersAhead>; 2] = [.None, .None]
+    let is_sure = true
+    let place = b.idx
+    for i in 0..2 {
+        let .Some(next) = find_next(source, mut b, state, any, 0, place, true) else { break }
+        let info = b.info[next]
+        is_sure = passing(source, state, info, true) is .Never
+        if !is_sure { break }
+        ahead[i] = .Some(numbers_ahead(table, numbers, info.glyph))
+        place = next
+    }
+    let least: u64 = if is_chained { 8 } else { 4 }
+    for i in 0..offsets.count {
+        let at = set + std.bytes.load_u16_be(table, offsets.at + 2 * i).to_u64()
+        if at + least > table.len() { continue }
+        let rule = context_rule(table, at, is_chained)
+        if is_sure && ahead[0] is .Some(first) {
+            if !fits_ahead(table, rule, first, ahead[1]) { continue }
+        }
+        if !is_whole_rule(table, rule) { rule = ContextRule.default() }
+        // At the end only a rule fits that needs no other glyph.
+        if is_sure && ahead[0] is .None && rule.input.count + rule.after.count > 0 { continue }
+        if !b.ok { return false }
+        let rows = ContextRows {
+            before: row_of_numbers(numbers.kind, numbers.before, rule.before)
+            input: row_of_numbers(numbers.kind, numbers.input, rule.input)
+            after: row_of_numbers(numbers.kind, numbers.after, rule.after)
+        }
+        if apply_rule(source, mut b, mut state, rows, rule.records, is_chained) { return true }
+    }
+    false
+}
+
+/// Whether a rule fits the next glyph and the one after it, as far as it says
+/// something about them.
+priv fn fits_ahead(
+    table: [u8],
+    rule: ContextRule,
+    first: NumbersAhead,
+    second: Option<NumbersAhead>,
+) -> bool {
+    // A rule about one glyph goes on with those after it.
+    let is_first = if rule.input.count > 0 {
+        number_at(table, rule.input.at) == .Some(first.input.to_u64())
+    } else {
+        rule.after.count == 0 || number_at(table, rule.after.at) == .Some(first.after.to_u64())
+    }
+    let .Some(next) = second else { return is_first }
+    if !is_first { return false }
+    if rule.input.count > 1 {
+        return number_at(table, rule.input.at + 2) == .Some(next.input.to_u64())
+    }
+    let i = 1 - rule.input.count
+    rule.after.count <= i || number_at(table, rule.after.at + 2 * i) == .Some(next.after.to_u64())
+}
+
+/// The rows of a rule: for the glyphs before, for those that the rule is about
+/// after the first one, and for those after them.
+priv struct ContextRows { before: GlyphRow, input: GlyphRow, after: GlyphRow }
+
+priv fn row_of_numbers(kind: RowKind, classes: GlyphClasses, list: NumberList) -> GlyphRow {
+    GlyphRow { kind, classes, at: list.at, count: list.count }
+}
+
+/// Uses the one rule of a subtable that has a coverage for each glyph.
+priv fn apply_context_of_coverages(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    at: u64,
+    is_chained: bool,
+) -> bool {
+    let table = source.table
+    let none = GlyphRow { kind: .Coverages }
+    let rows = ContextRows { before: none, input: none, after: none }
+    let records = NumberList.default()
+    if is_chained {
+        let input = list_end(table, at + 2)
+        let after = list_end(table, input)
+        rows.before = coverage_row(table, at, at + 2)
+        rows.input = coverage_row(table, at, input)
+        rows.after = coverage_row(table, at, after)
+        records.at = list_end(table, after) + 2
+        records.count = number_at(table, records.at - 2) ?? 0
+    } else {
+        let count = std.bytes.load_u16_be(table, at + 2).to_u64()
+        rows.input = GlyphRow { kind: .Coverages, at: at + 6, count, from: at }
+        records.at = at + 6 + 2 * count
+        records.count = std.bytes.load_u16_be(table, at + 4).to_u64()
+    }
+    records.count = whole_list(table, records.at, records.count, RECORD_LEN).to_u64()
+    // The first glyph is known to fit.
+    rows.input.at += 2
+    rows.input.count -= 1
+    apply_rule(source, mut b, mut state, rows, records, is_chained)
+}
+
+/// Uses a rule if all of its glyphs are there.
+priv fn apply_rule(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    rows: ContextRows,
+    records: NumberList,
+    is_chained: bool,
+) -> bool {
+    let bottom = state.places.len()
+    let .Some(found) = find_glyphs(source, mut b, mut state, rows.input) else { return false }
+    if is_chained {
+        let start: Option<u64> = .None
+        let end = find_after(source, mut b, state, rows.after, found.end)
+        if end.is_some() { start = find_before(source, mut b, state, rows.before) }
+        let .Some(start) = start else {
+            state.places.truncate(bottom)
+            return false
+        }
+        count_joined_to_output(mut b, start, end ?? found.end)
+    } else {
+        count_joined(mut b, b.idx, found.end)
+    }
+    use_lookups(source, mut b, mut state, bottom, found.end, records)
+    state.places.truncate(bottom)
+    true
+}
+
+/// Uses the lookups of a rule, one after the other, on the glyphs whose places
+/// are in `state.places` from `bottom` on. The text goes on after `end`.
+///
+/// A lookup can change how many glyphs there are. If there are more, the new
+/// ones are taken for glyphs of the rule after the one it was used on, and if
+/// there are fewer, the glyphs after that one are taken to be gone.
+priv fn use_lookups(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    bottom: u64,
+    end: u64,
+    records: NumberList,
+) {
+    // All places count from the start of the output from now on.
+    let ahead = glyphs_before(b).to_i64() - b.idx.to_i64()
+    for i in bottom..state.places.len() { state.places[i] += ahead }
+    let rest = end.to_i64() + ahead
+    for i in 0..records.count {
+        if !b.ok { break }
+        let record = records.at + RECORD_LEN * i
+        let which = bottom + std.bytes.load_u16_be(source.table, record).to_u64()
+        let place = if which < state.places.len() { state.places[which] } else { -1 }
+        let len = (glyphs_before(b) + b.info.len() - b.idx).to_i64()
+        if place < 0 || place >= len {
+            // There is no such glyph, or a lookup before has left it out.
+            let _ = count_work(mut b, 1)
+            continue
+        }
+        if !move_to(mut b, place.to_u64()) || b.work_left <= 0 { break }
+        let lookup = std.bytes.load_u16_be(source.table, record + 2).to_u64()
+        if !use_lookup(source, mut b, mut state, lookup) { continue }
+        let more = (glyphs_before(b) + b.info.len() - b.idx).to_i64() - len
+        if more == 0 { continue }
+        rest += more
+        if rest < place {
+            more += place - rest
+            rest = place
+        }
+        if !shift_places(mut state.places, bottom, which, more) { break }
+    }
+    let _ = move_to(mut b, rest.to_u64())
+}
+
+/// Puts in `more` places after `which`, or takes some away if there are fewer
+/// now. Gives whether the rule does not have too many glyphs then.
+priv fn shift_places(mut places: Vec<i64>, bottom: u64, which: u64, more: i64) -> bool {
+    let count = places.len()
+    let next = which + 1
+    let shift = more
+    if more > 0 {
+        let added = more.to_u64()
+        if count - bottom + added > MOST_GLYPHS_OF_RULE { return false }
+        for _ in 0..added { places.push(0) }
+        places.copy_within(next + added, next, count - next)
+        for i in next..next + added { places[i] = places[i - 1] + 1 }
+        next += added
+    } else {
+        let gone = std.num.min((-more).to_u64(), count - next)
+        places.copy_within(next, next + gone, count - next - gone)
+        places.truncate(count - gone)
+        shift = -gone.to_i64()
+    }
+    for i in next..places.len() { places[i] += shift }
+    true
+}
+
+/// Uses the lookup with this number on the current glyph. Gives whether it had
+/// a rule for it.
+priv fn use_lookup(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    index: u64,
+) -> bool {
+    if state.nesting_left == 0 {
+        b.ok = false
+        return false
+    }
+    if !count_work(mut b, 1) || index >= source.layout.lookups.len() { return false }
+    let lookup = source.layout.lookups[index]
+    let flags = state.flags
+    state.flags = lookup.flags
+    state.nesting_left -= 1
+    let is_applied = apply_at_glyph(source, mut b, mut state, lookup)
+    state.nesting_left += 1
+    state.flags = flags
+    is_applied
+}
