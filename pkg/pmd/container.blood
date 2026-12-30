@@ -1,0 +1,394 @@
+/// The sections of a file: section 2 of `SPEC.md`.
+namespace pmd
+
+priv const FILE_MAGIC: str = "%PMD-"
+priv const SECTION_MARKER: str = "%PMD:"
+priv const SECTION_ORDER: str = "meta, body, style, asset…, layout, form, comments, signature, end"
+
+/// A section, by the places of its parts in the text of the file.
+@derive(Copy)
+priv struct Section {
+    /// Line of the section's marker.
+    line: u64
+    /// The name is up to `name_end`, and the arguments up to the end of the
+    /// marker's line.
+    name_start: u64
+    name_end: u64
+    head_end: u64
+    content_start: u64
+    content_end: u64
+}
+
+priv fn Section.name(section: Section, src: str) -> view str { src[section.name_start..section.name_end] }
+
+priv fn Section.args(section: Section, src: str) -> view str {
+    trim_white_space(src[section.name_end..section.head_end])
+}
+
+priv fn Section.content(section: Section, src: str) -> view str {
+    src[section.content_start..section.content_end]
+}
+
+/// A walk over the file's sections: where the next one starts, and its line.
+/// It searches for marker lines, without looking inside their content.
+@derive(Copy)
+priv struct Sections { pos: u64, line: u64 }
+
+/// The walk from the first section, which comes after the header line.
+priv fn first_section(src: str) -> Sections {
+    let header_end = src.find("\n") ?? src.len()
+    Sections { pos: header_end + 1, line: 2 }
+}
+
+priv fn missing_end(src: str) -> Error {
+    let lines = std.num.max(count_newlines(src), 1)
+    Error.new(lines, "missing-end", "file ends without `%PMD:end`")
+}
+
+priv fn next_section(src: str, mut at: Sections) -> Section fails { Error } {
+    let line = at.line
+    if at.pos >= src.len() { fail missing_end(src) }
+    if !src.matches_at(at.pos, SECTION_MARKER) {
+        fail Error.new(line, "section-order", "expected `%PMD:meta` after the header line")
+    }
+    let head_end = src.find_from("\n", at.pos) ?? src.len()
+    let start = head_end + 1
+    let name_start = at.pos + SECTION_MARKER.len()
+    let section = Section {
+        line
+        name_start
+        name_end: src.find_byte_in(name_start, head_end, ' ')
+        head_end
+        content_start: head_end
+        content_end: head_end
+    }
+    let name = section.name(src)
+    let takes_none = match name {
+        "meta" | "body" | "style" | "layout" | "form" | "comments" | "end" => true
+        _ => false
+    }
+    if takes_none && !section.args(src).is_empty() {
+        fail Error.new(line, "bad-marker", "`%PMD:$name` takes no arguments")
+    }
+    if name == "end" {
+        if head_end == src.len() {
+            fail Error.new(line, "bad-end", "`%PMD:end` must be followed by a final newline")
+        }
+        if start < src.len() {
+            fail Error.new(line + 1, "trailing-data", "nothing may follow `%PMD:end`")
+        }
+        at.pos = start
+        return section
+    }
+    if head_end == src.len() { fail missing_end(src) }
+    if src.matches_at(start, SECTION_MARKER) {
+        at = Sections { pos: start, line: line + 1 }
+        return section
+    }
+    let end = src.find_from("\n%PMD:", start) ?? src.len()
+    if end == src.len() { fail missing_end(src) }
+    section.content_start = start
+    section.content_end = end
+    at = Sections { pos: end + 1, line: line + 2 + count_newlines(section.content(src)) }
+    section
+}
+
+priv fn expect_section(src: str, mut at: Sections, name: str) -> Section fails { Error } {
+    let section = next_section(src, mut at)?
+    if section.name(src) != name {
+        fail Error.new(section.line, "section-order", "expected `%PMD:$name` here; the order is $SECTION_ORDER")
+    }
+    section
+}
+
+/// The file `src` with `layout` as its layout section: in place of the one
+/// it has, or added where the order of the sections puts it. With `None` the
+/// file is given back with no layout section. `layout` is the section's
+/// text with no line break after its last line.
+///
+/// A signature in the file covers the bytes it was made for, so it does not
+/// hold for what this gives back.
+pub fn with_layout(src: str, layout: Option<view str>) -> str fails { Error } {
+    let _ = parse(src)?
+    let sections = first_section(src)
+    // Where the layout section is, or where it goes.
+    let start: u64 = 0
+    let end: u64 = 0
+    loop {
+        start = sections.pos
+        match next_section(src, mut sections)?.name(src) {
+            "layout" => { end = sections.pos; break }
+            "form" | "comments" | "signature" | "end" => { end = start; break }
+            _ => {}
+        }
+    }
+    let added = if layout is .Some(text) { text.len() + 16 } else { 0 }
+    let out = std.text.Builder.with_capacity(src.len() + added)
+    out.push_str(src[..start])
+    if layout is .Some(text) {
+        out.push_str(SECTION_MARKER)
+        out.push_str("layout\n")
+        out.push_str(text)
+        out.push_byte('\n')
+    }
+    out.push_str(src[end..])
+    out.finish()
+}
+
+/// The file `src` with `value` as what the form section gives the field
+/// `name`: in place of the entry the field has, or as a new entry, in a form
+/// section that is added if the file has none. With `None`, or with a value
+/// of nothing but spaces, the field is left with no entry, which is how an
+/// empty field is written.
+///
+/// Nothing else in the file changes. Whether the body has such a field, and
+/// whether the value is one that the field can hold, is for [[pmd.check]] to
+/// say.
+pub fn with_field(src: str, name: str, value: Option<view str>) -> str fails { Error } {
+    let _ = parse(src)?
+    let given: view str = if value is .Some(text) { trim_white_space(text) } else { "" }
+    let sections = first_section(src)
+    // Where the form section is, or where it goes.
+    let start: u64 = 0
+    let end: u64 = 0
+    let line: u64 = 0
+    loop {
+        start = sections.pos
+        line = sections.line
+        match next_section(src, mut sections)?.name(src) {
+            "form" => { end = sections.pos; break }
+            "comments" | "signature" | "end" => { end = start; break }
+            _ => {}
+        }
+    }
+    if given.contains("\n") || given.contains("\r") {
+        fail Error.new(line, "bad-form", "a value is on one line")
+    }
+    let out = std.text.Builder.with_capacity(src.len() + name.len() + given.len() + 32)
+    out.push_str(src[..start])
+    out.push_str(SECTION_MARKER)
+    out.push_str("form\n")
+    // The entry is where the first one that the field has is, or the last.
+    let written = false
+    let lines = parts_between(src[start..end], '\n')
+    // The first line is the marker, and nothing follows the last line break.
+    for i in 1..std.num.max(lines.len(), 2) - 1 {
+        let entry: view str = lines[i]
+        let colon = (try entry.find(":")).ok()
+        let is_held = if colon is .Some(at) { entry[..at] == name } else { false }
+        if written || !is_held {
+            out.push_str(entry)
+            out.push_byte('\n')
+            continue
+        }
+        written = true
+        if !given.is_empty() { out.push_str("$name: $given\n") }
+    }
+    if !written {
+        if given.is_empty() { return src[..].clone() }
+        out.push_str("$name: $given\n")
+    }
+    out.push_str(src[end..])
+    out.finish()
+}
+
+/// Reads a file. Checks that need the whole document, such as links to
+/// missing assets, are in [[pmd.check]].
+pub fn parse(src: str) -> Document fails { Error } {
+    let .Some(version) = parse_version(src) else {
+        fail Error.new(1, "bad-header", "file must begin with a `%PMD-<major>.<minor>` line")
+    }
+    let (major, minor) = version
+    if major != 0 || minor != 1 {
+        let message = "version $major.$minor is not supported; this parser reads 0.1"
+        fail Error.new(1, "unsupported-version", message)
+    }
+    if (try src.find("\r")).ok() is .Some(at) {
+        let line = count_newlines(src[..at]) + 1
+        fail Error.new(line, "carriage-return", "lines must end with LF; found a carriage return")
+    }
+
+    let sections = first_section(src)
+    let meta = parse_entries(src, expect_section(src, mut sections, "meta")?, "bad-meta")?
+    let section = expect_section(src, mut sections, "body")?
+    let body = parse_body(section.content(src), section.line + 1)?
+    let doc = Document {
+        major
+        minor
+        meta
+        body: body.blocks
+        definitions: body.definitions
+        style: .None
+        assets: []
+        layout: .None
+        form: .None
+        comments: .None
+        signature: .None
+    }
+
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let last: u64 = 1
+    loop {
+        let section = next_section(src, mut sections)?
+        let rank: u64 = match section.name(src) {
+            "meta" => 0
+            "body" => 1
+            "style" => 2
+            "asset" => 3
+            "layout" => 4
+            "form" => 5
+            "comments" => 6
+            "signature" => 7
+            "end" => return doc
+            other => fail Error.new(section.line, "unknown-section", "unknown section `%PMD:$other`")
+        }
+        if rank < last || (rank == last && rank != 3) {
+            let message = "`%PMD:${section.name(src)}` is repeated or out of order; the order is $SECTION_ORDER"
+            fail Error.new(section.line, "section-order", message)
+        }
+        last = rank
+        match rank {
+            2 => { doc.style = .Some(Raw { line: section.line, text: section.content(src).to_owned() }) }
+            3 => {
+                let asset = parse_asset(src, section)?
+                if !ids.insert(asset.id.clone()) {
+                    fail Error.new(section.line, "duplicate-asset", "asset `${asset.id}` is defined twice")
+                }
+                doc.assets.push(asset)
+            }
+            4 => { doc.layout = .Some(Raw { line: section.line, text: section.content(src).to_owned() }) }
+            5 => { doc.form = .Some(Form { line: section.line, entries: parse_entries(src, section, "bad-form")? }) }
+            6 => {
+                let body = parse_body(section.content(src), section.line + 1)?
+                doc.comments = .Some(Comments {
+                    line: section.line
+                    blocks: body.blocks
+                    definitions: body.definitions
+                })
+            }
+            _ => {
+                doc.signature = .Some(Signature {
+                    line: section.line
+                    args: section.args(src).to_owned()
+                    data: section.content(src).to_owned()
+                })
+            }
+        }
+    }
+}
+
+priv fn count_newlines(s: [u8]) -> u64 { std.bytes.count_byte(s, '\n') }
+
+/// The two numbers of the header line that `src` starts with.
+priv fn parse_version(src: str) -> Option<(u32, u32)> {
+    if !src.starts_with(FILE_MAGIC) { return .None }
+    let end = (try src.find("\n")).ok()?
+    let point = (try src.find_from(".", FILE_MAGIC.len())).ok()?
+    if point >= end { return .None }
+    .Some((version_number(src[FILE_MAGIC.len()..point])?, version_number(src[point + 1..end])?))
+}
+
+priv fn version_number(digits: str) -> Option<u32> {
+    if !is_digits(digits) { return .None }
+    let number = (try std.num.parse_u64(digits)).ok()?
+    if number <= std.u32.MAX_U64 { .Some(number.to_u32()) } else { .None }
+}
+
+/// Reads the `key: value` lines of the meta section or of the form section.
+priv fn parse_entries(src: str, section: Section, code: str) -> Vec<Pair> fails { Error } {
+    let out: Vec<Pair> = []
+    let content = section.content(src)
+    if content.is_empty() { return out }
+    let lines = parts_between(content, '\n')
+    for i in 0..lines.len() {
+        let entry = parse_entry(lines[i])
+        let .Some(entry) = entry else {
+            let message = "expected `key: value`, with a key of lowercase letters, digits and hyphens"
+            fail Error.new(section.line + 1 + i, code.clone(), message)
+        }
+        out.push(entry)
+    }
+    out
+}
+
+priv fn parse_entry(line: str) -> Option<Pair> {
+    let colon = (try line.find(":")).ok()?
+    let value = trim_white_space(line[colon + 1..])
+    if !is_hyphen_name(line[..colon]) || value.is_empty() { return .None }
+    .Some(Pair { key: line[..colon].clone(), value: value.to_owned() })
+}
+
+/// A key of the meta section, or the name of a form field: `[a-z][a-z0-9-]*`.
+priv fn is_hyphen_name(name: [u8]) -> bool {
+    !name.is_empty() && std.text.is_ascii_lower(name[0])
+        && name.all { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }
+}
+
+priv fn parse_asset(src: str, section: Section) -> Asset fails { Error } {
+    let line = section.line
+    let args = parts_between(section.args(src), ' ')
+    args.retain { arg => !arg.is_empty() }
+    if args.len() != 3 {
+        fail Error.new(line, "bad-asset", "expected `%PMD:asset <id> <media-type> <encoding>`")
+    }
+    let id: [u8] = args[0]
+    let id_ok = (std.text.is_ascii_lower(id[0]) || std.text.is_ascii_digit(id[0]))
+        && id.all { b =>
+            std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_' || b == '.'
+        }
+    if !id_ok {
+        fail Error.new(line, "bad-asset", "asset ids use lowercase letters, digits, `-`, `_` and `.`")
+    }
+    let slash = args[1].find("/") ?? 0
+    if slash == 0 || slash + 1 == args[1].len() {
+        fail Error.new(line, "bad-asset", "the media type must look like `image/png`")
+    }
+    let encoding: Encoding = match args[2] {
+        "utf8" => .Utf8
+        "base64" => .Base64
+        _ => fail Error.new(line, "bad-asset", "the encoding must be `utf8` or `base64`")
+    }
+    Asset {
+        line
+        id: args[0].to_owned()
+        media_type: args[1].to_owned()
+        encoding
+        data: section.content(src).to_owned()
+    }
+}
+
+/// The parts of `s` that a character of ASCII is between.
+priv fn parts_between(s: view str, by: u8) -> Vec<view str> from { s } {
+    let parts: Vec<view str> = []
+    let from: u64 = 0
+    loop {
+        let to = s.find_byte_in(from, s.len(), by)
+        let part: view str = s[from..to]
+        parts.push(part)
+        if to == s.len() { return parts }
+        from = to + 1
+    }
+}
+
+/// `s` without the white space it starts and ends with: that of Unicode, not
+/// only of ASCII.
+priv fn trim_white_space(s: str) -> view str {
+    let start: u64 = 0
+    while start < s.len() {
+        let next = std.text.decode_char(s, start)
+        if !std.text.is_whitespace(next.c) { break }
+        start += next.len
+    }
+    trim_end_white_space(s[start..])
+}
+
+/// `s` without the white space it ends with.
+priv fn trim_end_white_space(s: str) -> view str {
+    let end = s.len()
+    while end > 0 {
+        let before = std.text.char_start_before(s, end)
+        if !std.text.is_whitespace(std.text.decode_char(s, before).c) { break }
+        end = before
+    }
+    s[..end]
+}

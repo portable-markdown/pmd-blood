@@ -1,0 +1,207 @@
+namespace pmd
+
+priv const MINIMAL_FILE: str = "%PMD-0.1\n%PMD:meta\ntitle: T\n%PMD:body\ntext\n%PMD:end\n"
+
+priv const FORM_FILE: str = """
+    %PMD-0.1
+    %PMD:meta
+    title: Form
+    %PMD:body
+    Name: :field{name=full-name}
+
+    :check{name=terms} I accept.
+    %PMD:form
+    full-name: Ada
+    %PMD:comments
+    %PMD:end
+
+    """
+
+/// A file with this body, whose first line is line 4.
+priv fn with_body(body: str) -> str { "%PMD-0.1\n%PMD:meta\n%PMD:body\n$body\n%PMD:end\n" }
+
+/// A file with an empty body and these sections after it, the first on line 4.
+priv fn with_sections(sections: str) -> str { "%PMD-0.1\n%PMD:meta\n%PMD:body\n$sections%PMD:end\n" }
+
+/// The code and the line of the error that `src` is not read for.
+priv fn failure_of(src: str) -> str {
+    match try parse(src) {
+        .Ok(_) => "none"
+        .Err(e) => "${e.code} ${e.line}"
+    }
+}
+
+test "a field is given a value in the form section and nowhere else" {
+    let filled = with_field(FORM_FILE, "full-name", .Some(" Ada Lovelace "))?
+    assert filled == FORM_FILE.replace("full-name: Ada\n", "full-name: Ada Lovelace\n")
+    let ticked = with_field(FORM_FILE, "terms", .Some("yes"))?
+    assert ticked == FORM_FILE.replace("Ada\n", "Ada\nterms: yes\n")
+    // An empty field has no entry.
+    let emptied = with_field(FORM_FILE, "full-name", .Some("  "))?
+    assert emptied == FORM_FILE.replace("full-name: Ada\n", "")
+    assert with_field(FORM_FILE, "terms", .None)? == FORM_FILE
+}
+
+test "a form section is added where the order of the sections puts it" {
+    let bare = FORM_FILE.replace("%PMD:form\nfull-name: Ada\n", "")
+    let filled = with_field(bare, "full-name", .Some("Ada"))?
+    assert filled == FORM_FILE
+    assert with_field(bare, "full-name", .None)? == bare
+    let .Err(error) = try with_field(FORM_FILE, "full-name", .Some("two\nlines")) else { assert false; return }
+    assert error.code == "bad-form"
+    assert error.line == 8
+}
+
+test "a layout section is added, replaced and taken out" {
+    let added = with_layout(MINIMAL_FILE, .Some("version 1\npage 1 1 1"))?
+    assert added == "%PMD-0.1\n%PMD:meta\ntitle: T\n%PMD:body\ntext\n%PMD:layout\nversion 1\npage 1 1 1\n%PMD:end\n"
+    let doc = parse(added)?
+    assert doc.layout == .Some(Raw { line: 6, text: "version 1\npage 1 1 1" })
+    assert with_layout(added, .None)? == MINIMAL_FILE
+    assert with_layout(MINIMAL_FILE, .None)? == MINIMAL_FILE
+
+    // It goes after the assets and before the form.
+    let full = "%PMD-0.1\n%PMD:meta\n%PMD:body\ntext\n%PMD:style\np {}\n%PMD:asset a text/plain utf8\nx\n%PMD:layout\nold\n%PMD:form\nn: v\n%PMD:end\n"
+    let replaced = with_layout(full, .Some("new"))?
+    assert replaced == full.replace("old", "new")
+    let without = with_layout(full, .None)?
+    assert without == full.replace("%PMD:layout\nold\n", "")
+    assert with_layout(without, .Some("old"))? == full
+    // A file that is not a PMD file is not changed.
+    let .Err(error) = try with_layout("text", .Some("new")) else { assert false; return }
+    assert error.code == "bad-header"
+}
+
+test "minimal file" {
+    let doc = parse(MINIMAL_FILE)?
+    assert doc.major == 0
+    assert doc.minor == 1
+    assert doc.meta == [Pair { key: "title", value: "T" }]
+    assert doc.body.len() == 1
+    assert doc.body[0].line == 5
+    assert doc.style.is_none()
+    assert doc.assets.is_empty()
+    assert doc.layout.is_none()
+    assert doc.signature.is_none()
+}
+
+test "all sections in order" {
+    let doc = parse(with_sections("%PMD:style\nh1 {}\n\n%PMD:asset a text/plain utf8\nhi\nthere\n%PMD:asset b image/png base64\n%PMD:layout\n%PMD:signature ed25519 key1\nc2ln\n"))?
+    assert doc.meta.is_empty()
+    assert doc.body.is_empty()
+    assert doc.style == .Some(Raw { line: 4, text: "h1 {}\n" })
+    assert doc.assets.len() == 2
+    assert doc.assets[0].line == 7
+    assert doc.assets[0].data == "hi\nthere"
+    assert doc.assets[1].line == 10
+    assert doc.assets[1].data == ""
+    assert doc.assets[1].encoding == .Base64
+    assert doc.layout == .Some(Raw { line: 11, text: "" })
+    assert doc.signature == .Some(Signature { line: 12, args: "ed25519 key1", data: "c2ln" })
+}
+
+test "the form section holds one value a line" {
+    let doc = parse(with_sections("%PMD:form\nname: Ada Lovelace\nagree: yes\n%PMD:signature x\n"))?
+    let .Some(form) = doc.form else { assert false; return }
+    assert form.line == 4
+    assert form.entries == [
+        Pair { key: "name", value: "Ada Lovelace" },
+        Pair { key: "agree", value: "yes" },
+    ]
+    assert doc.form_value("agree") == .Some("yes")
+    assert doc.form_value("other") == .None
+    assert parse(with_sections("%PMD:form\n"))?.form == .Some(Form { line: 4, entries: [] })
+
+    assert failure_of(with_sections("%PMD:form\nname: Ada\nNot an entry\n")) == "bad-form 6"
+    assert failure_of(with_sections("%PMD:form\nname:\n")) == "bad-form 5"
+    assert failure_of(with_sections("%PMD:form x\n")) == "bad-marker 4"
+    assert failure_of(with_sections("%PMD:form\n%PMD:layout\n")) == "section-order 5"
+    assert failure_of(with_sections("%PMD:form\n%PMD:form\n")) == "section-order 5"
+}
+
+test "the comments section has its own definitions" {
+    let src = "%PMD-0.1\n%PMD:meta\n%PMD:body\n[a] [b]\n\n[a]: to:body\n%PMD:comments\n::: comment {by=A}\n[a] [b]\n:::\n\n[b]: to:comments\n%PMD:end\n"
+    let doc = parse(src)?
+    let body = "${doc.body}"
+    assert body.contains("to:body")
+    assert body.contains("[b]")
+    assert !body.contains("to:comments")
+    let .Some(section) = doc.comments else { assert false; return }
+    let comments = "${section.blocks}"
+    assert comments.contains("to:comments")
+    assert comments.contains("[a]")
+    assert !comments.contains("to:body")
+}
+
+test "the comments section is parsed as the body is" {
+    let src = "%PMD-0.1\n%PMD:meta\ntitle: T\n%PMD:body\ntext\n%PMD:form\n%PMD:comments\n::: comment {#c1 at=1 quote=\"te\" by=\"A B\" date=2026-10-05}\nWhy *this*?\n:::\n\n:: comment {re=c1 by=C}\n%PMD:signature x\n%PMD:end\n"
+    let doc = parse(src)?
+    let .Some(section) = doc.comments else { assert false; return }
+    assert section.line == 7
+    let list = doc.comment_list()
+    assert list.len() == 2
+    let first = list[0]
+    assert first.line == 8
+    assert first.id == .Some("c1")
+    assert first.by == .Some("A B")
+    assert first.at_line() == .Some(1)
+    assert first.quote == .Some("te")
+    assert first.date == .Some("2026-10-05")
+    assert first.content.len() == 1
+    assert list[1].re == .Some("c1")
+    assert list[1].at_line() == .None
+    assert list[1].content.is_empty()
+    assert doc.body_line(1) == 5
+
+    assert failure_of(with_sections("%PMD:comments\n::: comment\nopen\n")) == "unclosed-directive 5"
+    assert failure_of(with_sections("%PMD:comments\n%PMD:form\n")) == "section-order 5"
+    assert failure_of(with_sections("%PMD:comments x\n")) == "bad-marker 4"
+}
+
+test "body lines are numbered from the file" {
+    let src = "%PMD-0.1\n%PMD:meta\ntitle: T\nlang: en\n%PMD:body\n\n# H\n\n::: note\nopen\n%PMD:end\n"
+    assert failure_of(src) == "unclosed-directive 9"
+}
+
+test "container errors" {
+    assert failure_of("") == "bad-header 1"
+    assert failure_of("# Markdown\n") == "bad-header 1"
+    assert failure_of("%PMD-one\n") == "bad-header 1"
+    assert failure_of("%PMD-1.0\n%PMD:meta\n%PMD:body\n%PMD:end\n") == "unsupported-version 1"
+    assert failure_of("%PMD-0.1\n%PMD:meta\r\n%PMD:body\n%PMD:end\n") == "carriage-return 2"
+    assert failure_of("%PMD-0.1\ntitle: T\n") == "section-order 2"
+    assert failure_of("%PMD-0.1\n%PMD:body\n%PMD:end\n") == "section-order 2"
+    assert failure_of(with_sections("%PMD:layout\n%PMD:style\n")) == "section-order 5"
+    assert failure_of(with_sections("%PMD:style\n%PMD:style\n")) == "section-order 5"
+    assert failure_of(with_sections("%PMD:fonts\n")) == "unknown-section 4"
+    assert failure_of("%PMD-0.1\n%PMD:meta\n%PMD:body x\n%PMD:end\n") == "bad-marker 3"
+    assert failure_of("%PMD-0.1\n%PMD:meta\nTitle: T\n%PMD:body\n%PMD:end\n") == "bad-meta 3"
+    assert failure_of("%PMD-0.1\n%PMD:meta\n%PMD:body\ntext\n") == "missing-end 4"
+    assert failure_of("%PMD-0.1\n%PMD:meta\n%PMD:body\n%PMD:end") == "bad-end 4"
+    assert failure_of("%PMD-0.1\n%PMD:meta\n%PMD:body\n%PMD:end\nmore\n") == "trailing-data 5"
+    assert failure_of(with_sections("%PMD:asset a text/plain\n")) == "bad-asset 4"
+    assert failure_of(with_sections("%PMD:asset a text/plain gzip\n")) == "bad-asset 4"
+    let twice = "%PMD:asset a text/plain utf8\n%PMD:asset a text/plain utf8\n"
+    assert failure_of(with_sections(twice)) == "duplicate-asset 5"
+}
+
+test "white space is trimmed as Unicode has it" {
+    assert trim_white_space(" \t\u{a0}\u{3000}a \u{2028}b\u{85}\n") == "a \u{2028}b"
+    assert trim_white_space("\u{200b}") == "\u{200b}"
+    assert trim_white_space(" \u{2003} ") == ""
+    assert trim_white_space("") == ""
+}
+
+/// What a caller gets that holds a file as a part of a longer text: the file
+/// read, and its text with a layout section and with a value.
+priv fn read_after_mark(text: str) -> (Document, str, str) fails { Error } {
+    let src: view str = text[2..]
+    (parse(src)?, with_layout(src, .Some("version 1"))?, with_field(src, "terms", .None)?)
+}
+
+test "what is read from a part of a text does not borrow from it" {
+    let (doc, recorded, same) = read_after_mark("> $FORM_FILE")?
+    assert doc.meta_value("title") == .Some("Form")
+    assert recorded == FORM_FILE.replace("%PMD:form\n", "%PMD:layout\nversion 1\n%PMD:form\n")
+    assert same == FORM_FILE
+}
