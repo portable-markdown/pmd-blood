@@ -39,7 +39,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 It needs macOS 15 or later on Apple silicon with the Xcode Command Line Tools, or Linux with Clang 16 or later. Then:
 
 ```
-git clone --recurse-submodules <this repository>
+git clone --recurse-submodules https://github.com/portable-markdown/pmd-blood.git
 cd pmd-blood
 blood build pkg/cli/main.blood -o build/pmd
 ```
