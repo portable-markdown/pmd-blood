@@ -1,0 +1,16 @@
+namespace pmd.layout
+
+test "a comment is about the innermost block of its line" {
+    let paragraph = pmd.Block { line: 5, kind: .Paragraph([]) }
+    assert is_innermost(paragraph)
+    assert !is_innermost(pmd.Block { line: 5, kind: .Quote([paragraph.clone()]) })
+    assert is_innermost(pmd.Block { line: 4, kind: .Quote([paragraph.clone()]) })
+    assert is_innermost(pmd.Block { line: 5, kind: .Quote([]) })
+    assert !is_innermost(pmd.Block { line: 5, kind: .List { start: .None, items: [[paragraph.clone()]], ticked: [] } })
+    // The first item is empty, so nothing starts beside its marker.
+    let items: Vec<Vec<pmd.Block>> = [[], [paragraph.clone()]]
+    assert is_innermost(pmd.Block { line: 5, kind: .List { start: .None, items, ticked: [] } })
+    // The first block of a directive is on a line of its own.
+    let kind: pmd.BlockKind = .Directive { name: "note", attrs: pmd.Attrs {}, children: [paragraph] }
+    assert is_innermost(pmd.Block { line: 4, kind })
+}

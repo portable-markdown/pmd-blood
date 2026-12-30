@@ -1,0 +1,193 @@
+/// The blocks of the body, and the items of its lists: sections 4, 7.1 and
+/// 8.5 of `LAYOUT.md`.
+namespace pmd.layout
+
+/// Lays out the whole body inside the page's content area.
+priv fn flow_body(mut flow: Flow, body: [pmd.Block], area: Area) fails { pmd.Error } {
+    let style = enter_plain(mut flow, "body")
+    let open = open_box(mut flow, 1, style, area)?
+    flow_blocks(mut flow, body, open.inner)?
+    close_box(mut flow, style, move open)
+    flow.cascade.leave()
+}
+
+/// Whether no block inside `block` starts on the same line as it does. A
+/// comment that names a line is about the innermost block that starts there.
+priv fn is_innermost(block: pmd.Block) -> bool {
+    match block.kind {
+        .Quote(children) => children.is_empty() || children[0].line != block.line
+        .List { items, .. } => items.is_empty() || items[0].is_empty() || items[0][0].line != block.line
+        _ => true
+    }
+}
+
+/// Enters the element of a block, and gives its style.
+priv fn enter_block(mut flow: Flow, block: pmd.Block) -> pmd.style.Style fails { pmd.Error } {
+    match block.kind {
+        .Heading { level, attrs, .. } => enter_element(mut flow, "h$level", attrs)
+        .Paragraph(_) => enter_plain(mut flow, "p")
+        // HTML is shown as the text it is, as code is.
+        .Code { .. } | .Html(_) => enter_plain(mut flow, "pre")
+        .Quote(_) => enter_plain(mut flow, "blockquote")
+        .List { start, .. } => enter_plain(mut flow, if start.is_some() { "ol" } else { "ul" })
+        .Table { .. } => enter_plain(mut flow, "table")
+        .Rule => enter_plain(mut flow, "hr")
+        .Directive { name, attrs, .. } => {
+            // Section 7.2: a `table` directive is the table it holds.
+            if name != "table" {
+                try { refuse_built_in(name)? } catch { problem => fail problem_at(block.line, move problem) }
+            }
+            enter_element(mut flow, name, attrs)
+        }
+    }
+}
+
+/// Lays out the blocks that a box holds, one under the other.
+priv fn flow_blocks(mut flow: Flow, blocks: [pmd.Block], area: Area) fails { pmd.Error } {
+    let previous_bottom: Option<i64> = .None
+    let span = flow.span.take()
+    for block in blocks {
+        let line = block.line
+        let style = enter_block(mut flow, block)?
+        separate_blocks(mut flow, previous_bottom, style)
+        flow.id = .None
+        if block.kind is .Heading { attrs, .. } | .Directive { attrs, .. } { flow.id = attrs.id.clone() }
+        if block.kind is .Heading { .. } {
+            flow.heading = (try flow.headings.view_of().binary_search_by({ at => at.cmp(line) })).ok()
+        }
+        if is_innermost(block) {
+            let has_text = block.kind is .Paragraph(_) | .Heading { .. } | .Table { .. }
+            take_notes(mut flow, line, has_text)?
+        }
+        let set = flow.set
+        let own = child_area(mut flow, style, area, span)
+        flow_block(mut flow, block, style, own)?
+        flow.set = set
+        flow.cascade.leave()
+        quotes_found(flow)?
+        previous_bottom = .Some(style.margin.bottom ?? 0)
+    }
+}
+
+/// Lays out one block, whose element is entered.
+priv fn flow_block(mut flow: Flow, block: pmd.Block, style: pmd.style.Style, area: Area) fails { pmd.Error } {
+    let line = block.line
+    if pmd.Table.bare(block) is .Some(table) { return flow_table(mut flow, line, style, area, table)? }
+    if block.kind is .Directive { name, attrs, children } && name == "table" {
+        return flow_table(mut flow, line, style, area, pmd.Table.read(line, attrs, children)?)?
+    }
+    let open = open_box(mut flow, line, style, area)?
+    let inner = open.inner
+    match block.kind {
+        .Heading { content, .. } | .Paragraph(content) => flow_text(mut flow, line, style, inner, content)?
+        .Code { text, .. } | .Html(text) => flow_code(mut flow, line, style, inner, text)?
+        .Quote(children) | .Directive { children, .. } => flow_blocks(mut flow, children, inner)?
+        .List { start, items, ticked } => flow_list(mut flow, line, start, items, ticked, inner)?
+        .Rule | .Table { .. } => {}
+    }
+    close_box(mut flow, style, move open)
+}
+
+/// Section 7.1: the items of a list, each with its marker.
+priv fn flow_list(
+    mut flow: Flow,
+    list_line: u64,
+    start: Option<u64>,
+    items: [Vec<pmd.Block>],
+    ticked: [Option<bool>],
+    area: Area,
+) fails { pmd.Error } {
+    let previous_bottom: Option<i64> = .None
+    let span = flow.span.take()
+    for index in 0..items.len() {
+        let line = if items[index].is_empty() { list_line } else { items[index][0].line }
+        let style = enter_plain(mut flow, "li")
+        separate_blocks(mut flow, previous_bottom, style)
+        let first = flow.rows.len()
+        let set = flow.set
+        let own = child_area(mut flow, style, area, span)
+        let open = open_box(mut flow, line, style, own)?
+        let content = open.inner
+        if items[index].is_empty() {
+            // An item that holds nothing is as tall as a line of
+            // its own text, so its marker has a line to be on.
+            emit_row(mut flow, style.line(), [], .None)
+        }
+        flow_blocks(mut flow, items[index], content)?
+        close_box(mut flow, style, move open)
+        flow.set = set
+        try {
+            if pmd.ticked(ticked, index) is .Some(is_ticked) {
+                add_task_box(mut flow, style, is_ticked, first, content)?
+            } else {
+                add_marker(mut flow, line, style, (start ?? 1).saturating_add(index), first, content.x)?
+            }
+        } catch {
+            problem => fail problem_at(line, move problem)
+        }
+        flow.cascade.leave()
+        previous_bottom = .Some(style.margin.bottom ?? 0)
+    }
+}
+
+/// Where the first line of an item has its baseline. An item that starts with
+/// something else gets the baseline its own text would have there.
+priv fn item_baseline(flow: Flow, style: pmd.style.Style, row: u64) -> i64 fails { Problem } {
+    if flow.rows[row].baseline is .Some(baseline) { return baseline }
+    text_baseline(style, flow.fonts)?
+}
+
+/// Adds an item's marker to the item's first row, ending half an em
+/// before the item's content.
+@overflow(wrap)
+priv fn add_marker(
+    mut flow: Flow,
+    line: u64,
+    style: pmd.style.Style,
+    number: u64,
+    row: u64,
+    content_x: i64,
+) fails { Problem } {
+    let marker = match style.list_style {
+        .None => return
+        .Disc => "\u{2022}"
+        .Decimal => "$number."
+    }
+    let prepared = prepare_line(mut flow, style, marker)?
+    let baseline = item_baseline(flow, style, row)?
+    let end = content_x - style.font_size.div_floor(2)
+    // The marker comes first, so the row's items stay in reading order.
+    let items: Vec<Item> = [.Part(.Marker(line_in_body(flow, line)))]
+    items.append_move(place_para(prepared, end - para_width(prepared), baseline, flow.fonts, flow.shaper))
+    put_first(mut flow.rows[row], move items)
+}
+
+/// Section 7.1: the box of an item that has one, where the item's
+/// marker would be. It is a `check` that is no form field: rectangles,
+/// with a square in it if it is ticked.
+@overflow(wrap)
+priv fn add_task_box(
+    mut flow: Flow,
+    style: pmd.style.Style,
+    ticked: bool,
+    row: u64,
+    content: Area,
+) fails { Problem } {
+    let check = enter_plain(mut flow, "check")
+    flow.cascade.leave()
+    let auto = pmd.style.mul_div_round(check.font_size, 4, 5)
+    let side = std.num.max(std.num.min(check.width.resolve(content.width) ?? auto, content.width), 0)
+    let baseline = item_baseline(flow, style, row)?
+    let x = content.x - style.font_size.div_floor(2) - side
+    let items: Vec<Item> = []
+    paint_box(mut items, Area { x, width: side }, baseline - side, baseline, check.background, borders_of(check))
+    if ticked {
+        // A filled square, a quarter of the side in from each edge.
+        let inset = pmd.style.mul_div_round(side, 1, 4)
+        let square = side - 2 * inset
+        push_rect(mut items, x + inset, baseline - side + inset, square, square, check.color)
+    }
+    // Rectangles are of no part of the body (section 4.2): what the box
+    // says is in the body, and nothing states it on the page.
+    put_first(mut flow.rows[row], move items)
+}
