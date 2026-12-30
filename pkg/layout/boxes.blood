@@ -1,0 +1,73 @@
+/// The boxes of blocks: how wide they are, and how they are painted. Section
+/// 4 of `LAYOUT.md`.
+namespace pmd.layout
+
+/// The horizontal extent a block may fill.
+@derive(Copy, Eq, Show)
+priv struct Area { x: i64, width: i64 }
+
+/// The borders of a box, by the side of the page they are on.
+@derive(Eq, Show, Default)
+priv struct Borders {
+    top: Option<pmd.style.Border> = .None
+    bottom: Option<pmd.style.Border> = .None
+    left: Option<pmd.style.Border> = .None
+    right: Option<pmd.style.Border> = .None
+}
+
+priv fn borders_of(style: pmd.style.Style) -> Borders {
+    let border = style.border
+    Borders { top: border.top, bottom: border.bottom, left: border.start, right: border.end }
+}
+
+priv fn has_borders(borders: Borders) -> bool {
+    borders.top.is_some() || borders.bottom.is_some() || borders.left.is_some() || borders.right.is_some()
+}
+
+priv fn border_width(border: Option<pmd.style.Border>) -> i64 { if border is .Some(b) { b.width } else { 0 } }
+
+/// The width of a box's border and padding on its start side and on its end side.
+@overflow(wrap)
+priv fn side_edges(style: pmd.style.Style) -> (i64, i64) {
+    (border_width(style.border.start) + style.padding.start, style.padding.end + border_width(style.border.end))
+}
+
+/// A block's content width inside `area`.
+@overflow(wrap)
+priv fn content_width(style: pmd.style.Style, area: Area) -> i64 {
+    let (start, end) = side_edges(style)
+    let margins = (style.margin.start ?? 0) + (style.margin.end ?? 0)
+    style.width.resolve(area.width) ?? area.width - start - end - margins
+}
+
+/// Adds a rectangle, if there is anything of it to see.
+priv fn push_rect(mut items: Vec<Item>, x: i64, y: i64, width: i64, height: i64, color: pmd.Rgb) {
+    if width > 0 && height > 0 { items.push(.Rect { x, y, width, height, color }) }
+}
+
+/// Paints a box as wide as `across` that spans `top..bottom`: its background
+/// inside its borders, then the borders.
+@overflow(wrap)
+priv fn paint_box(
+    mut items: Vec<Item>,
+    across: Area,
+    top: i64,
+    bottom: i64,
+    background: Option<pmd.Rgb>,
+    borders: Borders,
+) {
+    let x = across.x
+    let width = across.width
+    let height = bottom - top
+    if background is .Some(color) {
+        let left = border_width(borders.left)
+        let above = border_width(borders.top)
+        let inner_width = width - left - border_width(borders.right)
+        let inner_height = height - above - border_width(borders.bottom)
+        push_rect(mut items, x + left, top + above, inner_width, inner_height, color)
+    }
+    if borders.top is .Some(b) { push_rect(mut items, x, top, width, b.width, b.color) }
+    if borders.bottom is .Some(b) { push_rect(mut items, x, bottom - b.width, width, b.width, b.color) }
+    if borders.left is .Some(b) { push_rect(mut items, x, top, b.width, height, b.color) }
+    if borders.right is .Some(b) { push_rect(mut items, x + width - b.width, top, b.width, height, b.color) }
+}

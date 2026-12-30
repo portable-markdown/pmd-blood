@@ -1,0 +1,33 @@
+namespace pmd.layout
+
+priv fn test_border(width: i64) -> Option<pmd.style.Border> {
+    .Some(pmd.style.Border { width, color: pmd.Rgb { r: 0, g: 0, b: 0 } })
+}
+
+priv fn test_rect(x: i64, y: i64, width: i64, height: i64, color: pmd.Rgb) -> Item {
+    .Rect { x, y, width, height, color }
+}
+
+test "a background is inside the borders and under them" {
+    let grey = pmd.Rgb { r: 200, g: 200, b: 200 }
+    let black = pmd.Rgb { r: 0, g: 0, b: 0 }
+    let items: Vec<Item> = []
+    let borders = Borders { top: test_border(1), bottom: test_border(2), left: test_border(3), right: test_border(4) }
+    paint_box(mut items, Area { x: 10, width: 100 }, 20, 70, .Some(grey), borders)
+    assert items == [
+        test_rect(13, 21, 93, 47, grey),
+        test_rect(10, 20, 100, 1, black),
+        test_rect(10, 68, 100, 2, black),
+        test_rect(10, 20, 3, 50, black),
+        test_rect(106, 20, 4, 50, black),
+    ]
+}
+
+test "a box with nothing to see paints nothing" {
+    let grey = pmd.Rgb { r: 200, g: 200, b: 200 }
+    let items: Vec<Item> = []
+    paint_box(mut items, Area { x: 10, width: 100 }, 20, 20, .Some(grey), Borders {})
+    paint_box(mut items, Area { x: 10, width: 0 }, 20, 40, .Some(grey), Borders { top: test_border(1) })
+    paint_box(mut items, Area { x: 10, width: 100 }, 20, 40, .None, Borders {})
+    assert items.is_empty()
+}
