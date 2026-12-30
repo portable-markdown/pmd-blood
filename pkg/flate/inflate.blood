@@ -1,0 +1,203 @@
+/// The compression that PDF and PNG share: zlib streams of deflate data, as
+/// RFC 1950 and RFC 1951 specify them.
+namespace pmd.flate
+
+priv const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+]
+priv const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+priv const DISTANCE_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+priv const DISTANCE_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+]
+/// The order in which a block states the lengths of its code length codes.
+priv const LENGTH_ORDER: [u64; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+]
+priv const END_OF_BLOCK: u64 = 256
+
+/// Reads bits from the least significant end of each byte.
+@derive(Copy) priv struct BitReader {
+    data: [u8]
+    at: u64
+    buffer: u32
+    count: u32
+}
+
+/// Reads at most sixteen bits.
+priv fn BitReader.bits(mut r: BitReader, need: u32) -> Option<u32> {
+    while r.count < need {
+        if r.at >= r.data.len() { return .None }
+        r.buffer = r.buffer | r.data[r.at].to_u32() << r.count
+        r.at += 1
+        r.count += 8
+    }
+    let value = r.buffer & ((1 << need) - 1)
+    r.buffer = r.buffer >> need
+    r.count -= need
+    .Some(value)
+}
+
+/// A prefix code, as the number of codes of each length and the symbols in
+/// the order of their codes.
+priv struct Code {
+    count: [u16; 16]
+    symbols: Vec<u16>
+}
+
+/// Builds the code from the length of each symbol's code. Gives `None` if the
+/// lengths ask for more codes than there are.
+priv fn build_code(lengths: [u8]) -> Option<Code> {
+    let count: [u16; 16] = [0; 16]
+    for length in lengths { count[length.to_u64()] += 1 }
+    count[0] = 0
+    let left: i32 = 1
+    for length in 1..16u64 {
+        left = left * 2 - count[length].to_i32()
+        if left < 0 { return .None }
+    }
+    let offsets: [u16; 16] = [0; 16]
+    for length in 1..15u64 { offsets[length + 1] = offsets[length] + count[length] }
+    let symbols: Vec<u16> = Vec.filled(lengths.len(), 0)
+    for symbol in 0..lengths.len() {
+        let length = lengths[symbol].to_u64()
+        if length != 0 {
+            symbols[offsets[length].to_u64()] = symbol.to_u16()
+            offsets[length] += 1
+        }
+    }
+    .Some(Code { count, symbols })
+}
+
+priv fn Code.read(c: Code, mut bits: BitReader) -> Option<u64> {
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    for length in 1..16u64 {
+        code = code | bits.bits(1)?.to_u64()
+        let count = c.count[length].to_u64()
+        if code < first + count { return .Some(c.symbols[index + code - first].to_u64()) }
+        index += count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    .None
+}
+
+/// The code of the literals and lengths of a block, and that of its distances.
+priv struct Codes { literal: Code, distance: Code }
+
+/// The two codes of a block that uses the codes RFC 1951 fixes.
+priv fn fixed_codes() -> Option<Codes> {
+    let lengths: [u8; 288] = [8; 288]
+    std.slice.fill(mut lengths[144..256], 9)
+    std.slice.fill(mut lengths[256..280], 7)
+    let distances: [u8; 30] = [5; 30]
+    .Some(Codes { literal: build_code(lengths)?, distance: build_code(distances)? })
+}
+
+/// The two codes that a block states for itself.
+priv fn stated_codes(mut bits: BitReader) -> Option<Codes> {
+    let literals = bits.bits(5)?.to_u64() + 257
+    let distances = bits.bits(5)?.to_u64() + 1
+    let stated = bits.bits(4)?.to_u64() + 4
+    if literals > 286 || distances > 30 { return .None }
+    let of_lengths: [u8; 19] = [0; 19]
+    for i in 0..stated { of_lengths[LENGTH_ORDER[i]] = bits.bits(3)?.to_u8() }
+    let of_lengths = build_code(of_lengths)?
+    let lengths: Vec<u8> = Vec.with_capacity(literals + distances)
+    while lengths.len() < literals + distances {
+        let symbol = of_lengths.read(mut bits)?
+        let value: u8 = 0
+        let times: u64 = 1
+        match symbol {
+            16 => {
+                if lengths.is_empty() { return .None }
+                value = lengths[lengths.len() - 1]
+                times = 3 + bits.bits(2)?.to_u64()
+            },
+            17 => times = 3 + bits.bits(3)?.to_u64(),
+            18 => times = 11 + bits.bits(7)?.to_u64(),
+            _ => value = symbol.to_u8(),
+        }
+        if lengths.len() + times > literals + distances { return .None }
+        for _ in 0..times { lengths.push(value) }
+    }
+    // A block must be able to end.
+    if lengths[END_OF_BLOCK] == 0 { return .None }
+    let literal = build_code(lengths[..literals])?
+    .Some(Codes { literal, distance: build_code(lengths[literals..])? })
+}
+
+/// The data that a zlib stream holds, or `None` if it is damaged or cut short.
+pub fn inflate(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 2 { return .None }
+    let header = data[0].to_u32() << 8 | data[1].to_u32()
+    // Deflate, with no preset dictionary.
+    if data[0] & 0x0f != 8 || header % 31 != 0 || data[1] & 0x20 != 0 { return .None }
+    let bits = BitReader { data, at: 2, buffer: 0, count: 0 }
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 3)
+    loop {
+        let last = bits.bits(1)? == 1
+        match bits.bits(2)? {
+            0 => inflate_stored(mut bits, mut out)?,
+            1 => inflate_block(mut bits, fixed_codes()?, mut out)?,
+            2 => {
+                let codes = stated_codes(mut bits)?
+                inflate_block(mut bits, codes, mut out)?
+            },
+            _ => return .None,
+        }
+        if last { break }
+    }
+    // The check sum follows at the next whole byte.
+    if data.len() - bits.at < 4 { return .None }
+    let sum = std.bytes.load_u32_be(data, bits.at)
+    if sum == std.compress.deflate.adler32(out) { .Some(out) } else { .None }
+}
+
+/// Reads the rest of a block of stored bytes.
+priv fn inflate_stored(mut bits: BitReader, mut out: Vec<u8>) -> Option<()> {
+    // Stored bytes start at the next whole byte.
+    bits.buffer = 0
+    bits.count = 0
+    let data = bits.data
+    if data.len() - bits.at < 4 { return .None }
+    let length = std.bytes.load_u16_le(data, bits.at)
+    let check = std.bytes.load_u16_le(data, bits.at + 2)
+    if check ^ 0xffff != length { return .None }
+    let from = bits.at + 4
+    if data.len() - from < length.to_u64() { return .None }
+    bits.at = from + length.to_u64()
+    out.push_bytes(data[from..bits.at])
+    .Some(())
+}
+
+/// Reads the rest of a block of literals and copies.
+priv fn inflate_block(mut bits: BitReader, codes: Codes, mut out: Vec<u8>) -> Option<()> {
+    loop {
+        let symbol = codes.literal.read(mut bits)?
+        if symbol < END_OF_BLOCK {
+            out.push(symbol.to_u8())
+            continue
+        }
+        if symbol == END_OF_BLOCK { return .Some(()) }
+        let index = symbol - 257
+        if index >= LENGTH_BASE.len() { return .None }
+        let extra = bits.bits(LENGTH_EXTRA[index].to_u32())?
+        let length = LENGTH_BASE[index].to_u64() + extra.to_u64()
+        let index = codes.distance.read(mut bits)?
+        let extra = bits.bits(DISTANCE_EXTRA[index].to_u32())?
+        let back = DISTANCE_BASE[index].to_u64() + extra.to_u64()
+        if back > out.len() { return .None }
+        // The copy may run into the bytes it writes.
+        for _ in 0..length { out.push(out[out.len() - back]) }
+    }
+}

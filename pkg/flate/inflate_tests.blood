@@ -1,0 +1,30 @@
+namespace pmd.flate
+
+priv fn hex_bytes(hex: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(hex)? }
+
+test "streams that another program wrote are read" {
+    // Made with zlib: a block with its own codes, one with the fixed codes,
+    // and one of stored bytes.
+    let own = hex_bytes(std.text.join([
+        "78da5d92310e43310843afc209a20009498e53a91d3ab655ef5ffc27dc3108d9cf265d3eafefedfdb8cb",
+        "f323bd89d6b736b1fa1e4dbcbe4f9341fbd164d681cd2651079e1b8b245363d741a4c9a9839d14dac9a6",
+        "0394490d5b04ab2395d4992fdd94914f122943835a8373608bc06d438bd0dde078382f3a24fa017a23fa",
+        "31b0c555efd432a29f968e46f4732597117d80de883eae2da25f9716d1afcb91ab079713fd01bd13fd41",
+        "46e7ee3baa702ebfa331e7f615c5fae453228107cf7026a708eab8a6efbf9bc39742e8c4dff801c1dbd9",
+        "0d",
+    ], ""))?
+    let squares = ""
+    for i in 0..40u64 { squares.push("$i squared is ${i * i}. ") }
+    assert inflate(own) == .Some(std.bytes.of_str(squares))
+    let fixed = hex_bytes("7801cb48cdc9c957c8402701680308b1")?
+    assert inflate(fixed) == .Some(std.bytes.of_str("hello hello hello hello"))
+    let stored = hex_bytes("7801010500faff68656c6c6f062c0215")?
+    assert inflate(stored) == .Some(std.bytes.of_str("hello"))
+    let empty = hex_bytes("789c030000000001")?
+    assert inflate(empty) == .Some([])
+    // A wrong check sum, a cut stream and a wrong header are refused.
+    assert inflate(hex_bytes("7801010500faff68656c6c6f062c0216")?) == .None
+    assert inflate(fixed[..fixed.len() - 5]) == .None
+    assert inflate(hex_bytes("799c030000000001")?) == .None
+    assert inflate([]) == .None
+}

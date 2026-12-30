@@ -1,0 +1,5 @@
+Package {
+    name: "pmd.flate"
+    version: "0.1.0"
+    caps: []
+}
