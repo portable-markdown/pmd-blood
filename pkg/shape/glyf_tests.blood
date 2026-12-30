@@ -1,0 +1,221 @@
+namespace pmd.shape
+
+/// The bytes of a glyph whose left side is 0, from its contours as in
+/// `0,0 q50,80 100,0 / 5,5`. A `q` or a `c` stands before a point that pulls a
+/// quadratic or a cubic curve.
+priv fn made_glyph(contours: str) -> Vec<u8> {
+    let points: Vec<GlyphPoint> = []
+    let words: Vec<u32> = [0, 0, 0, 0, 0]
+    for contour in contours.split(" / ") {
+        for point in contour.split(" ") { points.push(made_point(point)) }
+        words.push(points.len().to_u32() - 1)
+        words[0] += 1
+    }
+    words.push(0)
+    let out = std.bytes.Bytes.from_vec(table_words(words))
+    for point in points { out.push_byte(point.kind) }
+    let last = GlyphPoint {}
+    for point in points {
+        out.push_u16_be((point.x - last.x).to_u16())
+        last = point
+    }
+    last = GlyphPoint {}
+    for point in points {
+        out.push_u16_be((point.y - last.y).to_u16())
+        last = point
+    }
+    out.into_vec()
+}
+
+priv fn made_point(text: str) -> GlyphPoint {
+    let kind = match text.byte(0) {
+        'q' => PULLS_QUADRATIC
+        'c' => PULLS_CUBIC
+        _ => ON_OUTLINE
+    }
+    let place = text[if kind == ON_OUTLINE { 0 } else { 1 }..].clone().split(",")
+    let x = std.num.parse_i32(place[0]) ?? 0
+    let y = std.num.parse_i32(place[1]) ?? 0
+    GlyphPoint { x, y, kind }
+}
+
+/// A glyph made of others: the numbers after its size.
+priv fn made_of_parts(words: [u32]) -> Vec<u8> {
+    let all: Vec<u32> = [0xffff, 0, 0, 0, 0]
+    for n in words { all.push(n) }
+    table_words(all)
+}
+
+/// The tables of a font with these glyphs.
+priv fn glyph_tables(glyphs: [Vec<u8>]) -> Vec<MadeTable> {
+    let glyf: Vec<u8> = []
+    let loca = std.bytes.Bytes.new()
+    loca.push_u32_be(0)
+    for glyph in glyphs {
+        glyf.append_copy(glyph)
+        loca.push_u32_be(glyf.len().to_u32())
+    }
+    let head: Vec<u8> = std.Vec.filled(54, 0)
+    head[51] = 1
+    [
+        MadeTable { name: "head", bytes: head },
+        MadeTable { name: "maxp", bytes: table_words([1, 0, glyphs.len().to_u32()]) },
+        MadeTable { name: "glyf", bytes: glyf },
+        MadeTable { name: "loca", bytes: loca.into_vec() },
+    ]
+}
+
+/// The outline of the last one of these glyphs in a font with all of them.
+priv fn last_outline(glyphs: [Vec<u8>]) -> str fails { std.NotFound } {
+    let font = Font.read(made_font(glyph_tables(glyphs))).get()?
+    font.outline(glyphs.len().to_u32() - 1)
+}
+
+/// The outline of a glyph with these contours.
+priv fn outline_of(contours: str) -> str fails { std.NotFound } {
+    last_outline([made_glyph(contours)])?
+}
+
+/// A glyph to make others of.
+priv fn triangle() -> Vec<u8> { made_glyph("0,0 100,0 0,50") }
+
+test "lines go from point to point" {
+    assert outline_of("0,0 0,10 10,10 10,0")? == "M0,0 L0,10 L10,10 L10,0 Z"
+    assert outline_of("0,0 0,10 9,9 / -3,7")? == "M0,0 L0,10 L9,9 Z M-3,7 Z"
+}
+
+test "a point beside the outline pulls a curve" {
+    assert outline_of("0,0 q50,80 100,0")? == "M0,0 Q50,80 100,0 Z"
+    assert outline_of("0,0 100,0 q50,80")? == "M0,0 L100,0 Q50,80 0,0 Z"
+}
+
+test "between two points that pull there is one on the outline" {
+    assert outline_of("0,0 q0,80 q99,81 99,0")? == "M0,0 Q0,80 49.5,80.5 Q99,81 99,0 Z"
+}
+
+test "a contour may start with a point that pulls" {
+    assert outline_of("q50,80 100,0 0,0")? == "M0,0 Q50,80 100,0 Z"
+    let round = "M4.5,0 Q0,0 0,4.5 Q0,9 4.5,9 Q9,9 9,4.5 Q9,0 4.5,0 Z"
+    assert outline_of("q0,0 q0,9 q9,9 q9,0")? == round
+}
+
+test "two cubic points pull one curve" {
+    assert outline_of("0,0 c0,40 c50,40 50,0")? == "M0,0 C0,40 50,40 50,0 Z"
+    let chain = "M0,0 C0,10 10,20 15.5,20 C21,20 30,10 0,0 Z"
+    assert outline_of("0,0 c0,10 c10,20 c21,20 c30,10")? == chain
+    assert outline_of("c0,10 c10,10 10,0 0,0")? == "M0,0 C0,10 10,10 10,0 Z"
+    let round = "M5,0 C0,0 0,10 5,10 C10,10 10,0 5,0 Z"
+    assert outline_of("c0,0 c0,10 c10,10 c10,0")? == round
+}
+
+test "points that make no curve end the outline" {
+    assert outline_of("1,2 3,4 / 0,0 9,0 q9,5 c5,9 / 1,2 3,4")? == "M1,2 L3,4 Z M0,0 L9,0"
+    // There is no place to start.
+    assert outline_of("1,2 3,4 / q0,0 c5,9 / 1,2 3,4")? == "M1,2 L3,4 Z"
+    // One cubic point is not enough.
+    assert outline_of("0,0 c5,9 9,9")? == "M0,0"
+}
+
+test "a point is stored as its distance from the last one" {
+    // One contour of six points, and a program of one byte.
+    let bytes = std.bytes.Bytes.from_vec(table_words([1, 0, 0, 0, 0, 5, 1]))
+    bytes.push_byte(0xff)
+    // Both coordinates in a byte that counts up, x down and no step in y, and
+    // four times two bytes for x and one down for y.
+    bytes.push_bytes([0x37, 0x23, 0x0d, 3])
+    bytes.push_bytes([10, 4, 1, 0, 0, 1, 0xff, 0xff, 0, 0])
+    bytes.push_bytes([200, 1, 1, 2, 3])
+    let glyph = bytes.into_vec()
+    assert last_outline([glyph.clone()])? == "M10,200 L6,200 L262,199 L263,198 L262,196 L262,193 Z"
+    // Without its last byte there is no outline at all.
+    glyph.truncate(glyph.len() - 1)
+    assert last_outline([glyph])? == ""
+}
+
+test "the last points of the contours must be in order" {
+    let bytes = made_glyph("0,0 1,1 / 2,2 3,3")
+    assert last_outline([bytes.clone()])? == "M0,0 L1,1 Z M2,2 L3,3 Z"
+    // The first contour ends at point 3 then, and so does the second one.
+    bytes[11] = 3
+    assert last_outline([bytes.clone()])? == "M0,0 L1,1 L2,2 L3,3 Z"
+    bytes[11] = 4
+    assert last_outline([bytes])? == ""
+}
+
+test "a glyph is made of others at some distance" {
+    // The flags say that two distances follow, in words or in bytes, and that
+    // there is more.
+    let parts = made_of_parts([0x23, 0, 1000, 0xfff6, 0x02, 0, 0x05fb])
+    let outline = "M1000,-10 L1100,-10 L1000,40 Z M5,-5 L105,-5 L5,45 Z"
+    assert last_outline([triangle(), parts.clone()])? == outline
+    let moved = "M1001,-10 L1101,-10 L1001,40 Z M6,-5 L106,-5 L6,45 Z"
+    assert last_outline([triangle(), parts, made_of_parts([0x02, 1, 0x0100])])? == moved
+}
+
+test "a part may be scaled" {
+    // A half, both ways the same.
+    let half = made_of_parts([0x0b, 0, 10, 20, 0x2000])
+    assert last_outline([triangle(), half])? == "M10,20 L60,20 L10,45 Z"
+    // Turned over and twice as high.
+    let sides = made_of_parts([0x43, 0, 0, 0, 0xc000, 0x7fff])
+    assert last_outline([triangle(), sides])? == "M0,0 L-100,0 L0,100 Z"
+    // Turned by a quarter.
+    let turned = made_of_parts([0x83, 0, 7, 0, 0, 0x4000, 0xc000, 0])
+    assert last_outline([triangle(), turned])? == "M7,0 L7,100 L-43,0 Z"
+}
+
+test "the distance of a part may be scaled too" {
+    let half = made_of_parts([0x080b, 0, 10, 20, 0x2000])
+    assert last_outline([triangle(), half])? == "M5,10 L55,10 L5,35 Z"
+    // The flag for a distance that is not scaled goes before.
+    let both = made_of_parts([0x180b, 0, 10, 20, 0x2000])
+    assert last_outline([triangle(), both])? == "M10,20 L60,20 L10,45 Z"
+}
+
+test "a part may hang on a point" {
+    // Point 0 of the second triangle comes to point 1 of the glyph so far.
+    let parts = made_of_parts([0x23, 0, 0, 0, 0x01, 0, 1, 0])
+    let outline = "M0,0 L100,0 L0,50 Z M100,0 L200,0 L100,50 Z"
+    assert last_outline([triangle(), parts])? == outline
+    // There are six points, and four of the pen after them.
+    assert last_outline([triangle(), made_of_parts([0x23, 0, 0, 0, 0x01, 0, 10, 0])])? == ""
+}
+
+test "an outline starts where the pen is" {
+    let tables = glyph_tables([triangle(), made_of_parts([0x03, 0, 0, 0]), made_of_parts([0x0203, 0, 0, 0])])
+    // The first glyph starts 30 units after the pen, and the others at it.
+    let header = std.bytes.Bytes.zeroed(36)
+    header.put_u16_be(34, 1)
+    tables.push(MadeTable { name: "hhea", bytes: header.into_vec() })
+    tables.push(MadeTable { name: "hmtx", bytes: table_words([500, 30, 0, 0]) })
+    let font = Font.read(made_font(tables)).get()?
+    assert font.outline(0) == "M30,0 L130,0 L30,50 Z"
+    assert font.outline(1) == "M0,0 L100,0 L0,50 Z"
+    // This one takes over the pen of its part.
+    assert font.outline(2) == "M30,0 L130,0 L30,50 Z"
+}
+
+test "a glyph cannot be made of itself" {
+    assert last_outline([made_of_parts([0x03, 0, 0, 0])])? == ""
+    // Each of these glyphs is twice the one before.
+    let glyphs: Vec<Vec<u8>> = [triangle()]
+    for i in 0u32..10 { glyphs.push(made_of_parts([0x23, i, 0, 0, 0x03, i, 0, 0])) }
+    assert last_outline(glyphs)?.len() == 1024 * 20 - 1
+    // One more, and there are too many parts.
+    glyphs.push(made_of_parts([0x23, 10, 0, 0, 0x03, 10, 0, 0]))
+    assert last_outline(glyphs)? == ""
+}
+
+test "a glyph that the font does not hold is not drawn" {
+    // The part is not there.
+    assert last_outline([triangle(), made_of_parts([0x03, 2, 0, 0])])? == ""
+    // An empty part is, and shows nothing.
+    let parts = made_of_parts([0x23, 0, 0, 0, 0x03, 1, 0, 0])
+    assert last_outline([triangle(), [], parts])? == "M0,0 L100,0 L0,50 Z"
+    // The font ends within the glyph.
+    let tables = glyph_tables([triangle(), triangle()])
+    tables[2].bytes.truncate(tables[2].bytes.len() - 1)
+    let font = Font.read(made_font(tables)).get()?
+    assert font.outline(0) == "M0,0 L100,0 L0,50 Z"
+    assert font.outline(1) == ""
+}

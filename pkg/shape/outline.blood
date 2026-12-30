@@ -1,0 +1,83 @@
+/// Draws glyphs as SVG paths.
+namespace pmd.shape
+
+/// The outline of a glyph as the `d` of an SVG path, in font units with y
+/// upward. A glyph that shows nothing, or that the font does not have, gives
+/// the empty text.
+pub fn Font.outline(font: Font, glyph: u32) -> str {
+    let path = std.text.Builder.new()
+    if glyph < font.outlines.count {
+        match font.outlines.source {
+            .Nothing => {}
+            .Points(glyphs) => draw_point_glyph(mut path, font.data, glyphs, glyph)
+        }
+    }
+    path.finish()
+}
+
+/// What draws the glyphs of a font, found once when the font is read.
+@derive(Default)
+priv struct Outlines {
+    /// How many glyphs the font has.
+    count: u32 = 0
+    source: OutlineSource = .Nothing
+}
+
+priv enum OutlineSource {
+    Nothing
+    /// Points that curves go through, in the table `glyf`.
+    Points(PointGlyphs)
+}
+
+priv fn outlines_of_tables(font: Font) -> Outlines {
+    let count = glyph_count(font)
+    match point_glyphs(font, count) {
+        .Some(glyphs) => Outlines { count, source: .Points(glyphs) }
+        .None => Outlines { count, source: .Nothing }
+    }
+}
+
+/// How many glyphs the font says it has.
+priv fn glyph_count(font: Font) -> u32 {
+    // `MAXP` counts more glyphs than `maxp` can.
+    if font.table(b"MAXP") is .Some(maxp) {
+        return if maxp.len() < 7 { 0 } else { std.bytes.load_u24_be(maxp, 4) }
+    }
+    if font.table(b"maxp") is .Some(maxp) && maxp.len() >= 6 {
+        return std.bytes.load_u16_be(maxp, 4).to_u32()
+    }
+    0
+}
+
+/// Starts a command of a path with its letter. Its points follow.
+priv fn push_path_command(mut path: std.text.Builder, letter: str) {
+    if !path.is_empty() { path.push_str(" ") }
+    path.push_str(letter)
+}
+
+priv fn push_path_point(mut path: std.text.Builder, x: f32, y: f32) {
+    push_path_number(mut path, x)
+    path.push_str(",")
+    push_path_number(mut path, y)
+}
+
+/// Writes a number of a path with as few digits as tell it from its
+/// neighbors, and without an exponent.
+priv fn push_path_number(mut path: std.text.Builder, x: f32) {
+    let whole = x.to_i64()
+    if whole.to_f32() == x {
+        path.push_i64(whole)
+        return
+    }
+    let text = "$x"
+    // The smallest numbers here are 65536ths, so there is no other exponent.
+    let .Ok(digits) = try text.strip_suffix("e-5") else {
+        path.push_str(text)
+        return
+    }
+    path.push_str(if x < 0.0 { "-0.0000" } else { "0.0000" })
+    for i in 0..digits.len() {
+        let digit = digits.byte(i)
+        if digit >= '0' && digit <= '9' { path.push_byte(digit) }
+    }
+}

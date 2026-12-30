@@ -15,6 +15,7 @@ pub struct Font {
     priv other_glyphs: CharMap
     /// The glyphs that `cmap` gives to characters.
     priv glyphs: CharMap
+    priv outlines: Outlines
 }
 
 /// Reads the font file `data`, or gives `None` if it is not one.
@@ -27,10 +28,12 @@ pub fn Font.read(move data: Vec<u8>) -> Option<Font> {
         metrics: FontMetrics.default(),
         other_glyphs: CharMap.default(),
         glyphs: CharMap.default(),
+        outlines: Outlines.default(),
     }
     font.metrics = metrics_of_tables(font)
     if table_range(font, b"DMAP") is .Some(range) { font.other_glyphs = char_map(font.data, range) }
     if table_range(font, b"cmap") is .Some(range) { font.glyphs = char_map(font.data, range) }
+    font.outlines = outlines_of_tables(font)
     .Some(font)
 }
 

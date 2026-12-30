@@ -1,0 +1,679 @@
+/// Draws the glyphs that a font holds as points, in its table `glyf`.
+///
+/// A coordinate counts 64ths of a font unit. In a broken font it may get too
+/// large for its 32 bits: then it goes on at the other end.
+namespace pmd.shape
+
+/// Where the glyphs of a font are, and what else places them.
+priv struct PointGlyphs {
+    /// How many glyphs the font has.
+    count: u32
+    glyf: TableRange
+    /// The table that says where in `glyf` each glyph is.
+    loca: TableRange
+    /// Whether a place in `loca` has four bytes instead of two.
+    has_long_places: bool
+    across: PenMoves
+    down: PenMoves
+    /// Places the points of the pen in a font without moves downward.
+    line: LineExtent
+}
+
+/// The glyphs of the table `glyf`, or `None` if the font has none there.
+priv fn point_glyphs(font: Font, count: u32) -> Option<PointGlyphs> {
+    // `GLYF` counts more glyphs than `glyf` can, and has its own `LOCA`.
+    let is_large = table_range(font, b"GLYF").is_some()
+    let glyf = table_range(font, if is_large { b"GLYF" } else { b"glyf" })?
+    let loca = table_range(font, if is_large { b"LOCA" } else { b"loca" })?
+    let head = font.table(b"head")?
+    if head.len() < 54 { return .None }
+    let has_long_places = std.bytes.load_i16_be(head, 50) == 1
+    if (loca.end - loca.start) % place_width(has_long_places) != 0 { return .None }
+    .Some(PointGlyphs {
+        count,
+        glyf,
+        loca,
+        has_long_places,
+        across: pen_moves(font, b"HMTX", b"HHEA", b"hmtx", b"hhea"),
+        down: pen_moves(font, b"VMTX", b"VHEA", b"vmtx", b"vhea"),
+        line: outline_line(font),
+    })
+}
+
+/// How many bytes a place in the table `loca` has.
+priv fn place_width(has_long_places: bool) -> u64 { if has_long_places { 4 } else { 2 } }
+
+/// The bytes of a glyph: none if it shows nothing, and `None` if the font does
+/// not say where they are or they are too few.
+priv fn glyph_bytes(data: [u8], glyphs: PointGlyphs, glyph: u32) -> Option<[u8]> from { data } {
+    let width = place_width(glyphs.has_long_places)
+    let at = glyphs.loca.start + width * glyph.to_u64()
+    if at + 2 * width > glyphs.loca.end { return .None }
+    let start: u64 = 0
+    let end: u64 = 0
+    if glyphs.has_long_places {
+        start = std.bytes.load_u32_be(data, at).to_u64()
+        end = std.bytes.load_u32_be(data, at + 4).to_u64()
+    } else {
+        start = 2 * std.bytes.load_u16_be(data, at).to_u64()
+        end = 2 * std.bytes.load_u16_be(data, at + 2).to_u64()
+    }
+    if start == end { return .Some(data[0..0]) }
+    if start > end || end > glyphs.glyf.end - glyphs.glyf.start { return .None }
+    let bytes = data[glyphs.glyf.start + start..glyphs.glyf.start + end]
+    if bytes.len() < 10 || (!is_composite(bytes) && bytes.len() < 12) { return .None }
+    .Some(bytes)
+}
+
+/// Whether a glyph is made of others.
+priv fn is_composite(bytes: [u8]) -> bool { std.bytes.load_i16_be(bytes, 0) < 0 }
+
+/// Where a font says how far the pen moves for each glyph, and how far from
+/// the pen the outline starts, which is its bearing.
+@derive(Copy)
+priv struct PenMoves {
+    /// Where the pairs of a move and a bearing start in the file.
+    start: u64
+    pairs: u64
+    /// How many bearings of glyphs that move the pen like the last pair does
+    /// come after the pairs.
+    bearings: u64
+}
+
+/// The moves of the table `moves`, whose pairs the table `header` counts. A
+/// font may have tables with names in capitals in their place, which count
+/// more glyphs.
+priv fn pen_moves(
+    font: Font,
+    large_moves: [u8],
+    large_header: [u8],
+    moves: [u8],
+    header: [u8],
+) -> PenMoves {
+    let none = PenMoves { start: 0, pairs: 0, bearings: 0 }
+    let is_large = table_range(font, large_moves).is_some()
+    let .Some(range) = table_range(font, if is_large { large_moves } else { moves }) else {
+        return none
+    }
+    let .Some(head) = font.table(if is_large { large_header } else { header }) else { return none }
+    if head.len() < if is_large { 38 } else { 36 } { return none }
+    let pairs = if is_large {
+        std.bytes.load_u32_be(head, 34).to_u64()
+    } else {
+        std.bytes.load_u16_be(head, 34).to_u64()
+    }
+    let len = range.end - range.start
+    if 4 * pairs > len { return none }
+    PenMoves { start: range.start, pairs, bearings: (len - 4 * pairs) / 2 }
+}
+
+/// How far the pen moves for a glyph, and the bearing of its outline.
+priv fn pen_move(data: [u8], moves: PenMoves, count: u32, glyph: u32) -> (i32, i32) {
+    let index = glyph.to_u64()
+    let distance: i32 = 0
+    if glyph < count && moves.pairs > 0 {
+        let pair = std.num.min(index, moves.pairs - 1)
+        distance = std.bytes.load_u16_be(data, moves.start + 4 * pair).to_i32()
+    }
+    let bearing: i32 = 0
+    if index < moves.pairs {
+        bearing = std.bytes.load_i16_be(data, moves.start + 4 * index + 2).to_i32()
+    } else if index - moves.pairs < moves.bearings {
+        let at = moves.start + 4 * moves.pairs + 2 * (index - moves.pairs)
+        bearing = std.bytes.load_i16_be(data, at).to_i32()
+    }
+    (distance, bearing)
+}
+
+/// The line of text that a font without moves downward counts from: the one
+/// of `hhea`, unless `OS/2` asks for its own or `hhea` has none.
+priv fn outline_line(font: Font) -> LineExtent {
+    let line = font.line_extent() ?? LineExtent { ascender: 0, descender: 0 }
+    let .Some(os2) = font.table(b"OS/2") else { return line }
+    if os2.len() < 78 { return line }
+    let own = line_extent(
+        std.bytes.load_i16_be(os2, 68).to_i64(),
+        std.bytes.load_i16_be(os2, 70).to_i64(),
+    )
+    let nothing = LineExtent { ascender: 0, descender: 0 }
+    if std.bytes.load_u16_be(os2, 62) & 0x80 != 0 { return own }
+    if line != nothing { return line }
+    if own != nothing { return own }
+    LineExtent {
+        ascender: std.bytes.load_u16_be(os2, 74).to_i64(),
+        descender: -std.bytes.load_u16_be(os2, 76).to_i64(),
+    }
+}
+
+@derive(Copy)
+priv struct GlyphPoint {
+    x: i32 = 0
+    y: i32 = 0
+    /// What the point is: one that the outline goes through, or one that
+    /// pulls a curve toward it.
+    kind: u8 = PULLS_QUADRATIC
+}
+
+priv const PULLS_QUADRATIC: u8 = 0
+priv const ON_OUTLINE: u8 = 0x01
+priv const PULLS_CUBIC: u8 = 0x80
+
+/// Four points come with each glyph beside its own: where the pen is before
+/// and after it, for text that runs across and for text that runs down.
+priv fn pen_points(data: [u8], glyphs: PointGlyphs, glyph: u32, bytes: [u8]) -> [GlyphPoint; 4] {
+    let left: i32 = 0
+    let top: i32 = 0
+    if bytes.len() > 0 {
+        left = std.bytes.load_i16_be(bytes, 2).to_i32()
+        top = std.bytes.load_i16_be(bytes, 8).to_i32()
+    }
+    let (width, bearing) = pen_move(data, glyphs.across, glyphs.count, glyph)
+    left -= bearing
+    let height: i32 = 0
+    if glyphs.down.pairs > 0 {
+        let (distance, bearing) = pen_move(data, glyphs.down, glyphs.count, glyph)
+        top += bearing
+        height = distance
+    } else {
+        top = glyphs.line.ascender.to_i32()
+        height = (glyphs.line.ascender - glyphs.line.descender).to_i32()
+    }
+    [
+        GlyphPoint { x: left << 6 },
+        GlyphPoint { x: (left + width) << 6 },
+        GlyphPoint { y: top << 6 },
+        GlyphPoint { y: (top - height) << 6 },
+    ]
+}
+
+/// The points of a glyph that is being put together.
+priv struct LoadedPoints {
+    /// Room for all points of the glyph and the four of the pen.
+    points: Vec<GlyphPoint>
+    /// How many points are there already.
+    count: u64
+    /// The last point of each contour.
+    ends: Vec<u64>
+}
+
+/// Draws a glyph, or nothing if the font does not hold what it needs.
+priv fn draw_point_glyph(
+    mut path: std.text.Builder,
+    data: [u8],
+    glyphs: PointGlyphs,
+    glyph: u32,
+) {
+    let .Some(bytes) = glyph_bytes(data, glyphs, glyph) else { return }
+    if bytes.len() == 0 { return }
+    let size = GlyphSize { points: 0, parts: 0 }
+    if !add_glyph_size(data, glyphs, bytes, 0, mut size) { return }
+    let loaded = LoadedPoints {
+        points: std.Vec.filled(size.points + 4, GlyphPoint {}),
+        count: 0,
+        ends: [],
+    }
+    let .Some(origin) = load_glyph(data, glyphs, glyph, mut loaded) else { return }
+    move_points(mut loaded.points[..loaded.count], origin.wrapping_neg(), 0)
+    push_contours(mut path, loaded.points[..loaded.count], loaded.ends)
+}
+
+/// How large a glyph is with all glyphs that it is made of.
+@derive(Copy)
+priv struct GlyphSize { points: u64, parts: u64 }
+
+/// How deep glyphs may be in each other.
+priv const MAX_GLYPH_DEPTH: u64 = 64
+
+/// How many glyphs one glyph may be made of, and how many points it may have.
+/// Without a limit a small font could ask for work without an end.
+priv const MAX_GLYPH_PARTS: u64 = 2048
+priv const MAX_GLYPH_POINTS: u64 = 65536
+
+/// Adds the size of a glyph to `size`. Gives `false` for one that is too large
+/// or that is made of glyphs that the font does not have.
+priv fn add_glyph_size(
+    data: [u8],
+    glyphs: PointGlyphs,
+    bytes: [u8],
+    depth: u64,
+    mut size: GlyphSize,
+) -> bool {
+    if depth > MAX_GLYPH_DEPTH { return false }
+    if !is_composite(bytes) {
+        size.points += simple_glyph(bytes).points
+        return size.points <= MAX_GLYPH_POINTS
+    }
+    let at = FIRST_GLYPH_PART
+    while glyph_part(bytes, at) is .Some(part) {
+        let .Some(inner) = glyph_bytes(data, glyphs, part.glyph) else { return false }
+        if inner.len() > 0 {
+            size.parts += 1
+            if size.parts > MAX_GLYPH_PARTS { return false }
+            if !add_glyph_size(data, glyphs, inner, depth + 1, mut size) { return false }
+        }
+        if part.is_last { break }
+        at = part.next
+    }
+    true
+}
+
+/// Loads a glyph behind the points that are there already. Gives the x of the
+/// pen before the glyph, or `None` if the glyph cannot be drawn.
+///
+/// [[add_glyph_size]] has seen the glyph, so its depth has a limit.
+priv fn load_glyph(
+    data: [u8],
+    glyphs: PointGlyphs,
+    glyph: u32,
+    mut loaded: LoadedPoints,
+) -> Option<i32> {
+    let bytes = glyph_bytes(data, glyphs, glyph)?
+    let pen = pen_points(data, glyphs, glyph, bytes)
+    if bytes.len() == 0 { return .Some(pen[0].x) }
+    if !is_composite(bytes) {
+        return if load_simple_glyph(bytes, pen, mut loaded) { .Some(pen[0].x) } else { .None }
+    }
+    let origin = pen[0].x
+    let first = loaded.count
+    let at = FIRST_GLYPH_PART
+    while glyph_part(bytes, at) is .Some(part) {
+        if part.next > bytes.len() { break }
+        let start = loaded.count
+        let inner_origin = load_glyph(data, glyphs, part.glyph, mut loaded)?
+        if part.gives_pen { origin = inner_origin }
+        place_glyph_part(part, first, start, mut loaded)?
+        if part.is_last { break }
+        at = part.next
+    }
+    .Some(origin)
+}
+
+/// What comes before the points of a glyph that is not made of others.
+@derive(Copy)
+priv struct SimpleGlyph {
+    contours: u64
+    points: u64
+    /// Where the points start in the bytes of the glyph.
+    start: u64
+}
+
+priv fn simple_glyph(bytes: [u8]) -> SimpleGlyph {
+    // After the number of contours and four numbers for the size there is the
+    // last point of each contour, and then a program that is not used here,
+    // with its length before it.
+    let contours = std.bytes.load_i16_be(bytes, 0).to_u64()
+    let program = 10 + 2 * contours
+    let start = program + 2
+    if start <= bytes.len() { start += std.bytes.load_u16_be(bytes, program).to_u64() }
+    if program > bytes.len() { contours = 0 }
+    let points = if contours == 0 {
+        0
+    } else {
+        std.bytes.load_u16_be(bytes, program - 2).to_u64() + 1
+    }
+    SimpleGlyph { contours, points, start }
+}
+
+priv fn load_simple_glyph(bytes: [u8], pen: [GlyphPoint; 4], mut loaded: LoadedPoints) -> bool {
+    let glyph = simple_glyph(bytes)
+    let start = loaded.count
+    let previous = start
+    for i in 0..glyph.contours {
+        let end = start + std.bytes.load_u16_be(bytes, 10 + 2 * i).to_u64()
+        if end < previous { return false }
+        previous = end
+        loaded.ends.push(end)
+    }
+    let end = start + glyph.points
+    let coded = if glyph.start > bytes.len() { bytes[0..0] } else { bytes[glyph.start..] }
+    if !read_glyph_points(coded, mut loaded.points[start..end]) { return false }
+    for i in 0..4 { loaded.points[end + i] = pen[i] }
+    loaded.count = end
+    true
+}
+
+/// Reads as many points as `points` has room for. Gives `false` if there are
+/// fewer.
+priv fn read_glyph_points(coded: [u8], mut points: [GlyphPoint]) -> bool {
+    let at: u64 = 0
+    let done: u64 = 0
+    while done < points.len() {
+        if at >= coded.len() { return false }
+        let flags = coded[at]
+        at += 1
+        let count: u64 = 1
+        if flags & 0x08 != 0 {
+            // The next points have the same flags.
+            if at >= coded.len() { return false }
+            count = std.num.min(coded[at].to_u64() + 1, points.len() - done)
+            at += 1
+        }
+        for i in done..done + count { points[i].kind = flags }
+        done += count
+    }
+    // Each coordinate is the distance from the last one. Flags say if it is a
+    // byte or two or left out, and if a byte counts up or down.
+    let x: i32 = 0
+    for point in mut points {
+        let width = distance_width(point.kind, 0x02, 0x10)
+        if at + width > coded.len() { return false }
+        x = x.wrapping_add(point_distance(coded, at, width, point.kind & 0x10 != 0))
+        at += width
+        point.x = x << 6
+    }
+    let y: i32 = 0
+    for point in mut points {
+        let width = distance_width(point.kind, 0x04, 0x20)
+        if at + width > coded.len() { return false }
+        y = y.wrapping_add(point_distance(coded, at, width, point.kind & 0x20 != 0))
+        at += width
+        point.y = y << 6
+        point.kind &= ON_OUTLINE | PULLS_CUBIC
+    }
+    true
+}
+
+/// How many bytes a distance has. `short` is the flag of one byte, and `same`
+/// that of none.
+@inline
+priv fn distance_width(flags: u8, short: u8, same: u8) -> u64 {
+    if flags & short != 0 { 1 } else if flags & same != 0 { 0 } else { 2 }
+}
+
+@inline
+priv fn point_distance(coded: [u8], at: u64, width: u64, counts_up: bool) -> i32 {
+    match width {
+        0 => 0
+        1 => if counts_up { coded[at].to_i32() } else { -coded[at].to_i32() }
+        _ => std.bytes.load_i16_be(coded, at).to_i32()
+    }
+}
+
+/// A glyph inside another one.
+@derive(Copy)
+priv struct GlyphPart {
+    glyph: u32
+    is_last: bool
+    /// Whether the glyph around it takes over its pen.
+    gives_pen: bool
+    is_scaled: bool
+    offset: PartOffset
+    /// By what the points are multiplied, in 65536ths.
+    xx: i32
+    yx: i32
+    xy: i32
+    yy: i32
+    /// Where the next part starts. If that is beyond the end of the glyph,
+    /// only the number of the glyph and what `is_last` says are known.
+    next: u64
+}
+
+@derive(Copy)
+priv enum PartOffset {
+    /// Distances in font units.
+    Units(i32, i32)
+    /// The same, to be scaled as the points are.
+    ScaledUnits(i32, i32)
+    /// A point of the glyph around it and a point of the part that come to
+    /// the same place.
+    Points(u64, u64)
+}
+
+/// Where in a glyph the glyphs start that it is made of.
+priv const FIRST_GLYPH_PART: u64 = 10
+
+/// The part at `at`, or `None` if the glyph ends there.
+priv fn glyph_part(bytes: [u8], at: u64) -> Option<GlyphPart> {
+    if at + 2 > bytes.len() { return .None }
+    let flags = std.bytes.load_u16_be(bytes, at)
+    let has_wide_glyph = flags & 0x2000 != 0
+    let offset_at = at + if has_wide_glyph { 5 } else { 4 }
+    if offset_at > bytes.len() { return .None }
+    let glyph = if has_wide_glyph {
+        std.bytes.load_u24_be(bytes, at + 2)
+    } else {
+        std.bytes.load_u16_be(bytes, at + 2).to_u32()
+    }
+    let has_words = flags & 0x01 != 0
+    let scale_at = offset_at + if has_words { 4 } else { 2 }
+    let scales: u64 = if flags & 0x08 != 0 {
+        1
+    } else if flags & 0x40 != 0 {
+        2
+    } else if flags & 0x80 != 0 {
+        4
+    } else {
+        0
+    }
+    let part = GlyphPart {
+        glyph,
+        is_last: flags & 0x20 == 0,
+        gives_pen: flags & 0x200 != 0,
+        is_scaled: scales > 0,
+        offset: .Units(0, 0),
+        xx: 0x10000,
+        yx: 0,
+        xy: 0,
+        yy: 0x10000,
+        next: scale_at + 2 * scales,
+    }
+    if part.next > bytes.len() { return .Some(part) }
+    if flags & 0x02 == 0 {
+        part.offset = if has_words {
+            .Points(
+                std.bytes.load_u16_be(bytes, offset_at).to_u64(),
+                std.bytes.load_u16_be(bytes, offset_at + 2).to_u64(),
+            )
+        } else {
+            .Points(bytes[offset_at].to_u64(), bytes[offset_at + 1].to_u64())
+        }
+    } else {
+        let x = if has_words {
+            std.bytes.load_i16_be(bytes, offset_at).to_i32()
+        } else {
+            bytes[offset_at].to_i8().to_i32()
+        }
+        let y = if has_words {
+            std.bytes.load_i16_be(bytes, offset_at + 2).to_i32()
+        } else {
+            bytes[offset_at + 1].to_i8().to_i32()
+        }
+        let is_scaled = scales > 0 && flags & 0x1800 == 0x0800
+        part.offset = if is_scaled { .ScaledUnits(x, y) } else { .Units(x, y) }
+    }
+    match scales {
+        1 => {
+            part.xx = part_scale(bytes, scale_at)
+            part.yy = part.xx
+        }
+        2 => {
+            part.xx = part_scale(bytes, scale_at)
+            part.yy = part_scale(bytes, scale_at + 2)
+        }
+        4 => {
+            part.xx = part_scale(bytes, scale_at)
+            part.yx = part_scale(bytes, scale_at + 2)
+            part.xy = part_scale(bytes, scale_at + 4)
+            part.yy = part_scale(bytes, scale_at + 6)
+        }
+        _ => {}
+    }
+    .Some(part)
+}
+
+/// Reads a number that counts 16384ths.
+priv fn part_scale(bytes: [u8], at: u64) -> i32 { 4 * std.bytes.load_i16_be(bytes, at).to_i32() }
+
+/// Moves the points of a part, which start at `start`, to their place in the
+/// glyph around it, whose points start at `first`. Gives `None` if they hang
+/// on a point that there is not.
+priv fn place_glyph_part(
+    part: GlyphPart,
+    first: u64,
+    start: u64,
+    mut loaded: LoadedPoints,
+) -> Option<()> {
+    if part.is_scaled { scale_points(mut loaded.points[start..loaded.count], part) }
+    let x: i32 = 0
+    let y: i32 = 0
+    match part.offset {
+        .Units(right, up) => {
+            x = right << 6
+            y = up << 6
+        }
+        .ScaledUnits(right, up) => {
+            x = fixed_mul(right, scale_length(part.xx, part.xy)) << 6
+            y = fixed_mul(up, scale_length(part.yy, part.yx)) << 6
+        }
+        .Points(outer, inner) => {
+            if first + outer >= loaded.points.len() || start + inner >= loaded.points.len() {
+                return .None
+            }
+            let to = loaded.points[first + outer]
+            let from = loaded.points[start + inner]
+            x = to.x.wrapping_sub(from.x)
+            y = to.y.wrapping_sub(from.y)
+        }
+    }
+    move_points(mut loaded.points[start..loaded.count], x, y)
+    .Some(())
+}
+
+priv fn scale_points(mut points: [GlyphPoint], part: GlyphPart) {
+    for point in mut points {
+        // Points are scaled as whole font units.
+        let x = point.x.wrapping_add(32) >> 6
+        let y = point.y.wrapping_add(32) >> 6
+        point.x = fixed_mul(x, part.xx).wrapping_add(fixed_mul(y, part.xy)) << 6
+        point.y = fixed_mul(x, part.yx).wrapping_add(fixed_mul(y, part.yy)) << 6
+    }
+}
+
+priv fn move_points(mut points: [GlyphPoint], x: i32, y: i32) {
+    for point in mut points {
+        point.x = point.x.wrapping_add(x)
+        point.y = point.y.wrapping_add(y)
+    }
+}
+
+/// About how long a step of one unit is after a scale by these two numbers.
+/// FreeType made this guess, and fonts are made to fit it.
+priv fn scale_length(a: i32, b: i32) -> i32 {
+    let long = std.num.max(a.abs(), b.abs())
+    let short = std.num.min(a.abs(), b.abs())
+    long + ((3 * short) >> 3)
+}
+
+/// The product of two numbers that count 65536ths, rounded.
+@inline
+priv fn fixed_mul(a: i32, b: i32) -> i32 {
+    let product = a.to_i64() * b.to_i64()
+    ((product + 0x8000 - if product < 0 { 1 } else { 0 }) >> 16).to_i32()
+}
+
+/// Writes the contours that end at the points `ends`, up to the first one that
+/// makes no sense.
+priv fn push_contours(mut path: std.text.Builder, points: [GlyphPoint], ends: [u64]) {
+    let start: u64 = 0
+    for end in ends {
+        // A contour that ends where the last one does has no points.
+        if end < start { return }
+        if !push_contour(mut path, points[start..end + 1]) { return }
+        start = end + 1
+    }
+}
+
+/// Writes one contour. Gives `false` where its points make no curve. What was
+/// written until then stays.
+priv fn push_contour(mut path: std.text.Builder, points: [GlyphPoint]) -> bool {
+    let len = points.len()
+    let start = points[0]
+    let from: u64 = 1
+    let to = len
+    if !is_on_outline(start) {
+        // The contour starts at its last point, or halfway to it.
+        let last = points[len - 1]
+        from = 0
+        if is_on_outline(last) {
+            start = last
+            to = len - 1
+        } else if last.kind == start.kind {
+            start = middle_point(last, start)
+        } else {
+            return false
+        }
+        start.kind = ON_OUTLINE
+    }
+    push_path_command(mut path, "M")
+    push_glyph_point(mut path, start)
+    let curve = OpenCurve.Nothing
+    for point in points[from..to] {
+        let .Some(next) = add_to_curve(mut path, curve, point) else { return false }
+        curve = next
+    }
+    if !(curve is .Nothing) && add_to_curve(mut path, curve, start).is_none() { return false }
+    push_path_command(mut path, "Z")
+    true
+}
+
+priv fn is_on_outline(point: GlyphPoint) -> bool { point.kind & ON_OUTLINE != 0 }
+
+/// The points of a curve whose end is not known yet.
+@derive(Copy)
+priv enum OpenCurve {
+    Nothing
+    Quadratic(GlyphPoint)
+    Cubic(GlyphPoint)
+    BothOfCubic(GlyphPoint, GlyphPoint)
+}
+
+/// Goes on with a curve, and writes what is complete then. Gives `None` if the
+/// point cannot come after those of the curve.
+priv fn add_to_curve(
+    mut path: std.text.Builder,
+    curve: OpenCurve,
+    point: GlyphPoint,
+) -> Option<OpenCurve> {
+    match curve {
+        .Nothing => {
+            if point.kind == PULLS_QUADRATIC { return .Some(.Quadratic(point)) }
+            if point.kind == PULLS_CUBIC { return .Some(.Cubic(point)) }
+            push_path_command(mut path, "L")
+            push_glyph_point(mut path, point)
+            .Some(.Nothing)
+        }
+        .Quadratic(pull) => {
+            if point.kind == PULLS_CUBIC { return .None }
+            // Between two points that pull there is one on the outline.
+            let is_between = point.kind == PULLS_QUADRATIC
+            push_path_command(mut path, "Q")
+            push_glyph_point(mut path, pull)
+            path.push_str(" ")
+            push_glyph_point(mut path, if is_between { middle_point(pull, point) } else { point })
+            .Some(if is_between { .Quadratic(point) } else { .Nothing })
+        }
+        .Cubic(pull) => {
+            if point.kind != PULLS_CUBIC { return .None }
+            .Some(.BothOfCubic(pull, point))
+        }
+        .BothOfCubic(first, second) => {
+            if point.kind == PULLS_QUADRATIC { return .None }
+            let is_between = point.kind == PULLS_CUBIC
+            push_path_command(mut path, "C")
+            push_glyph_point(mut path, first)
+            path.push_str(" ")
+            push_glyph_point(mut path, second)
+            path.push_str(" ")
+            push_glyph_point(mut path, if is_between { middle_point(second, point) } else { point })
+            .Some(if is_between { .Cubic(point) } else { .Nothing })
+        }
+    }
+}
+
+priv fn middle_point(a: GlyphPoint, b: GlyphPoint) -> GlyphPoint {
+    GlyphPoint { x: a.x.wrapping_add(b.x) / 2, y: a.y.wrapping_add(b.y) / 2 }
+}
+
+priv fn push_glyph_point(mut path: std.text.Builder, point: GlyphPoint) {
+    push_path_point(mut path, point.x.to_f32() / 64.0, point.y.to_f32() / 64.0)
+}
