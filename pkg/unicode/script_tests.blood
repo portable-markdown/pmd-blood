@@ -1,0 +1,63 @@
+namespace pmd.unicode
+
+test "a character has the script of its letters" {
+    assert script_of('a') == LATIN && script_of('Z') == LATIN && script_of('\u{e9}') == LATIN
+    assert script_of('\u{3b1}') == GREEK
+    assert script_of('\u{416}') == CYRILLIC
+    assert script_of('\u{531}') == ARMENIAN
+    assert script_of('\u{10d0}') == GEORGIAN
+    assert script_of('\u{4e2d}') == HAN && script_of('\u{20000}') == HAN
+    assert script_of('\u{3042}') == HIRAGANA
+    assert script_of('\u{30a2}') == KATAKANA
+    assert script_of('\u{ac00}') == HANGUL
+    assert script_of('\u{5d0}') == HEBREW
+}
+
+test "what all scripts use has none of its own" {
+    let common: Vec<u32> = ['1', ' ', '.', '\u{20ac}', '\u{1f600}']
+    for ch in common { assert script_of(ch) == COMMON }
+    // An accent takes the script of the letter it is on.
+    assert script_of('\u{301}') == INHERITED
+    // Not assigned, for private use, and the last one.
+    let unknown: Vec<u32> = ['\u{378}', '\u{e000}', '\u{10ffff}']
+    for ch in unknown { assert script_of(ch) == UNKNOWN }
+}
+
+test "a sentence is in one script" {
+    // Marathi, as a text extraction gave it: not all of it is spelled well.
+    let text = "सवव मानवी व्यद्क् जन्मतःच स्वतींत्र आहेत व त्ाींना समान प्रवतष्ठा व समान अविकार आहेत. त्ाींना ववचारशद्क् व सवविे कबुद्द्धलाभलेली आहे. व त्ाींनी एकमेकाींशी बींिुत्वाचाभावनेने आचरण करावे."
+    let letters: u64 = 0
+    for c in std.text.chars(text) {
+        let script = script_of(c)
+        if script != COMMON {
+            assert script.short_name() == "Deva"
+            letters += 1
+        }
+    }
+    assert letters == 157
+}
+
+test "a script has a short name and a full one" {
+    assert LATIN.short_name() == "Latn" && LATIN.full_name() == "Latin"
+    assert HAN.short_name() == "Hani" && HAN.full_name() == "Han"
+    assert COMMON.short_name() == "Zyyy" && COMMON.full_name() == "Common"
+    assert INHERITED.short_name() == "Zinh" && INHERITED.full_name() == "Inherited"
+    assert UNKNOWN.short_name() == "Zzzz" && UNKNOWN.full_name() == "Unknown"
+    let nko = script_of('\u{7ca}')
+    assert nko.short_name() == "Nkoo" && nko.full_name() == "Nko"
+    let glagolitic = script_of('\u{2c00}')
+    assert glagolitic.short_name() == "Glag" && glagolitic.full_name() == "Glagolitic"
+}
+
+test "each script that a character has is named" {
+    let named: Set<str> = []
+    let last = ""
+    for line in std.text.lines(SCRIPT_NAMES) {
+        let short = line[..4].clone()
+        assert last < short && line.byte(4) == ' ' && line.len() > 5
+        last = short.clone()
+        named.insert(move short)
+    }
+    assert named.len() == 178
+    for short in check_runs(SCRIPT_RUNS, 12) { assert named.contains(short) }
+}

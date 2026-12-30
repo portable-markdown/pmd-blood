@@ -1,0 +1,26 @@
+/// Tables that give each character a value, written as text.
+///
+/// A line is a run of characters that follow each other and have one value:
+/// the first of them in six hexadecimal digits, a space and the value. The
+/// run ends before the character of the next line. The lines are in order,
+/// and all lines of a table have the same length.
+namespace pmd.unicode
+
+priv const HEX_DIGITS: [u8; 16] = b"0123456789ABCDEF"
+
+/// The offset of the value of `ch` in a table with lines of `width` bytes.
+priv fn value_at(runs: [u8], width: u64, ch: u32) -> u64 {
+    // Six digits are in the order of the numbers they write, so the lines
+    // are compared as they stand.
+    let digits: u64 = 0
+    for shift in [20u32, 16, 12, 8, 4, 0] {
+        digits = digits << 8 | HEX_DIGITS[(ch >> shift & 15).to_u64()].to_u64()
+    }
+    let low: u64 = 0
+    let high = runs.len() / width
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if std.bytes.load_u64_be(runs, middle * width) >> 16 <= digits { low = middle } else { high = middle }
+    }
+    low * width + 7
+}

@@ -1,0 +1,42 @@
+/// The properties of characters that layout needs: scripts, and where a line
+/// may break.
+///
+/// A character is a `u32`, its code point.
+namespace pmd.unicode
+
+/// The script of a character, by the four letters of ISO 15924 for it.
+@derive(Copy, Eq, Show)
+pub struct Script { priv tag: [u8; 4] }
+
+pub const COMMON: Script = Script { tag: b"Zyyy" }
+pub const INHERITED: Script = Script { tag: b"Zinh" }
+pub const UNKNOWN: Script = Script { tag: b"Zzzz" }
+pub const LATIN: Script = Script { tag: b"Latn" }
+pub const GREEK: Script = Script { tag: b"Grek" }
+pub const CYRILLIC: Script = Script { tag: b"Cyrl" }
+pub const ARMENIAN: Script = Script { tag: b"Armn" }
+pub const GEORGIAN: Script = Script { tag: b"Geor" }
+pub const HAN: Script = Script { tag: b"Hani" }
+pub const HIRAGANA: Script = Script { tag: b"Hira" }
+pub const KATAKANA: Script = Script { tag: b"Kana" }
+pub const HANGUL: Script = Script { tag: b"Hang" }
+pub const HEBREW: Script = Script { tag: b"Hebr" }
+
+/// The script of a character, as the Unicode Character Database has it.
+pub fn script_of(ch: u32) -> Script {
+    let runs: [u8] = SCRIPT_RUNS
+    let at = value_at(runs, 12, ch)
+    Script { tag: [runs[at], runs[at + 1], runs[at + 2], runs[at + 3]] }
+}
+
+/// The four letters of ISO 15924 for the script, such as `Latn`.
+pub fn Script.short_name(script: Script) -> str { std.text.from_utf8_lossy(script.tag) }
+
+/// The name of the script, such as `Latin`.
+pub fn Script.full_name(script: Script) -> str {
+    let short = script.short_name()
+    for line in std.text.lines_views(SCRIPT_NAMES) {
+        if line.starts_with(short) { return line[5..].clone() }
+    }
+    "Unknown"
+}

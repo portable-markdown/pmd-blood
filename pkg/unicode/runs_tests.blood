@@ -1,0 +1,29 @@
+namespace pmd.unicode
+
+/// The values of a table, in the order of its lines, which must be well made.
+priv fn check_runs(runs: str, width: u64) -> Vec<str> {
+    assert runs.len() % width == 0
+    let values: Vec<str> = []
+    let last: u64 = 0
+    for line in std.text.lines(runs) {
+        assert line.len() + 1 == width && line.byte(6) == ' '
+        let first = std.num.parse_u64_radix(line[..6], 16) ?? 0
+        let value = line[7..].clone()
+        let count = values.len()
+        // The table covers all characters, and no line repeats the value of
+        // the one before it.
+        assert if count == 0 { first == 0 } else { first > last && value != values[count - 1] }
+        last = first
+        values.push(value)
+    }
+    assert last <= 0x10ffff
+    values
+}
+
+test "a value is found by the first character of its run" {
+    let runs = "000000 a\n000041 b\n00005B c\n10FFFF d\n"
+    let cases: Vec<(u32, u8)> = [
+        (0, 'a'), (0x40, 'a'), (0x41, 'b'), (0x5a, 'b'), (0x5b, 'c'), (0x10fffe, 'c'), (0x10ffff, 'd'),
+    ]
+    for (ch, value) in cases { assert runs.byte(value_at(runs, 9, ch)) == value }
+}
