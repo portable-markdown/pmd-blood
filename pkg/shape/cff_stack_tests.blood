@@ -48,6 +48,17 @@ test "a stack has room for 513 numbers" {
     assert stack.len == 513
 }
 
+test "numbers are added up" {
+    let stack = stack_with([10, -3, 5])
+    add_up_cff_numbers(mut stack)
+    let sums: Vec<i32> = [10 * FIXED_ONE, 7 * FIXED_ONE, 12 * FIXED_ONE]
+    assert [cff_fixed_at(stack, i) for i in 0u64..3] == sums
+    // A single number stays as it is.
+    let single = stack_with([10])
+    add_up_cff_numbers(mut single)
+    assert cff_whole_at(single, 0) == .Some(10)
+}
+
 test "the two numbers on top change places" {
     let stack = stack_with([1, 2, 3])
     swap_cff_numbers(mut stack).get()?

@@ -24,6 +24,7 @@ priv fn made_dict(text: str) -> Vec<u8> {
 priv fn made_dict_operator(name: str) -> u32 {
     match name {
         "FontBBox" => 5
+        "BlueValues" => 6
         "charset" => 15
         "CharStrings" => 17
         "Private" => 18
@@ -35,6 +36,7 @@ priv fn made_dict_operator(name: str) -> u32 {
         "UnderlinePosition" => 0x0c03
         "UnderlineThickness" => 0x0c04
         "FontMatrix" => 0x0c07
+        "BlueScale" => 0x0c09
         "ROS" => 0x0c1e
         "FDArray" => 0x0c24
         "FDSelect" => 0x0c25
@@ -126,12 +128,22 @@ test "what makes no sense breaks an entry" {
 
 test "an operator without numbers takes those from before" {
     assert entries_of("300 CharStrings charset") == [.Programs(300), .Charset(300)]
+    // Two of these numbers are added up then, and are no whole ones any more.
+    let reach = DictEntry.Reach(300 * FIXED_ONE, 0)
+    assert entries_of("100 200 BlueValues FontBBox") == [.Other, reach]
+    assert entries_of("100 200 BlueValues charset") == [.Other, .Broken]
+    // This one has more digits than others, and is the largest one from 33 on.
+    let small = DictEntry.UnderlinePosition(2621)
+    assert entries_of("0.04 BlueScale UnderlinePosition") == [.Other, small]
+    assert entries_of("0.04 unknown BlueScale UnderlinePosition") == [.Other, small]
+    let large = DictEntry.UnderlinePosition(std.i32.MAX)
+    assert entries_of("33.5 BlueScale UnderlinePosition") == [.Other, large]
 }
 
 /// What a decimal number is in 65536ths.
 priv fn decimal_bits(text: str) -> i32 fails { std.NotFound } {
     let at: u64 = 0
-    decimal_value(read_decimal(decimal_bytes(text), mut at).get()?)
+    decimal_value(read_decimal(decimal_bytes(text), mut at).get()?, false)
 }
 
 test "a decimal number counts 65536ths" {

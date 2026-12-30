@@ -38,6 +38,8 @@ priv struct DictReader {
     /// Where the last entry ended whose operator is known.
     start: u64 = 0
     stack: CffStack
+    /// The number on top of the stack, if it was written out in decimal.
+    decimal: Option<Decimal> = .None
 }
 
 /// The next entry of `dict`, or `None` at its end.
@@ -46,10 +48,7 @@ priv fn next_dict_entry(dict: [u8], mut reader: DictReader) -> Option<DictEntry>
         let first = dict[reader.at]
         reader.at += 1
         if first >= 28 && first != 31 && first != 255 {
-            let .Some(number) = dict_number(dict, mut reader.at, first) else {
-                return .Some(.Broken)
-            }
-            if push_cff_number(mut reader.stack, number).is_none() { return .Some(.Broken) }
+            if read_dict_number(dict, first, mut reader).is_none() { return .Some(.Broken) }
             continue
         }
         let operator = first.to_u64()
@@ -67,6 +66,7 @@ priv fn next_dict_entry(dict: [u8], mut reader: DictReader) -> Option<DictEntry>
             // `FontMatrix`: its numbers are so small that they are read again,
             // each with its own power of ten.
             reader.stack.len = 0
+            reader.decimal = .None
             if scaled_matrix(dict, reader.start) is .Some(matrix) {
                 return .Some(.Matrix(matrix))
             }
@@ -74,19 +74,32 @@ priv fn next_dict_entry(dict: [u8], mut reader: DictReader) -> Option<DictEntry>
         }
         // Only a font with variations can have these two.
         if operator == 22 || operator == 23 { return .Some(.Broken) }
+        if operator == 0x0c09 && reader.decimal is .Some(decimal) {
+            // `BlueScale` is small too. No entry here needs it, but one without
+            // numbers finds it on the stack.
+            pop_cff_fixed(mut reader.stack)
+            push_cff_fixed(mut reader.stack, decimal_value(decimal, true))?
+        }
         let entry = dict_entry(operator, mut reader.stack) ?? .Broken
         reader.stack.len = 0
+        reader.decimal = .None
         reader.start = reader.at
         return .Some(entry)
     }
     .None
 }
 
-/// Reads the rest of the number that starts with the byte `first`. Moves `at`
-/// behind it.
-priv fn dict_number(dict: [u8], mut at: u64, first: u8) -> Option<CffNumber> {
-    if first != 30 { return .Some(CffNumber { bits: read_whole_number(dict, mut at, first)? }) }
-    .Some(CffNumber { bits: decimal_value(read_decimal(dict, mut at)?), is_fixed: true })
+/// Reads the rest of the number that starts with the byte `first`, and puts it
+/// on the stack.
+priv fn read_dict_number(dict: [u8], first: u8, mut reader: DictReader) -> Option<()> {
+    if first == 30 {
+        let decimal = read_decimal(dict, mut reader.at)?
+        reader.decimal = .Some(decimal)
+        return push_cff_fixed(mut reader.stack, decimal_value(decimal, false))
+    }
+    reader.decimal = .None
+    let bits = read_whole_number(dict, mut reader.at, first)?
+    push_cff_number(mut reader.stack, CffNumber { bits })
 }
 
 priv fn is_dict_operator(operator: u64) -> bool {
@@ -101,6 +114,11 @@ priv fn dict_entry(operator: u64, mut stack: CffStack) -> Option<DictEntry> {
     match operator {
         // `FontBBox`
         5 => .Some(.Reach(cff_fixed_at(stack, 1), cff_fixed_at(stack, 3)))
+        // The operators whose numbers count from the one before.
+        6 | 7 | 8 | 9 | 0x0c0c | 0x0c0d => {
+            add_up_cff_numbers(mut stack)
+            .Some(.Other)
+        }
         // `Charset`
         15 => .Some(.Charset(pop_cff_whole(mut stack)?.to_u64()))
         // `CharStrings`
@@ -264,13 +282,16 @@ priv fn read_decimal(dict: [u8], mut at: u64) -> Option<Decimal> {
     .None
 }
 
-/// A decimal number in 65536ths.
-priv fn decimal_value(number: Decimal) -> i32 {
+/// A decimal number in 65536ths. A small one keeps more of its digits, but may
+/// not be larger than 32.
+priv fn decimal_value(number: Decimal, is_small: bool) -> i32 {
     if number.limit is .Some(limit) { return limit }
     let digits = number.digits
     if digits == 0 { return 0 }
-    let whole_len = number.whole_len + number.power
-    let fraction_len = number.fraction_len - number.power
+    // A thousand of a small number are worked out first.
+    let power = number.power + if is_small { 3 } else { 0 }
+    let whole_len = number.whole_len + power
+    let fraction_len = number.fraction_len - power
     if whole_len > 5 { return std.i32.MAX }
     if whole_len < -5 { return 0 }
     if whole_len < 0 {
@@ -291,6 +312,7 @@ priv fn decimal_value(number: Decimal) -> i32 {
         if digits > LARGEST_WHOLE { return std.i32.MAX }
         size = digits << 16
     }
+    if is_small { size = fixed_div(size, 1000 * FIXED_ONE) }
     if number.is_negative { size.wrapping_neg() } else { size }
 }
 

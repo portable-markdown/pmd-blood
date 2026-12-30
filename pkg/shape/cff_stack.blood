@@ -71,6 +71,16 @@ priv fn pop_cff_whole(mut stack: CffStack) -> Option<i32> {
     cff_whole_at(stack, stack.len)
 }
 
+/// Adds to each number those below it.
+priv fn add_up_cff_numbers(mut stack: CffStack) {
+    if stack.len < 2 { return }
+    let sum: i32 = 0
+    for i in 0..stack.len {
+        sum = sum.wrapping_add(cff_fixed_at(stack, i))
+        stack.numbers[i] = CffNumber { bits: sum, is_fixed: true }
+    }
+}
+
 /// Swaps the two numbers on top, or gives `None` if there are fewer.
 priv fn swap_cff_numbers(mut stack: CffStack) -> Option<()> {
     if stack.len < 2 { return .None }
