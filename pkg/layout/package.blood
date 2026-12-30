@@ -1,0 +1,10 @@
+Package {
+    name: "pmd.layout"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "pmd" }
+    ]
+    test_deps: []
+    caps: []
+    test_caps: []
+}

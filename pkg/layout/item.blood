@@ -1,0 +1,140 @@
+/// The layout engine of Portable Markdown.
+///
+/// This follows `LAYOUT.md` for left-to-right text: every block and inline
+/// construct of the body, embedded fonts and images, form fields, the places
+/// of comments, pagination, page labels, page references and page margin
+/// boxes. Right-to-left text reports `not-implemented`.
+///
+/// A length is an `i64` in units: thousandths of a point.
+namespace pmd.layout
+
+/// One glyph of a run. `x` and `y` are offsets from the run's origin on the
+/// baseline, with `y` pointing up.
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub id: u32
+    pub x: i64
+    pub y: i64
+    /// Where the text this glyph stands for starts in its run's text, in
+    /// bytes. The glyphs of one ligature or one accented letter share it.
+    pub cluster: u32
+}
+
+/// Text in one face, size and colour, on one line.
+@derive(Eq, Show)
+pub struct TextRun {
+    /// Left end of the run.
+    pub x: i64
+    pub baseline: i64
+    /// Index into the document's faces.
+    pub face: u64
+    pub size: i64
+    pub color: pmd.Rgb
+    /// The font features the text is shaped with, in the order they apply.
+    pub features: Vec<pmd.Feature>
+    pub text: str
+    pub glyphs: Vec<Glyph>
+}
+
+/// The part of the body that something on a page is of. A line is a line of
+/// the body, counted from 1 as the `at` of a comment counts.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    /// No part of the body: what layout adds to a page, such as a margin
+    /// box or a header row that is painted again.
+    None
+    /// The block of text that starts on this line: a heading, a paragraph,
+    /// a code block or a caption.
+    Text(u64)
+    /// A cell of the table row on this line. The cells of a row are counted
+    /// from zero.
+    Cell { line: u64, cell: u64 }
+    /// The marker of the list item that starts on this line.
+    Marker(u64)
+}
+
+/// Something painted on a page. Positions are measured from the page's top
+/// left corner.
+@derive(Eq, Show)
+pub enum Item {
+    Rect { x: i64, y: i64, width: i64, height: i64, color: pmd.Rgb }
+    Text(TextRun)
+    /// An image, stretched to fill the rectangle. `image` is an index into
+    /// the images of the [[pmd.layout.Layout]].
+    Image { x: i64, y: i64, width: i64, height: i64, image: u64 }
+    /// The place of the element with this id. Nothing is painted for it.
+    Anchor { x: i64, y: i64, id: str }
+    /// Where a comment applies: the top corner of the block it is about, with
+    /// no width or height, or the part of its quoted passage on one line.
+    /// `comment` counts the comments of the comments section from zero.
+    Comment { x: i64, y: i64, width: i64, height: i64, comment: u64 }
+    /// The box of a form field. What the box shows is in the items after it.
+    Field(FieldBox)
+    /// Where a heading starts: its top corner. `heading` counts the headings
+    /// of the body from zero.
+    Heading { x: i64, y: i64, heading: u64 }
+    /// The part of a link on one line. `target` is what the link leads to:
+    /// `#` and an id of the body, or a URL.
+    Link { x: i64, y: i64, width: i64, height: i64, target: str }
+    /// The part of the body that the text, images, fields and links after
+    /// it are of, up to the next such item or the end of the page. A page
+    /// starts with what is of no part.
+    Part(Part)
+    /// The language that an inline element gives the text and images after
+    /// it, up to the next such item or the end of the page. With none, they
+    /// are in the language of their block, as they are when a page starts.
+    Lang(Option<str>)
+}
+
+/// The box of a form field.
+@derive(Eq, Show)
+pub struct FieldBox {
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+    pub name: str
+    /// For a choice, the value it stands for.
+    pub value: Option<str>
+    /// The font of the field: how text that is typed into it looks. The face
+    /// is the first of the field's style.
+    pub face: u64
+    pub size: i64
+    pub color: pmd.Rgb
+    pub features: Vec<pmd.Feature>
+}
+
+/// Why something was not laid out, where the line is not known.
+@derive(Eq, Show)
+priv struct Problem {
+    code: str
+    message: str
+}
+
+/// The item, moved right and down.
+@overflow(wrap)
+priv fn moved_item(move item: Item, right: i64, down: i64) -> Item {
+    match move item {
+        .Rect { x, y, width, height, color } => .Rect { x: x + right, y: y + down, width, height, color }
+        .Text(run) => .Text(TextRun { x: run.x + right, baseline: run.baseline + down, ..run })
+        .Image { x, y, width, height, image } => .Image { x: x + right, y: y + down, width, height, image }
+        .Anchor { x, y, id } => .Anchor { x: x + right, y: y + down, id }
+        .Comment { x, y, width, height, comment } => {
+            .Comment { x: x + right, y: y + down, width, height, comment }
+        }
+        .Field(box) => .Field(FieldBox { x: box.x + right, y: box.y + down, ..box })
+        .Heading { x, y, heading } => .Heading { x: x + right, y: y + down, heading }
+        .Link { x, y, width, height, target } => .Link { x: x + right, y: y + down, width, height, target }
+        .Part(part) => .Part(part)
+        .Lang(tag) => .Lang(move tag)
+    }
+}
+
+/// A colour as six hexadecimal digits.
+priv fn hex_color(color: pmd.Rgb) -> str {
+    let out = std.text.Builder.with_capacity(6)
+    out.push_hex(color.r.to_u64(), 2, .Lower)
+    out.push_hex(color.g.to_u64(), 2, .Lower)
+    out.push_hex(color.b.to_u64(), 2, .Lower)
+    out.finish()
+}

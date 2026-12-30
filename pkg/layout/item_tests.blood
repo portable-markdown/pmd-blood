@@ -1,0 +1,15 @@
+namespace pmd.layout
+
+test "an item moves by any length" {
+    let color = pmd.Rgb { r: 0, g: 0, b: 0 }
+    let last = std.i64.MAX
+    let moved = moved_item(.Rect { x: last, y: 5, width: 1, height: 2, color }, 1, -7)
+    assert moved == .Rect { x: std.i64.MIN, y: -2, width: 1, height: 2, color }
+    let glyphs: Vec<Glyph> = [Glyph { id: 1, x: 3, y: 4, cluster: 0 }]
+    let run = TextRun { x: -last, baseline: last, face: 0, size: 1, color, features: [], text: "a", glyphs }
+    let further = run.clone()
+    further.x = last
+    further.baseline = -last
+    // What is in the run is placed from where the run is.
+    assert moved_item(.Text(run), -2, 2) == .Text(further)
+}
