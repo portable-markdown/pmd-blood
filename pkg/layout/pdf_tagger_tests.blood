@@ -1,0 +1,68 @@
+namespace pmd.layout
+
+test "a link goes to a place of the file or opens a url" {
+    assert link_action("#total") == .Some("/Dest (total)")
+    assert link_action("#caf\u{e9}") == .Some("/Dest <FEFF00630061006600E9>")
+    let url = "/A << /S /URI /URI (https://example.org/a%20\\(b\\)?q=caf%C3%A9) >>"
+    assert link_action("https://example.org/a (b)?q=caf\u{e9}") == .Some(url)
+    assert link_action("asset:chart") == .None
+}
+
+/// A tagger at the start of a page, whose tree has two paragraphs: the
+/// elements 1 and 2.
+priv fn tagger_of_two() -> Tagger {
+    let tree = TagTree {
+        elems: []
+        before: 0
+        texts: Map.new()
+        cells: Map.new()
+        markers: Map.new()
+    }
+    for tag in ["Document", "P", "P"] { add_tag(mut tree, TAG_ROOT, tag) }
+    let tagger = Tagger { tree, on: true, pages: 1, notes: std.BTreeMap.new() }
+    start_tagged_page(mut tagger)
+    tagger
+}
+
+priv fn word_at(x: i64, baseline: i64) -> TextRun {
+    TextRun { x, baseline, ..run_of("a", [(5, 0)]) }
+}
+
+test "a comment starts at the first word in one of its places" {
+    let tagger = tagger_of_two()
+    let content = new_content(100_000)
+    tagger.leaf = .Some(1)
+    // One comment has a passage on two lines. The other is on a block, whose
+    // place has no width.
+    await_comment(mut tagger, 3, PageBox { x: 100, y: 0, width: 50, height: 20 })
+    await_comment(mut tagger, 3, PageBox { x: 0, y: 20, width: 50, height: 20 })
+    await_comment(mut tagger, 1, PageBox { x: 0, y: 0, width: 0, height: 0 })
+    start_comments(mut tagger, word_at(10, 10), mut content)
+    assert tagger.notes.keys_cloned() == [1]
+    start_comments(mut tagger, word_at(60, 30), mut content)
+    assert tagger.notes.keys_cloned() == [1]
+    tagger.leaf = .Some(2)
+    start_comments(mut tagger, word_at(10, 30), mut content)
+    assert tagger.notes.keys_cloned() == [1, 3]
+    // Each is in the paragraph of its word, and starts once.
+    let parents: Vec<u64> = [tagger.tree.elems[elem].parent for (_, elem) in tagger.notes.entries_cloned()]
+    assert parents == [1, 2]
+    await_comment(mut tagger, 3, PageBox { x: 0, y: 40, width: 50, height: 20 })
+    assert tagger.waiting.is_empty()
+}
+
+test "a word is in the first link around it of its part of the body" {
+    let tagger = tagger_of_two()
+    let place = PageBox { x: 0, y: 0, width: 100, height: 20 }
+    tagger.leaf = .Some(1)
+    tag_link(mut tagger, place, "#a", 7, "")
+    tag_link(mut tagger, place, "#b", 8, "")
+    tagger.leaf = .Some(2)
+    tag_link(mut tagger, place, "#c", 9, "")
+    assert word_tag(mut tagger, word_at(10, 10)) == tagger.links[2].elem
+    tagger.leaf = .Some(1)
+    assert word_tag(mut tagger, word_at(10, 10)) == tagger.links[0].elem
+    assert word_tag(mut tagger, word_at(100, 10)) == .Some(1)
+    let words: Vec<str> = [link.text.clone() for link in tagger.links]
+    assert words == ["a", "", "a"]
+}

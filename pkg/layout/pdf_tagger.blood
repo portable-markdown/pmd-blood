@@ -1,0 +1,325 @@
+/// What each piece of a page of a PDF file is of: the pieces are put under the
+/// elements of the document's tree, and so are the links, the form fields
+/// and the notes of the pages.
+namespace pmd.layout
+
+/// The marked content that is open in the content of a page.
+@derive(Copy, Eq)
+priv enum OpenContent {
+    Nothing
+    /// What says nothing: backgrounds, borders, and the text of the margins.
+    Decoration
+    Elem(u64)
+}
+
+/// The part of a link on a page, until the page is written.
+priv struct LinkBox {
+    place: PageBox
+    target: str
+    /// The element of the link, if it is in a part of the body.
+    elem: Option<u64>
+    object: u64
+    /// Its object, up to the entries that come from its words.
+    body: str
+    /// The words of the link, with a space between them.
+    text: str
+}
+
+/// The link that the last part of a link was put under.
+priv struct LastLink { leaf: u64, elem: u64, target: str }
+
+/// An element that states the language of the words in it, and the element
+/// that holds it.
+priv struct LangSpan { owner: u64, lang: str, elem: u64 }
+
+/// Puts what the pages paint under the elements of the document's tree.
+priv struct Tagger {
+    tree: TagTree
+    /// Whether the pages say which parts of the body their content is of.
+    /// If they do not, nothing is put in the tree and it is not written.
+    on: bool
+    /// How many pages there are.
+    pages: u64
+    /// The element of the part of the body in force.
+    leaf: Option<u64> = .None
+    open: OpenContent = .Nothing
+    /// The element of each piece of marked content, page by page.
+    marked: Vec<Vec<u64>> = []
+    /// The element of each object that the tree holds, in the order of
+    /// the numbers they say they have, which come after the pages'.
+    held: Vec<u64> = []
+    /// The links of the page so far, and which of them each part of the body
+    /// has.
+    links: Vec<LinkBox> = []
+    links_of: Map<Option<u64>, Vec<u64>> = Map.new()
+    last: Option<LastLink> = .None
+    /// Whether a word was put under the last link since its last part
+    /// started, and whether a word that is not in it came after that.
+    words: bool = false
+    left: bool = false
+    /// The language that an inline element gives the words in force.
+    lang: Option<str> = .None
+    /// The element of the last word, if it is one that states the word's
+    /// language.
+    span: Option<LangSpan> = .None
+    /// The element of each comment that has its notes in the tree.
+    notes: std.BTreeMap<u64, u64>
+    /// The places that the page has shown so far of each comment that is not
+    /// in the tree yet.
+    waiting: std.BTreeMap<u64, Vec<PageBox>> = std.BTreeMap.new()
+}
+
+/// Starts a page, which starts with what is no part of the body.
+priv fn start_tagged_page(mut tagger: Tagger) {
+    tagger.marked.push([])
+    tagger.leaf = .None
+    tagger.lang = .None
+    tagger.waiting.clear()
+}
+
+/// The page being written, counted from zero.
+priv fn tagged_page(tagger: Tagger) -> u64 { tagger.marked.len() - 1 }
+
+/// Opens the marked content that what is painted next belongs to: that
+/// of an element, or with none what says nothing.
+priv fn enter_content(mut tagger: Tagger, mut content: PdfContent, owner: Option<u64>) {
+    let wanted: OpenContent = if owner is .Some(elem) { .Elem(elem) } else { .Decoration }
+    if tagger.open == wanted || !tagger.on { return }
+    leave_content(mut tagger, mut content)
+    if owner is .Some(elem) {
+        let page = tagged_page(tagger)
+        let mark = tagger.marked[page].len()
+        tagger.marked[page].push(elem)
+        tag_mark(mut tagger.tree, elem, page, mark)
+        content.out.push_str("/${tagger.tree.elems[elem].tag} << /MCID $mark >> BDC\n")
+    } else {
+        content.out.push_str("/Artifact BMC\n")
+    }
+    tagger.open = wanted
+}
+
+priv fn leave_content(mut tagger: Tagger, mut content: PdfContent) {
+    if tagger.open == .Nothing { return }
+    set_in_text(mut content, false)
+    content.out.push_str("EMC\n")
+    tagger.open = .Nothing
+}
+
+/// What the next object that the tree holds says of its place there.
+priv fn next_key(tagger: Tagger) -> str {
+    if !tagger.on { return "" }
+    " /StructParent ${tagger.pages + tagger.held.len()}"
+}
+
+/// Takes up a place that the page shows of a comment, if the comment has not
+/// started before.
+priv fn await_comment(mut tagger: Tagger, comment: u64, place: PageBox) {
+    if tagger.notes.contains(comment) { return }
+    let places = tagger.waiting.remove(comment) ?? []
+    places.push(place)
+    tagger.waiting.insert(comment, places)
+}
+
+/// Gives the comments that start at a word their place in the tree,
+/// before the word. A comment on a passage starts at the first word in
+/// one of its boxes, and a comment on a block at the first word after
+/// its place.
+priv fn start_comments(mut tagger: Tagger, run: TextRun, mut content: PdfContent) {
+    if tagger.waiting.is_empty() { return }
+    let .Some(leaf) = tagger.leaf else { return }
+    for number in tagger.waiting.keys_cloned() {
+        let .Some(places) = tagger.waiting.get_view(number) else { continue }
+        if !places.any({ place => starts_at(place, run) }) { continue }
+        // The word starts content of its own, after the comment.
+        leave_content(mut tagger, mut content)
+        let elem = tag_child(mut tagger.tree, leaf, "Annot", "")
+        hold_tag(mut tagger.tree, elem)
+        tagger.notes.insert(number, elem)
+        tagger.waiting.remove(number)
+        tagger.span = .None
+    }
+}
+
+/// Whether a comment with this place starts at a word, if it has not started
+/// before it. The place of a block has no width.
+@overflow(wrap)
+priv fn starts_at(place: PageBox, run: TextRun) -> bool {
+    if place.width == 0 { return true }
+    let reach: i64 = 0
+    if !run.glyphs.is_empty() { reach = run.glyphs[run.glyphs.len() - 1].x }
+    let over = run.x < place.x + place.width && run.x + reach >= place.x
+    over && is_beside(place, run)
+}
+
+/// Whether the baseline of a word goes through a box, or through what is
+/// left and right of it.
+@overflow(wrap)
+priv fn is_beside(place: PageBox, run: TextRun) -> bool {
+    place.y <= run.baseline && run.baseline <= place.y + place.height
+}
+
+/// Puts a note of a page in the tree: where its comment starts, or
+/// after everything of the body if the comment starts at no word.
+priv fn tag_note(mut tagger: Tagger, comment: u64, page: u64, note: u64) {
+    if !tagger.on { return }
+    let elem = TAG_ROOT
+    if tagger.notes.get_cloned(comment) is .Some(known) {
+        elem = known
+    } else {
+        elem = tag_child(mut tagger.tree, TAG_ROOT, "Annot", "")
+        hold_tag(mut tagger.tree, elem)
+        tagger.notes.insert(comment, elem)
+    }
+    tag_object(mut tagger.tree, elem, page, note)
+    tagger.held.push(elem)
+}
+
+/// A reply is in the tree with the comment it answers.
+priv fn tag_reply(mut tagger: Tagger, comment: u64, answered: u64) {
+    if tagger.notes.get_cloned(answered) is .Some(elem) { tagger.notes.insert(comment, elem) }
+}
+
+/// Puts an object of the page being written under an element, and
+/// gives the number by which the object says so.
+priv fn hold_object(mut tagger: Tagger, elem: u64, object: u64) -> u64 {
+    let page = tagged_page(tagger)
+    hold_tag(mut tagger.tree, elem)
+    tag_object(mut tagger.tree, elem, page, object)
+    tagger.held.push(elem)
+    tagger.pages + tagger.held.len() - 1
+}
+
+/// The element a word goes under: that of the link it is in, or that
+/// of its part of the body. If an inline element states the language of
+/// the word, the word goes under an element there that says so, with
+/// the words before it that are in the same.
+priv fn word_tag(mut tagger: Tagger, run: TextRun) -> Option<u64> {
+    let .Some(owner) = word_owner(mut tagger, run) else {
+        tagger.span = .None
+        return .None
+    }
+    let .Some(lang) = tagger.lang.clone() else {
+        tagger.span = .None
+        return .Some(owner)
+    }
+    if tagger.span is .Some(span) && span.owner == owner && span.lang == lang {
+        return .Some(span.elem)
+    }
+    let elem = tag_child(mut tagger.tree, owner, "Span", " /Lang ${text_string(lang)}")
+    hold_tag(mut tagger.tree, elem)
+    tagger.span = .Some(LangSpan { owner, lang, elem })
+    .Some(elem)
+}
+
+/// The element of the link a word is in, or of its part of the body.
+priv fn word_owner(mut tagger: Tagger, run: TextRun) -> Option<u64> {
+    let leaf = tagger.leaf
+    let around: Option<u64> = .None
+    if tagger.links_of.get_view(leaf) is .Some(links) {
+        around = links.find({ at => is_inside(tagger.links[at].place, run) })
+    }
+    let .Some(at) = around else {
+        tagger.left = true
+        return leaf
+    }
+    if !tagger.links[at].text.is_empty() { tagger.links[at].text.push(" ") }
+    tagger.links[at].text.push(run.text)
+    let elem = tagger.links[at].elem?
+    // The link comes where its first word does among the words around it.
+    hold_tag(mut tagger.tree, elem)
+    let same = tagger.last is .Some(last) && last.elem == elem
+    if same { tagger.words = true }
+    tagger.left = !same
+    .Some(elem)
+}
+
+/// Whether a word starts in a box.
+@overflow(wrap)
+priv fn is_inside(place: PageBox, run: TextRun) -> bool {
+    place.x <= run.x && run.x < place.x + place.width && is_beside(place, run)
+}
+
+/// Puts an image in the tree. An image that says something is a figure.
+/// One that says nothing is there to be looked at only.
+priv fn tag_figure(mut tagger: Tagger, place: PageBox, page_height: i64) -> Option<u64> {
+    let leaf = tagger.leaf?
+    let said = next_said(mut tagger.tree, leaf)?
+    if without_space(said).is_empty() { return .None }
+    // What the image says is in the language of the text around it.
+    let entries = ""
+    if tagger.lang is .Some(lang) { entries = " /Lang ${text_string(lang)}" }
+    entries.push(" /Alt ${text_string(said)}")
+    entries.push(" /A << /O /Layout /BBox ${page_rect(place, page_height)} >>")
+    let figure = tag_child(mut tagger.tree, leaf, "Figure", entries)
+    hold_tag(mut tagger.tree, figure)
+    tagger.span = .None
+    .Some(figure)
+}
+
+/// Takes up the part of a link on one line. A link that goes on from
+/// the line before is one element with both parts.
+priv fn tag_link(mut tagger: Tagger, place: PageBox, target: str, object: u64, body: str) {
+    let own: Option<u64> = .None
+    if tagger.leaf is .Some(leaf) {
+        let goes_on = tagger.words && !tagger.left
+        if goes_on && tagger.last is .Some(last) && last.leaf == leaf && last.target == target {
+            own = .Some(last.elem)
+        }
+        let elem = own ?? tag_child(mut tagger.tree, leaf, "Link", "")
+        own = .Some(elem)
+        tagger.last = .Some(LastLink { leaf, elem, target: target.clone() })
+        tagger.words = false
+        tagger.left = false
+    }
+    tagger.links_of.push_entry(tagger.leaf, tagger.links.len())
+    tagger.links.push(LinkBox {
+        place
+        target: target.clone()
+        elem: own
+        object
+        body: body.clone()
+        text: ""
+    })
+}
+
+/// Ends the content of a page and writes its links, which say what
+/// their words say.
+priv fn end_tagged_page(mut tagger: Tagger, mut content: PdfContent, mut objects: PdfObjects) {
+    leave_content(mut tagger, mut content)
+    let links = std.mem.take(mut tagger.links)
+    tagger.links_of.clear()
+    for link in links {
+        let said = text_string(link.text)
+        if link.text.is_empty() {
+            // The link says where it leads: an id, or a URL.
+            let from: u64 = 0
+            while from < link.target.len() && link.target.byte(from) == '#' { from += 1 }
+            said = text_string(link.target[from..])
+        }
+        let body = "${link.body} /Contents $said"
+        if link.elem is .Some(elem) {
+            body.push(" /StructParent ${hold_object(mut tagger, elem, link.object)}")
+        }
+        body.push(" >>")
+        pdf_set(mut objects, link.object, body)
+    }
+}
+
+/// What a link does in a PDF: it goes to a place of the file that has a
+/// name, or it opens a URL. A link to an asset does nothing.
+priv fn link_action(target: str) -> Option<str> {
+    if target.starts_with("#") { return .Some("/Dest ${text_string(target[1..])}") }
+    if target.starts_with("asset:") { return .None }
+    // A URL is written in ASCII, with any other byte as its number.
+    let url = std.text.Builder.with_capacity(target.len())
+    for byte in std.bytes.of_str(target) {
+        if byte is '(' | ')' | '\\' { url.push_byte('\\') }
+        if byte > 0x20 && byte < 0x7f {
+            url.push_byte(byte)
+        } else {
+            url.push_byte('%')
+            url.push_hex(byte.to_u64(), 2, .Upper)
+        }
+    }
+    .Some("/A << /S /URI /URI (${url.finish()}) >>")
+}
