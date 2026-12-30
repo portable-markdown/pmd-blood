@@ -62,3 +62,62 @@ test "a quote is found in the body and not in text that layout made" {
     assert quoted_range(mut para, "page 8") == .None
     assert quoted_range(mut para, "") == .None
 }
+
+/// Segments of these widths, with a space of width 10 after each.
+priv fn test_words(widths: [i64]) -> Vec<Segment> {
+    [
+        Segment {
+            end: 0, gap_at: 0, from: 0, to: 0
+            width, spaces: 1, space_width: 10, space_span: 0
+            forced: false, hyphen: .None
+        }
+        for width in widths
+    ]
+}
+
+test "a line ends before the word that does not fit" {
+    // The space that ends a line takes no room on it.
+    assert break_lines(test_words([30, 30, 30]), 70, 0) == [
+        TextLine { from: 0, to: 2, natural: 70, forced: false, hyphen: false }
+        TextLine { from: 2, to: 3, natural: 30, forced: true, hyphen: false }
+    ]
+    // The indent is on the first line only.
+    assert break_lines(test_words([30, 30, 30]), 70, 1) == [
+        TextLine { from: 0, to: 1, natural: 30, forced: false, hyphen: false }
+        TextLine { from: 1, to: 3, natural: 70, forced: true, hyphen: false }
+    ]
+    // A word that is wider than the line has a line of its own.
+    assert break_lines(test_words([30, 90, 30]), 70, 0) == [
+        TextLine { from: 0, to: 1, natural: 30, forced: false, hyphen: false }
+        TextLine { from: 1, to: 2, natural: 90, forced: false, hyphen: false }
+        TextLine { from: 2, to: 3, natural: 30, forced: true, hyphen: false }
+    ]
+    let words = test_words([30, 30])
+    words[0].forced = true
+    assert break_lines(words, 70, 0) == [
+        TextLine { from: 0, to: 1, natural: 30, forced: true, hyphen: false }
+        TextLine { from: 1, to: 2, natural: 30, forced: true, hyphen: false }
+    ]
+    assert break_lines([], 70, 0) == []
+}
+
+test "a word is cut at a soft hyphen only if the hyphen fits" {
+    // One word in three parts: a hyphen of width 5 may follow the first two.
+    let parts = test_words([30, 30, 30])
+    for i in 0u64..2 {
+        parts[i].spaces = 0
+        parts[i].space_width = 0
+        let nowhere = TextRange { start: 0, end: 0 }
+        parts[i].hyphen = .Some(TextUnit { span: 0, text: nowhere, content: .Glyphs(0), width: 5 })
+    }
+    // The hyphen is shown where a line ends at it, and nowhere else.
+    assert break_lines(parts, 65, 0) == [
+        TextLine { from: 0, to: 2, natural: 65, forced: false, hyphen: true }
+        TextLine { from: 2, to: 3, natural: 30, forced: true, hyphen: false }
+    ]
+    assert break_lines(parts, 64, 0) == [
+        TextLine { from: 0, to: 1, natural: 35, forced: false, hyphen: true }
+        TextLine { from: 1, to: 3, natural: 60, forced: true, hyphen: false }
+    ]
+    assert break_lines(parts, 90, 0) == [TextLine { from: 0, to: 3, natural: 90, forced: true, hyphen: false }]
+}

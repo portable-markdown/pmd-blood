@@ -716,3 +716,515 @@ priv fn shown_text(para: Para, range: TextRange) -> str {
     shown.push_str(text[from..])
     shown.finish()
 }
+
+/// One line: which segments it holds and how wide they are without hanging
+/// spaces.
+@derive(Copy, Eq, Show)
+priv struct TextLine {
+    from: u64
+    to: u64
+    natural: i64
+    /// The line ends at a forced break or at the end of the block.
+    forced: bool
+    /// The line ends at a soft hyphen.
+    hyphen: bool
+}
+
+/// A width no line reaches, for laying text out on one line.
+priv const UNBOUNDED: i64 = i64.MAX / 4
+
+/// First-fit line breaking, section 6.6.
+@overflow(wrap)
+priv fn break_lines(segments: [Segment], width: i64, indent: i64) -> Vec<TextLine> {
+    let lines: Vec<TextLine> = []
+    let first: u64 = 0
+    // Width of the line so far, including the spaces after its last segment.
+    let used: i64 = 0
+    for i in 0..segments.len() {
+        let segment = segments[i]
+        let available = if lines.is_empty() { width - indent } else { width }
+        let needed = segment.width + hyphen_width(segment)
+        if i > first && used + needed > available {
+            lines.push(text_line(segments, first, i, false))
+            first = i
+            used = 0
+        }
+        used += segment.width + segment.space_width
+        if segment.forced {
+            lines.push(text_line(segments, first, i + 1, true))
+            first = i + 1
+            used = 0
+        }
+    }
+    if first < segments.len() { lines.push(text_line(segments, first, segments.len(), true)) }
+    lines
+}
+
+/// The line of the segments from `from` to `to`, of which there is at least one.
+@overflow(wrap)
+priv fn text_line(segments: [Segment], from: u64, to: u64, forced: bool) -> TextLine {
+    let last = segments[to - 1]
+    let hyphen = !forced && last.hyphen.is_some()
+    let natural = spaced_width(segments[from..to]) - last.space_width
+    if hyphen { natural += hyphen_width(last) }
+    TextLine { from, to, natural, forced, hyphen }
+}
+
+/// The width of segments with the spaces after each.
+@overflow(wrap)
+priv fn spaced_width(segments: [Segment]) -> i64 {
+    let width: i64 = 0
+    for segment in segments { width += segment.width + segment.space_width }
+    width
+}
+
+/// The width of the hyphen that a segment may end with.
+priv fn hyphen_width(segment: Segment) -> i64 {
+    if segment.hyphen is .Some(unit) { unit.width } else { 0 }
+}
+
+/// One line of a laid-out block. Its items are placed horizontally on the
+/// page, and vertically from the top of the line.
+priv struct LineBox { height: i64, baseline: i64, items: Vec<Item> }
+
+priv struct TextBlock {
+    lines: Vec<LineBox>
+    /// Some line is wider than the block.
+    overfull: bool
+}
+
+/// Where a line of `style`'s text has its baseline, measured from the top of
+/// the line. Section 6.8: it comes from the block's primary face.
+@overflow(wrap)
+priv fn text_baseline(style: pmd.style.Style, fonts: Fonts) -> i64 fails { Problem } {
+    let extent = text_extent(style, fonts)?
+    (style.line() - extent.above - extent.below).div_floor(2) + extent.above
+}
+
+/// The least and the greatest width that something wants.
+@derive(Copy, Eq, Show)
+priv struct MinMax { min: i64, max: i64 }
+
+/// The narrowest width that breaks no segment, and the width of the text
+/// when it is broken only where it must be. Section 7.2.
+@overflow(wrap)
+priv fn para_min_max(prepared: Prepared, indent: i64) -> MinMax {
+    let segments: [Segment] = prepared.segments
+    let widths = MinMax { min: 0, max: 0 }
+    for index in 0..segments.len() {
+        let first_indent = if index == 0 { indent } else { 0 }
+        let width = segments[index].width + hyphen_width(segments[index]) + first_indent
+        widths.min = std.num.max(widths.min, width)
+    }
+    let lines = break_lines(segments, UNBOUNDED, indent)
+    for index in 0..lines.len() {
+        let first_indent = if index == 0 { indent } else { 0 }
+        widths.max = std.num.max(widths.max, lines[index].natural + first_indent)
+    }
+    widths
+}
+
+/// The free space of a justified line: what each space takes of it, and how
+/// many of the first spaces take one unit more.
+@derive(Copy)
+priv struct Stretch { share: i64, remainder: i64 }
+
+/// Breaks the text into lines `width` wide, starting at `x`.
+@overflow(wrap)
+priv fn para_lines(
+    prepared: Prepared,
+    style: pmd.style.Style,
+    x: i64,
+    width: i64,
+    fonts: Fonts,
+    shaper: Shaper,
+) -> TextBlock fails { Problem } {
+    let block = TextBlock { lines: [], overfull: false }
+    let anchors: [InlineAnchor] = prepared.para.anchors
+    if prepared.segments.is_empty() {
+        // Section 4.1: ids in a block with no text sit on a line of no height.
+        if anchors.len() > 0 {
+            let items: Vec<Item> = [.Anchor { x, y: 0, id: anchor.id.clone() } for anchor in anchors]
+            block.lines.push(LineBox { height: 0, baseline: 0, items })
+        }
+        return block
+    }
+    let line_height = style.line()
+    let base = text_baseline(style, fonts)?
+    let lines = break_lines(prepared.segments, width, style.text_indent)
+    let anchor: u64 = 0
+    for index in 0..lines.len() {
+        let line = lines[index]
+        // The ids of the elements that start on this line come first.
+        let line_end = prepared.segments[line.to - 1].end
+        let last_line = index + 1 == lines.len()
+        let items: Vec<Item> = []
+        while anchor < anchors.len() && (anchors[anchor].at < line_end || last_line) {
+            items.push(.Anchor { x, y: 0, id: anchors[anchor].id.clone() })
+            anchor += 1
+        }
+        let indent = if index == 0 { style.text_indent } else { 0 }
+        let free = width - indent - line.natural
+        if free < 0 { block.overfull = true }
+        let gaps: i64 = 0
+        for segment in prepared.segments[line.from..line.to - 1] { gaps += segment.spaces.to_i64() }
+        let offset = match style.text_align {
+            .End => free
+            .Center => free.div_floor(2)
+            .Start | .Justify => 0
+        }
+        // Section 6.7: free space is shared among the spaces, the leftmost
+        // taking the remainder.
+        let stretch: Option<Stretch> = .None
+        if style.text_align == .Justify && !line.forced && gaps > 0 && free > 0 {
+            stretch = .Some(Stretch { share: free / gaps, remainder: free % gaps })
+        }
+
+        // Section 6.8: an inline box that reaches past the line makes the
+        // line taller.
+        let extra: i64 = 0
+        let extra_below: i64 = 0
+        for segment in prepared.segments[line.from..line.to] {
+            for unit in prepared.units[segment.from..segment.to] {
+                if unit.content is .Object(object) {
+                    let placed = prepared.para.objects[object].placed
+                    extra = std.num.max(extra, placed.above - base)
+                    extra_below = std.num.max(extra_below, placed.below - (line_height - base))
+                }
+            }
+        }
+        let placed = place_line(prepared, line, x + indent + offset, base + extra, stretch, fonts, shaper)
+        items.append_move(placed)
+        block.lines.push(LineBox { height: line_height + extra + extra_below, baseline: base + extra, items })
+    }
+    block
+}
+
+/// The width of all the text on one line, without the spaces that end it.
+@overflow(wrap)
+priv fn para_width(prepared: Prepared) -> i64 {
+    let count = prepared.segments.len()
+    if count == 0 { return 0 }
+    spaced_width(prepared.segments) - prepared.segments[count - 1].space_width
+}
+
+/// Places all the text on one line that starts at `start`, with no line
+/// breaking: for a list marker or a page margin box.
+priv fn place_para(prepared: Prepared, start: i64, baseline: i64, fonts: Fonts, shaper: Shaper) -> Vec<Item> {
+    let all = TextLine { from: 0, to: prepared.segments.len(), natural: 0, forced: true, hyphen: false }
+    place_line(prepared, all, start, baseline, .None, fonts, shaper)
+}
+
+/// A part of a line that something takes up: its left and right ends.
+@derive(Copy)
+priv struct LinePart { from: i64, to: i64 }
+
+/// Gathers the backgrounds of one line, joining those that touch.
+priv struct TextWash {
+    rects: Vec<Item>
+    /// The background being gathered, and where it is on the line.
+    open: Option<OpenWash>
+}
+
+@derive(Copy)
+priv struct OpenWash { highlight: Highlight, part: LinePart }
+
+priv fn TextWash.add(mut wash: TextWash, highlight: Option<Highlight>, part: LinePart, baseline: i64) {
+    let .Some(color) = highlight else { return }
+    if part.to <= part.from { return }
+    if wash.open is .Some(open) && open.highlight == color && open.part.to == part.from {
+        wash.open = .Some(OpenWash { highlight: color, part: LinePart { from: open.part.from, to: part.to } })
+        return
+    }
+    wash.flush(baseline)
+    wash.open = .Some(OpenWash { highlight: color, part })
+}
+
+@overflow(wrap)
+priv fn TextWash.flush(mut wash: TextWash, baseline: i64) {
+    let .Some(open) = wash.open else { return }
+    let highlight = open.highlight
+    wash.rects.push(.Rect {
+        x: open.part.from
+        y: baseline - highlight.above
+        width: open.part.to - open.part.from
+        height: highlight.above + highlight.below
+        color: highlight.color
+    })
+    wash.open = .None
+}
+
+/// The part of a link on one line.
+@derive(Copy)
+priv struct LinkPart { link: u64, part: LinePart }
+
+/// Adds a part of a link to those of its line. Parts that touch are joined.
+priv fn add_link_part(mut parts: Vec<LinkPart>, link: Option<u64>, part: LinePart) {
+    let .Some(place) = link else { return }
+    if part.to <= part.from { return }
+    let count = parts.len()
+    if count > 0 && parts[count - 1].link == place && parts[count - 1].part.to == part.from {
+        parts[count - 1].part.to = part.to
+    } else {
+        parts.push(LinkPart { link: place, part })
+    }
+}
+
+/// The part of a comment's passage on one line, if it is known yet.
+@derive(Copy)
+priv struct MarkedPart { mark: u64, part: Option<LinePart> }
+
+/// Makes the part of a passage reach over `part` too.
+priv fn MarkedPart.cover(mut marked: MarkedPart, part: LinePart) {
+    if marked.part is .Some(before) {
+        marked.part = .Some(LinePart {
+            from: std.num.min(before.from, part.from)
+            to: std.num.max(before.to, part.to)
+        })
+    } else {
+        marked.part = .Some(part)
+    }
+}
+
+/// A line that is being painted.
+priv struct LinePainter {
+    baseline: i64
+    items: Vec<Item>
+    wash: TextWash
+    links: Vec<LinkPart>
+    /// The passages of comments that are on the line.
+    marked: Vec<MarkedPart>
+    /// The span whose language is the last that the line stated, if it is
+    /// known: an inline box may hold text that states its own.
+    stated: Option<u64>
+}
+
+/// Places the segments of one line from `start` rightward.
+@overflow(wrap)
+priv fn place_line(
+    prepared: Prepared,
+    line: TextLine,
+    start: i64,
+    baseline: i64,
+    stretch: Option<Stretch>,
+    fonts: Fonts,
+    shaper: Shaper,
+) -> Vec<Item> {
+    let para = prepared.para
+    let painter = LinePainter {
+        baseline
+        items: []
+        wash: TextWash { rects: [], open: .None }
+        links: []
+        marked: line_marks(prepared, line)
+        stated: .None
+    }
+    let pen = start
+    let remainder = if stretch is .Some(free) { free.remainder } else { 0 }
+    for i in line.from..line.to {
+        let segment = prepared.segments[i]
+        // The face of the last text of the segment.
+        let last_face: Option<u64> = .None
+        for unit in prepared.units[segment.from..segment.to] {
+            let part = LinePart { from: pen, to: pen + unit.width }
+            painter.paint_unit(para, unit, shown_text(para, unit.text), pen, fonts, shaper)
+            if unit.content is .Glyphs(place) {
+                let face = shaper.shaped[place].face
+                last_face = .Some(face)
+                painter.rule(para.spans[unit.span], fonts.faces[face], part)
+                painter.cover_text(para, unit, place, pen, fonts, shaper)
+            }
+            pen = part.to
+        }
+        if i + 1 == line.to {
+            if line.hyphen && segment.hyphen is .Some(unit) {
+                painter.paint_unit(para, unit, "-", pen, fonts, shaper)
+            }
+            break
+        }
+        // Spaces between segments. Those after the last segment hang and are
+        // not placed.
+        let gap = segment.space_width
+        if stretch is .Some(free) {
+            let spaces = segment.spaces.to_i64()
+            let extra = std.num.min(spaces, remainder)
+            gap += free.share * spaces + extra
+            remainder -= extra
+        }
+        let part = LinePart { from: pen, to: pen + gap }
+        let span = segment.space_span
+        if last_face is .Some(face) { painter.rule(para.spans[span], fonts.faces[face], part) }
+        painter.wash.add(para.spans[span].highlight, part, baseline)
+        add_link_part(mut painter.links, para.spans[span].link, part)
+        for m in 0..painter.marked.len() {
+            let text = para.marks[painter.marked[m].mark].text
+            if text.start <= segment.gap_at && segment.gap_at < text.end { painter.marked[m].cover(part) }
+        }
+        pen = part.to
+    }
+    painter.finish(para)
+}
+
+/// The passages of comments that are on a line.
+priv fn line_marks(prepared: Prepared, line: TextLine) -> Vec<MarkedPart> {
+    let marks: [TextMark] = prepared.para.marks
+    if line.from == line.to { return [] }
+    let start = if line.from == 0 { 0 } else { prepared.segments[line.from - 1].end }
+    let end = prepared.segments[line.to - 1].end
+    [
+        MarkedPart { mark, part: .None }
+        for mark in 0..marks.len()
+        if marks[mark].text.start < end && marks[mark].text.end > start
+    ]
+}
+
+/// Paints a unit, which shows `text`, with its left end at `pen`.
+@overflow(wrap)
+priv fn LinePainter.paint_unit(
+    mut painter: LinePainter,
+    para: Para,
+    unit: TextUnit,
+    move text: str,
+    pen: i64,
+    fonts: Fonts,
+    shaper: Shaper,
+) {
+    let baseline = painter.baseline
+    painter.state_language(para, unit.span)
+    match unit.content {
+        .Glyphs(place) => {
+            let style = para.spans[unit.span].style
+            painter.items.push(.Text(TextRun {
+                x: pen
+                baseline
+                face: shaper.shaped[place].face
+                size: style.font_size
+                color: style.color
+                features: para.spans[unit.span].features.clone()
+                text
+                glyphs: placed_glyphs(shaper, place, style.font_size, fonts)
+            }))
+        }
+        .Object(object) => {
+            let placed = para.objects[object].placed
+            match placed.paint {
+                .Image(image) => painter.items.push(.Image {
+                    x: pen
+                    y: baseline - placed.above
+                    width: placed.width
+                    height: placed.above + placed.below
+                    image
+                })
+                .Items(painted) => {
+                    for item in painted { painter.items.push(moved_item(item.clone(), pen, baseline)) }
+                    painter.stated = .None
+                }
+            }
+        }
+    }
+    let part = LinePart { from: pen, to: pen + unit.width }
+    painter.wash.add(para.spans[unit.span].highlight, part, baseline)
+    add_link_part(mut painter.links, para.spans[unit.span].link, part)
+}
+
+/// States the language of a span, unless the line stated it last.
+priv fn LinePainter.state_language(mut painter: LinePainter, para: Para, span: u64) {
+    if painter.stated is .Some(stated) && (stated == span || para.spans[stated].lang == para.spans[span].lang) {
+        return
+    }
+    painter.items.push(.Lang(para.spans[span].lang.clone()))
+    painter.stated = .Some(span)
+}
+
+/// Paints the lines under a part of the text and through it, each where the
+/// face says and as thick as it says: section 6.8.
+priv fn LinePainter.rule(mut painter: LinePainter, span: TextSpan, face: Face, part: LinePart) {
+    if part.to <= part.from { return }
+    if span.style.underline {
+        painter.items.push(text_rule(face.underline, span.style, face.units_per_em, part, painter.baseline))
+    }
+    if span.style.line_through {
+        painter.items.push(text_rule(face.strike, span.style, face.units_per_em, part, painter.baseline))
+    }
+}
+
+@overflow(wrap)
+priv fn text_rule(
+    rule: pmd.shape.Rule,
+    style: pmd.style.Style,
+    units_per_em: i64,
+    part: LinePart,
+    baseline: i64,
+) -> Item {
+    .Rect {
+        x: part.from
+        y: baseline - font_length(rule.position, style.font_size, units_per_em)
+        width: part.to - part.from
+        height: std.num.max(font_length(rule.thickness, style.font_size, units_per_em), 1)
+        color: style.color
+    }
+}
+
+/// Adds what a unit of text shows of the passages of comments. The unit is
+/// at `pen` and shows the string at `place` in the list of the shaper.
+@overflow(wrap)
+priv fn LinePainter.cover_text(
+    mut painter: LinePainter,
+    para: Para,
+    unit: TextUnit,
+    place: u64,
+    pen: i64,
+    fonts: Fonts,
+    shaper: Shaper,
+) {
+    for m in 0..painter.marked.len() {
+        let text = para.marks[painter.marked[m].mark].text
+        if text.start >= unit.text.end || text.end <= unit.text.start { continue }
+        let left: i64 = 0
+        let right = unit.width
+        if text.start > unit.text.start { left = along_unit(para, unit, place, text.start, fonts, shaper) }
+        if text.end < unit.text.end { right = along_unit(para, unit, place, text.end, fonts, shaper) }
+        painter.marked[m].cover(LinePart { from: pen + left, to: pen + right })
+    }
+}
+
+/// How far along a unit byte `offset` of the block's text is.
+priv fn along_unit(para: Para, unit: TextUnit, place: u64, offset: u64, fonts: Fonts, shaper: Shaper) -> i64 {
+    let before: view str = para.text[unit.text.start..offset]
+    let hidden = before.count(SOFT_HYPHEN) * SOFT_HYPHEN.len()
+    let units_per_em = fonts.faces[shaper.shaped[place].face].units_per_em
+    font_length(pen_at(shaper, place, before.len() - hidden), para.spans[unit.span].style.font_size, units_per_em)
+}
+
+/// What is painted on the line. Backgrounds are painted first, so that the
+/// text is on top of them.
+@overflow(wrap)
+priv fn LinePainter.finish(move painter: LinePainter, para: Para) -> Vec<Item> {
+    let baseline = painter.baseline
+    let wash = painter.wash
+    wash.flush(baseline)
+    let painted = wash.rects
+    for marked in painter.marked {
+        let .Some(part) = marked.part else { continue }
+        if part.to <= part.from { continue }
+        let extent = para.marks[marked.mark].extent
+        let x = part.from
+        let y = baseline - extent.above
+        let width = part.to - part.from
+        let height = extent.above + extent.below
+        if para.marks[marked.mark].color is .Some(color) { painted.push(.Rect { x, y, width, height, color }) }
+        painted.push(.Comment { x, y, width, height, comment: para.marks[marked.mark].comment })
+    }
+    for found in painter.links {
+        let link = para.links[found.link]
+        painted.push(.Link {
+            x: found.part.from
+            y: baseline - link.above
+            width: found.part.to - found.part.from
+            height: link.above + link.below
+            target: link.target.clone()
+        })
+    }
+    painted.append_move(painter.items)
+    painted
+}
