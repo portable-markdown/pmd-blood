@@ -1,0 +1,96 @@
+/// The tables of Apple Advanced Typography, which fonts of the Mac have besides
+/// those of OpenType or instead of them: `morx` and `mort` choose glyphs.
+namespace pmd.shape
+
+/// What is worked out once of these tables, when the font is read.
+@derive(Default)
+priv struct AppleTables {
+    /// Whether there is a `morx` or a `mort`, and what it has.
+    has_glyphs: bool = false
+    glyphs: GlyphChains = GlyphChains {}
+    /// The flags of its chains for texts that ask for no features.
+    usual_flags: Vec<u32> = []
+}
+
+/// `definitions_len` is the length of the `GDEF` table in use, or 0.
+priv fn apple_tables(font: Font, definitions_len: u64) -> AppleTables {
+    let apple = AppleTables.default()
+    let glyph_count = apple_glyph_count(font)
+    let allowance = apple_allowance(apple_tables_len(font))
+    if usable_chains(font, definitions_len) is .Some((range, is_old)) {
+        apple.has_glyphs = true
+        apple.glyphs = glyph_chains(font.data, range, is_old, glyph_count, mut allowance)
+        apple.usual_flags = flags_of_chains(font, apple.glyphs, [])
+    }
+    apple
+}
+
+/// How many bytes the tables have that notes are taken about.
+priv fn apple_tables_len(font: Font) -> u64 {
+    let len: u64 = 0
+    for tag in ["morx", "mort"] {
+        if table_range(font, tag) is .Some(range) { len += range.end - range.start }
+    }
+    len
+}
+
+/// How many glyphs the font has. A font may have `MAXP` in place of `maxp`,
+/// with a longer number.
+priv fn apple_glyph_count(font: Font) -> u32 {
+    if font.table(b"MAXP") is .Some(maxp) {
+        return if maxp.len() < 7 { 0 } else { std.bytes.load_u32_be(maxp, 3) & 0xff_ffff }
+    }
+    let maxp = font.table(b"maxp") ?? []
+    if maxp.len() < 6 { 0 } else { std.bytes.load_u16_be(maxp, 4).to_u32() }
+}
+
+/// The table that chooses the glyphs: `morx`, or if that cannot be used `mort`,
+/// and whether it is the latter.
+priv fn usable_chains(font: Font, definitions_len: u64) -> Option<(TableRange, bool)> {
+    if usable_apple_table(font, b"morx") is .Some(range) {
+        // The table of a font named AALMAGHRIBI is broken. The font is known by
+        // the lengths of its tables.
+        let is_broken = range.end - range.start == 19892 && definitions_len == 340
+            && usable_table_len(font, b"GSUB", LAYOUT_HEADER_LEN) == 2794
+        if !is_broken && stated_subtables(font.data, range, false) <= MAX_APPLE_SUBTABLES {
+            return .Some((range, false))
+        }
+    }
+    let range = usable_apple_table(font, b"mort")?
+    if stated_subtables(font.data, range, true) > MAX_APPLE_SUBTABLES { return .None }
+    .Some((range, true))
+}
+
+/// Where a table is that has at least a header.
+priv fn usable_apple_table(font: Font, tag: [u8]) -> Option<TableRange> {
+    let range = table_range(font, tag)?
+    if range.end - range.start < CHAINS_START { .None } else { .Some(range) }
+}
+
+/// The flags of each chain for a text with these features.
+priv fn flags_of_chains(font: Font, glyphs: GlyphChains, features: [Feature]) -> Vec<u32> {
+    let settings = apple_settings(font.table(b"feat") ?? [], features)
+    let languages = font.table(b"ltag") ?? []
+    [
+        chain_flags(font.data[chain.features.start..chain.features.end], chain.flags, settings, languages)
+        for chain in glyphs.chains
+    ]
+}
+
+/// Whether `morx` or `mort` chooses the glyphs.
+priv fn has_apple_glyphs(font: Font) -> bool { font.shaping.apple.has_glyphs }
+
+/// Chooses glyphs with `morx` or `mort`. The glyphs have their classes.
+priv fn choose_apple_glyphs(mut b: ShapeBuffer, font: Font, features: [Feature]) {
+    let apple: view AppleTables = font.shaping.apple
+    if features.len() == 0 {
+        apply_glyph_chains(mut b, font, apple.glyphs, apple.usual_flags)
+    } else {
+        apply_glyph_chains(mut b, font, apple.glyphs, flags_of_chains(font, apple.glyphs, features))
+    }
+}
+
+/// Leaves out the glyphs that were deleted.
+priv fn remove_deleted_glyphs(mut b: ShapeBuffer) {
+    delete_glyphs(mut b, { info => info.char_flags & CHAR_DELETED != 0 })
+}

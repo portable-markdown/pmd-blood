@@ -15,6 +15,7 @@ priv struct ShapingData {
     definitions: GlyphDefinitions = GlyphDefinitions {}
     gsub: LayoutTable = LayoutTable {}
     gpos: LayoutTable = LayoutTable {}
+    apple: AppleTables = AppleTables {}
 }
 
 priv fn shaping_data(font: Font) -> ShapingData {
@@ -30,6 +31,8 @@ priv fn shaping_data(font: Font) -> ShapingData {
     shaping.definitions = glyph_definitions(font, mut work)
     shaping.gsub = layout_table(font, b"GSUB", mut work)
     shaping.gpos = layout_table(font, b"GPOS", mut work)
+    let definitions_len = shaping.definitions.end - shaping.definitions.start
+    shaping.apple = apple_tables(font, definitions_len)
     shaping
 }
 

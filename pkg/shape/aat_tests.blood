@@ -1,0 +1,64 @@
+namespace pmd.shape
+
+/// A font with these tables, each with its name and its bytes.
+priv fn font_of_tables(tables: [(str, Vec<u8>)]) -> Font fails { std.NotFound } {
+    Font.read(made_font([MadeTable { name: name.clone(), bytes: bytes.clone() } for (name, bytes) in tables])).get()?
+}
+
+/// The table `maxp` of a font with this many glyphs.
+priv fn made_glyph_count(count: u32) -> Vec<u8> { table_words([0, 0x5000, count]) }
+
+/// A table `morx`, or `mort` if `is_old`, that puts this glyph in place of
+/// glyph 1.
+priv fn chain_with_glyph(is_old: bool, glyph: u32) -> Vec<u8> {
+    made_chain(is_old, [(4, table_words([8, 1, 1, glyph]))])
+}
+
+/// The glyph that a font with these tables has in place of glyph 1.
+priv fn glyph_for_first(tables: [(str, Vec<u8>)]) -> u32 fails { std.NotFound } {
+    let font = font_of_tables(tables)?
+    let b = apple_text([1])
+    if has_apple_glyphs(font) { choose_apple_glyphs(mut b, font, []) }
+    b.info[0].glyph
+}
+
+test "a font has one table that chooses its glyphs" {
+    assert glyph_for_first([])? == 1
+    assert glyph_for_first([("mort", chain_with_glyph(true, 7))])? == 7
+    assert glyph_for_first([("mort", chain_with_glyph(true, 7)), ("morx", chain_with_glyph(false, 8))])? == 8
+    // It must have a header, but nothing else.
+    assert !has_apple_glyphs(font_of_tables([("morx", table_words([2, 0, 0]))])?)
+    assert has_apple_glyphs(font_of_tables([("morx", table_words([2, 0, 0, 0]))])?)
+}
+
+test "a table with too many subtables is not used" {
+    for (high, low, glyph) in [(4u8, 0u8, 8u32), (4, 1, 7)] {
+        // The chain has only one subtable, but says that it has more.
+        let glyphs = chain_with_glyph(false, 8)
+        glyphs[22] = high
+        glyphs[23] = low
+        assert glyph_for_first([("mort", chain_with_glyph(true, 7)), ("morx", glyphs)])? == glyph
+    }
+}
+
+test "a font is known to be broken by the lengths of its tables" {
+    for (len, glyph) in [(19892u64, 1u32), (19891, 8)] {
+        let glyphs = chain_with_glyph(false, 8)
+        while glyphs.len() < len { glyphs.push(0) }
+        let lookups: Vec<u8> = Vec.filled(2794, 0)
+        let definitions: Vec<u8> = Vec.filled(340, 0)
+        lookups[1] = 1
+        definitions[1] = 1
+        assert glyph_for_first([("GDEF", definitions), ("GSUB", lookups), ("morx", glyphs)])? == glyph
+    }
+}
+
+test "a font says how many glyphs it has" {
+    assert apple_glyph_count(font_of_tables([])?) == 0
+    assert apple_glyph_count(font_of_tables([("maxp", made_glyph_count(700))])?) == 700
+    assert apple_glyph_count(font_of_tables([("maxp", table_words([0, 0x5000]))])?) == 0
+    // The longer number of `MAXP` counts, even if it is missing.
+    let long: Vec<u8> = [0, 0, 0x50, 0, 1, 0, 2]
+    assert apple_glyph_count(font_of_tables([("MAXP", long), ("maxp", made_glyph_count(700))])?) == 0x1_0002
+    assert apple_glyph_count(font_of_tables([("MAXP", [0, 0, 0x50]), ("maxp", made_glyph_count(700))])?) == 0
+}

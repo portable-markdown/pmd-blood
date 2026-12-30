@@ -31,8 +31,14 @@ pub fn shape(font: Font, text: str, script: Option<[u8; 4]>, features: [Feature]
     if plan.shapes_jamo { mark_places_of_letters(mut b, plan) }
     if plan.places_marks { find_sides_of_marks(mut b) }
     classify_glyphs(mut b, font)
-    apply_lookups(mut b, font, plan.gsub, false)
+    if plan.uses_apple_glyphs {
+        choose_apple_glyphs(mut b, font, features)
+    } else {
+        apply_lookups(mut b, font, plan.gsub, false)
+    }
+    if plan.uses_apple_glyphs && plan.uses_gpos { remove_deleted_glyphs(mut b) }
     place_glyphs(mut b, font, plan)
+    if plan.uses_apple_glyphs && !plan.uses_gpos { remove_deleted_glyphs(mut b) }
     hide_ignorables(mut b, font)
     [shaped_glyph(b.info[i], b.positions[i]) for i in 0..b.info.len()]
 }

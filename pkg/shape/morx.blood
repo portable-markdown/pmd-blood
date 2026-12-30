@@ -1,0 +1,532 @@
+/// The tables `morx` and `mort`, which choose the glyphs of a font with the
+/// tables of Apple Advanced Typography.
+///
+/// Such a table has chains of subtables, which work one after the other. A
+/// chain has flags, which the features of a text turn on and off, and a
+/// subtable works if one of its own flags is among them. `mort` is the older
+/// one of the two, with shorter numbers.
+namespace pmd.shape
+
+/// What a font has of these tables.
+@derive(Default)
+priv struct GlyphChains {
+    chains: Vec<GlyphChain> = []
+    /// The subtables of all chains, in the order of their use.
+    subtables: Vec<GlyphSubtable> = []
+}
+
+@derive(Copy)
+priv struct GlyphChain {
+    /// Its flags, before features change them.
+    flags: u32
+    /// Where the list of its features is in the file.
+    features: TableRange
+}
+
+priv struct GlyphSubtable {
+    /// The number of its chain.
+    chain: u64
+    flags: u32
+    /// Whether it reads the text from the end to the start.
+    is_backward: bool
+    /// Where it is in the file, without its header.
+    range: TableRange
+    change: GlyphChange
+    /// The glyphs that it can start with. It has nothing to do in a text
+    /// without them.
+    starting: NumberSet
+    /// The glyphs at which it can do something, if they are known.
+    acting: Option<NumberSet>
+}
+
+/// How a subtable changes the glyphs.
+@derive(Eq, Show)
+priv enum GlyphChange {
+    /// Each glyph by itself has another one, or stays.
+    Single(GlyphValues)
+    /// A machine does it. The lists that go with it start at these places.
+    Machine { machine: AppleMachine, lists: [u64; 3] }
+}
+
+/// How many bytes come before the chains of a table, and before the features of
+/// a chain.
+priv const CHAINS_START: u64 = 8
+
+priv fn chain_header_len(is_old: bool) -> u64 { if is_old { 12 } else { 16 } }
+
+/// The parts of a list each of which states its own length, in the `size` bytes
+/// at `at`. The list ends where a length cannot be right.
+priv fn parts_with_length(data: [u8], list: TableRange, at: u64, size: u64) -> Vec<TableRange> {
+    let parts: Vec<TableRange> = []
+    let start = list.start
+    while start + at + size <= list.end {
+        let len = load_value(data, start + at, size).to_u64()
+        if len == 0 || len > list.end - start { break }
+        parts.push(TableRange { start, end: start + len })
+        start += len
+    }
+    parts
+}
+
+/// The chains of the table at `table`, also those that cannot be read.
+priv fn chain_ranges(data: [u8], table: TableRange) -> Vec<TableRange> {
+    if table.end - table.start < CHAINS_START { return [] }
+    parts_with_length(data, TableRange { start: table.start + CHAINS_START, end: table.end }, 4, 4)
+}
+
+/// How many subtables a table states in all its chains.
+priv fn stated_subtables(data: [u8], table: TableRange, is_old: bool) -> u64 {
+    let count: u64 = 0
+    for chain in chain_ranges(data, table) {
+        if chain.end - chain.start < chain_header_len(is_old) { continue }
+        count += if is_old {
+            std.bytes.load_u16_be(data, chain.start + 10).to_u64()
+        } else {
+            std.bytes.load_u32_be(data, chain.start + 12).to_u64()
+        }
+    }
+    count
+}
+
+/// Reads the table at `table` in the file `data`. What the notes about its
+/// subtables cost is taken from `allowance`.
+priv fn glyph_chains(
+    data: [u8],
+    table: TableRange,
+    is_old: bool,
+    glyph_count: u32,
+    mut allowance: u64,
+) -> GlyphChains {
+    let all = GlyphChains.default()
+    let header_len = chain_header_len(is_old)
+    for range in chain_ranges(data, table) {
+        if range.end - range.start < header_len { continue }
+        let count = if is_old {
+            std.bytes.load_u16_be(data, range.start + 8).to_u64()
+        } else {
+            std.bytes.load_u32_be(data, range.start + 8).to_u64()
+        }
+        let start = range.start + header_len
+        let subtables = TableRange { start: start + CHAIN_FEATURE_LEN * count, end: range.end }
+        let features = TableRange { start, end: start }
+        if subtables.start <= range.end { features.end = subtables.start }
+        all.chains.push(GlyphChain { flags: std.bytes.load_u32_be(data, range.start), features })
+        let parts = if is_old {
+            parts_with_length(data, subtables, 0, 2)
+        } else {
+            parts_with_length(data, subtables, 0, 4)
+        }
+        for part in parts {
+            if !add_glyph_subtable(mut all, data, part, is_old, glyph_count, mut allowance) { return all }
+        }
+    }
+    all
+}
+
+/// Adds the subtable at `range` to the last chain, if it can ever do something
+/// to horizontal text. Gives whether the allowance was enough for it.
+priv fn add_glyph_subtable(
+    mut all: GlyphChains,
+    data: [u8],
+    range: TableRange,
+    is_old: bool,
+    glyph_count: u32,
+    mut allowance: u64,
+) -> bool {
+    let header_len: u64 = if is_old { 8 } else { 12 }
+    if range.end - range.start < header_len { return true }
+    let coverage = if is_old {
+        // Its bits mean the same as the upper half of those of the new table.
+        let short = std.bytes.load_u16_be(data, range.start + 2).to_u32()
+        short << 16 | short & 0xff
+    } else {
+        std.bytes.load_u32_be(data, range.start + 4)
+    }
+    let body = TableRange { start: range.start + header_len, end: range.end }
+    let table: [u8] = data[body.start..body.end]
+    let change = glyph_change(table, coverage & 0xff, is_old)
+    let cost = SUBTABLE_COST
+    let starting = NumberSet.default()
+    let acting: Option<NumberSet> = .None
+    match change {
+        .Some(.Single(values)) => starting = glyphs_with_values(table, values, glyph_count)
+        .Some(.Machine { machine, .. }) => {
+            starting = starting_glyphs(table, machine, glyph_count)
+            acting = acting_glyphs(table, machine, glyph_count)
+            cost += machine_cost(table, machine)
+        }
+        .None => { }
+    }
+    cost += set_cost(starting)
+    if acting is .Some(set) { cost += set_cost(set) }
+    if !pay_for_notes(mut allowance, cost) { return false }
+    let is_vertical = coverage & 0x8000_0000 != 0 && coverage & 0x2000_0000 == 0
+    if !is_vertical && change is .Some(change) {
+        all.subtables.push(GlyphSubtable {
+            chain: all.chains.len() - 1
+            flags: std.bytes.load_u32_be(data, body.start - 4)
+            is_backward: coverage & 0x4000_0000 != 0
+            range: body
+            change
+            starting
+            acting
+        })
+    }
+    true
+}
+
+/// What the notes about a subtable cost, besides the sets of glyphs and what
+/// its machine needs.
+priv const SUBTABLE_COST: u64 = 808
+
+/// How a subtable of this kind changes the glyphs, or `None` if it cannot be
+/// read.
+priv fn glyph_change(table: [u8], kind: u32, is_old: bool) -> Option<GlyphChange> {
+    let task: MachineTask = match kind {
+        0 => .Rearrange
+        1 => .Replace
+        2 => .Ligate
+        4 => return .Some(.Single(glyph_values(table, 0, 2)?))
+        5 => .Insert
+        _ => return .None
+    }
+    let machine = if is_old { old_machine(table, task)? } else { apple_machine(table, task)? }
+    let lists: [u64; 3] = [0, 0, 0]
+    let list_count: u64 = match task { .Rearrange => 0, .Ligate => 3, _ => 1 }
+    for i in 0..list_count {
+        lists[i] = if is_old { number_at(table, 8 + 2 * i)? } else { long_number_at(table, 16 + 4 * i)? }
+        // The entries of an old machine count from the start of the table, not
+        // from its lists, except for the glyphs that it adds.
+        let is_used = !is_old || task is .Insert
+        if is_used && lists[i] > table.len() { return .None }
+    }
+    .Some(.Machine { machine, lists })
+}
+
+/// Chooses the glyphs of a text. `flags` has the flags of each chain.
+priv fn apply_glyph_chains(mut b: ShapeBuffer, font: Font, chains: GlyphChains, flags: [u32]) {
+    let seen = seen_glyphs(b)
+    let is_reversed = false
+    for subtable in chains.subtables {
+        if subtable.flags & flags[subtable.chain] == 0 { continue }
+        if !has_glyph_of(b, seen, subtable.starting) { continue }
+        if subtable.acting is .Some(acting) && !has_glyph_of(b, seen, acting) { continue }
+        if subtable.is_backward != is_reversed {
+            reverse_glyphs(mut b)
+            is_reversed = !is_reversed
+        }
+        apply_glyph_subtable(mut b, mut seen, font, subtable)
+        if !b.ok { break }
+    }
+    if is_reversed { reverse_glyphs(mut b) }
+}
+
+priv fn apply_glyph_subtable(mut b: ShapeBuffer, mut seen: SeenGlyphs, font: Font, subtable: GlyphSubtable) {
+    let table: [u8] = font.data[subtable.range.start..subtable.range.end]
+    match subtable.change {
+        .Single(values) => for i in 0..b.info.len() {
+            let glyph = value_of_glyph(table, values, b.info[i].glyph)
+            if glyph is .Some(glyph) { set_apple_glyph(mut b, mut seen, font, i, glyph) }
+        }
+        .Machine { machine, lists } => {
+            let rules = ChangeRules { font, table, is_old: machine.is_old, lists }
+            match machine.task {
+                .Rearrange => {
+                    let run = NotedRun { start: 0, end: 0 }
+                    run_machine(mut b, table, machine, { mut b, entry => rearrange_glyphs(mut b, mut run, entry) })
+                }
+                .Replace => {
+                    let noted: Option<u64> = .None
+                    run_machine(mut b, table, machine, { mut b, entry =>
+                        replace_glyphs(mut b, mut seen, rules, mut noted, entry)
+                    })
+                }
+                .Ligate => {
+                    let parts = NotedParts { places: Vec.filled(MAX_NOTED_PARTS, 0), count: 0 }
+                    run_machine(mut b, table, machine, { mut b, entry =>
+                        ligate_glyphs(mut b, mut seen, rules, mut parts, entry)
+                    })
+                }
+                .Insert => {
+                    let noted: u64 = 0
+                    run_machine(mut b, table, machine, { mut b, entry =>
+                        insert_glyphs(mut b, mut seen, rules, mut noted, entry)
+                    })
+                }
+                .Kern | .Attach => { }
+            }
+        }
+    }
+}
+
+/// What a machine changes the glyphs by.
+@derive(Copy)
+priv struct ChangeRules {
+    font: view Font
+    table: [u8]
+    is_old: bool
+    lists: [u64; 3]
+}
+
+/// The glyphs from `start` to `end` that a machine has noted.
+@derive(Copy)
+priv struct NotedRun { start: u64, end: u64 }
+
+/// The run ends with the current glyph.
+priv const ENTRY_ENDS_RUN: u32 = 0x2000
+
+/// A longer run stays as it is.
+priv const MAX_RUN: u64 = 64
+
+/// How a run is put in another order. The first digit says how many glyphs go
+/// from its start to its end, and the second how many go from its end to its
+/// start. With 3 it is two glyphs, which change places with each other too.
+priv const REARRANGEMENTS: [u8; 16] = [
+    0x00, // nothing changes
+    0x10, // Ax => xA
+    0x01, // xD => Dx
+    0x11, // AxD => DxA
+    0x20, // ABx => xAB
+    0x30, // ABx => xBA
+    0x02, // xCD => CDx
+    0x03, // xCD => DCx
+    0x12, // AxCD => CDxA
+    0x13, // AxCD => DCxA
+    0x21, // ABxD => DxAB
+    0x31, // ABxD => DxBA
+    0x22, // ABxCD => CDxAB
+    0x32, // ABxCD => CDxBA
+    0x23, // ABxCD => DCxAB
+    0x33, // ABxCD => DCxBA
+]
+
+/// A step of a machine that puts glyphs in another order.
+priv fn rearrange_glyphs(mut b: ShapeBuffer, mut run: NotedRun, entry: MachineEntry) {
+    let next = std.num.min(b.idx + 1, b.info.len())
+    if entry.flags & ENTRY_NOTES != 0 { run.start = b.idx }
+    if entry.flags & ENTRY_ENDS_RUN != 0 { run.end = next }
+    if !entry.acts || run.start >= run.end { return }
+    let moves = REARRANGEMENTS[(entry.flags & 15).to_u64()].to_u64()
+    let first = std.num.min(moves >> 4, 2)
+    let last = std.num.min(moves & 15, 2)
+    let len = run.end - run.start
+    if len < first + last || len > MAX_RUN { return }
+    merge_clusters(mut b, run.start, next)
+    merge_clusters(mut b, run.start, run.end)
+    let from_start = b.info[run.start..run.start + first].to_vec()
+    let from_end = b.info[run.end - last..run.end].to_vec()
+    if moves >> 4 == 3 { from_start.reverse() }
+    if moves & 15 == 3 { from_end.reverse() }
+    b.info.copy_within(run.start + last, run.start + first, len - first - last)
+    for i in 0..last { b.info[run.start + i] = from_end[i] }
+    for i in 0..first { b.info[run.end - first + i] = from_start[i] }
+}
+
+/// A step of a machine that puts other glyphs in place of the one that was
+/// noted and of the current one.
+priv fn replace_glyphs(
+    mut b: ShapeBuffer,
+    mut seen: SeenGlyphs,
+    rules: ChangeRules,
+    mut noted: Option<u64>,
+    entry: MachineEntry,
+) {
+    let len = b.info.len()
+    // At the end of the text this is only done if a glyph was noted.
+    if b.idx == len && noted.is_none() { return }
+    if entry.acts {
+        let at = noted ?? 0
+        if replacement_of_glyph(rules, entry.first, b.info[at].glyph) is .Some(glyph) {
+            let end = std.num.min(b.idx + 1, len)
+            // The machine can stay at a glyph and come back here for the same
+            // glyphs, so to look at them again counts as work.
+            if end - at <= 255 { b.work_left -= (end - at).to_i64() }
+            count_joined(mut b, at, end)
+            set_apple_glyph(mut b, mut seen, rules.font, at, glyph)
+        }
+        let current = std.num.min(b.idx, len - 1)
+        if replacement_of_glyph(rules, entry.second, b.info[current].glyph) is .Some(glyph) {
+            set_apple_glyph(mut b, mut seen, rules.font, current, glyph)
+        }
+    }
+    if entry.flags & ENTRY_NOTES != 0 { noted = .Some(b.idx) }
+}
+
+/// The glyph in place of `glyph`, by the list that an entry names.
+priv fn replacement_of_glyph(rules: ChangeRules, name: u32, glyph: u32) -> Option<u32> {
+    if glyph > 0xffff { return .None }
+    let table = rules.table
+    if rules.is_old {
+        // The name is the place of the word for glyph 0. Words for the first
+        // glyphs may be missing, and then it is before the table.
+        let word = name.to_i16().to_i64() + glyph.to_i64()
+        if name == 0 || word < 0 { return .None }
+        let new = number_at(table, 2 * word.to_u64())?
+        return if new == 0 { .None } else { .Some(new.to_u32()) }
+    }
+    if name == 0xffff { return .None }
+    let list = rules.lists[0]
+    let offset = long_number_at(table, list + 4 * name.to_u64())?
+    if offset == 0 || list + offset > table.len() { return .None }
+    value_of_glyph(table, glyph_values(table, list + offset, 2)?, glyph)
+}
+
+/// The places in the output of the glyphs that a machine has noted for a
+/// ligature. Only the last ones are kept.
+priv struct NotedParts { places: Vec<u64>, count: u64 }
+
+priv const MAX_NOTED_PARTS: u64 = 64
+
+priv fn noted_part(parts: NotedParts, i: u64) -> u64 { parts.places[i % MAX_NOTED_PARTS] }
+
+/// The list of actions ends with this one.
+priv const ACTION_IS_LAST: u32 = 0x8000_0000
+/// The ligature of the glyphs so far is made.
+priv const ACTION_STORES: u32 = 0x4000_0000
+
+/// A step of a machine that makes ligatures.
+priv fn ligate_glyphs(
+    mut b: ShapeBuffer,
+    mut seen: SeenGlyphs,
+    rules: ChangeRules,
+    mut parts: NotedParts,
+    entry: MachineEntry,
+) {
+    if entry.flags & ENTRY_NOTES != 0 {
+        // A machine that stays at a glyph does not note it twice.
+        if parts.count > 0 && noted_part(parts, parts.count - 1) == b.out_len { parts.count -= 1 }
+        parts.places[parts.count % MAX_NOTED_PARTS] = b.out_len
+        parts.count += 1
+    }
+    if !entry.acts || parts.count == 0 || b.idx >= b.info.len() { return }
+    let end = b.out_len
+    let action = if rules.is_old { entry.flags & 0x3fff } else { entry.first }
+    if follow_ligature_actions(mut b, mut seen, rules, mut parts, action.to_u64()) {
+        let _ = move_to(mut b, end)
+    }
+}
+
+/// Follows a list of actions. Each of them takes one more of the noted glyphs,
+/// from the last one back, and has a number for it. The sum of the numbers is
+/// that of the ligature, which takes the place of the first glyph, and the
+/// others are deleted. Gives whether the text can be used further.
+priv fn follow_ligature_actions(
+    mut b: ShapeBuffer,
+    mut seen: SeenGlyphs,
+    rules: ChangeRules,
+    mut parts: NotedParts,
+    start: u64,
+) -> bool {
+    let at = start
+    let i = parts.count
+    let ligature: u64 = 0
+    loop {
+        if i == 0 {
+            // There are more actions than glyphs.
+            parts.count = 0
+            return true
+        }
+        i -= 1
+        if !move_to(mut b, noted_part(parts, i)) { return false }
+        let .Some(action) = ligature_action(rules, at) else { return true }
+        if b.idx >= b.info.len() { return false }
+        let .Some(number) = number_in_ligature(rules, action, b.info[b.idx].glyph) else { return true }
+        ligature += number
+        if ligature > std.u32.MAX { return true }
+        if action & (ACTION_STORES | ACTION_IS_LAST) != 0 {
+            let .Some(glyph) = ligature_of_number(rules, ligature) else { return true }
+            replace_apple_glyph(mut b, mut seen, rules.font, glyph)
+            let after = noted_part(parts, parts.count - 1) + 1
+            while parts.count > i + 1 {
+                parts.count -= 1
+                if !move_to(mut b, noted_part(parts, parts.count)) { return false }
+                delete_apple_glyph(mut b, mut seen)
+            }
+            if !move_to(mut b, after) { return false }
+            let end = b.out_len
+            merge_output_clusters(mut b, noted_part(parts, i), end)
+        }
+        if action & ACTION_IS_LAST != 0 { return true }
+        at += if rules.is_old { 4 } else { 1 }
+    }
+}
+
+/// The action at a place, which an old table counts in bytes from its start.
+priv fn ligature_action(rules: ChangeRules, at: u64) -> Option<u32> {
+    let action = long_number_at(rules.table, if rules.is_old { at } else { rules.lists[0] + 4 * at })?
+    .Some(action.to_u32())
+}
+
+/// The number that a glyph has in a ligature. The lower 30 bits of the action
+/// are where the number for glyph 0 would be, with a sign.
+priv fn number_in_ligature(rules: ChangeRules, action: u32, glyph: u32) -> Option<u64> {
+    let word = ((action << 2).to_i32() >> 2).to_i64() + glyph.to_i64()
+    if word < 0 { return .None }
+    number_at(rules.table, if rules.is_old { 0 } else { rules.lists[1] } + 2 * word.to_u64())
+}
+
+priv fn ligature_of_number(rules: ChangeRules, number: u64) -> Option<u32> {
+    let at = if rules.is_old { number } else { rules.lists[2] + 2 * number }
+    .Some(number_at(rules.table, at)?.to_u32())
+}
+
+/// The new glyphs go before the noted glyph, and before the current one. Else
+/// they go after it.
+priv const ENTRY_ADDS_BEFORE_NOTED: u32 = 0x400
+priv const ENTRY_ADDS_BEFORE_CURRENT: u32 = 0x800
+
+/// A step of a machine that adds glyphs at the glyph that was noted and at the
+/// current one.
+priv fn insert_glyphs(
+    mut b: ShapeBuffer,
+    mut seen: SeenGlyphs,
+    rules: ChangeRules,
+    mut noted: u64,
+    entry: MachineEntry,
+) {
+    let place = b.out_len
+    if entry.second != 0xffff {
+        let count = (entry.flags & 0x1f).to_u64()
+        b.work_left -= count.to_i64()
+        if b.work_left <= 0 || !move_to(mut b, noted) { return }
+        let is_before = entry.flags & ENTRY_ADDS_BEFORE_NOTED != 0
+        if !add_listed_glyphs(mut b, mut seen, rules, entry.second.to_u64(), count, is_before) { return }
+        if !move_to(mut b, place + count) { return }
+        let end = std.num.min(b.idx + 1, b.info.len())
+        count_joined_to_output(mut b, noted, end)
+    }
+    if entry.flags & ENTRY_NOTES != 0 { noted = place }
+    if entry.first != 0xffff {
+        let count = (entry.flags >> 5 & 0x1f).to_u64()
+        b.work_left -= count.to_i64()
+        if b.work_left < 0 { return }
+        let start = b.out_len
+        let is_before = entry.flags & ENTRY_ADDS_BEFORE_CURRENT != 0
+        if !add_listed_glyphs(mut b, mut seen, rules, entry.first.to_u64(), count, is_before) { return }
+        // A machine that stays sees the new glyphs next.
+        let _ = move_to(mut b, if does_advance(entry) { start + count } else { start })
+    }
+}
+
+/// Adds glyphs of the list, from the one with the number `first` on, before or
+/// after the current glyph. Gives whether the list has so many.
+priv fn add_listed_glyphs(
+    mut b: ShapeBuffer,
+    mut seen: SeenGlyphs,
+    rules: ChangeRules,
+    first: u64,
+    count: u64,
+    is_before: bool,
+) -> bool {
+    let is_after = !is_before && b.idx < b.info.len()
+    if is_after {
+        let glyph = b.info[b.idx].glyph
+        output_glyph(mut b, glyph)
+    }
+    for i in first..first + count {
+        let .Some(glyph) = number_at(rules.table, rules.lists[0] + 2 * i) else { return false }
+        add_apple_glyph(mut b, mut seen, rules.font, glyph.to_u32())
+    }
+    if is_after { b.idx += 1 }
+    true
+}

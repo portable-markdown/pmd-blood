@@ -39,6 +39,8 @@ priv struct ShapePlan {
     kern_mask: u32 = 0
     /// Whether the parts of Korean syllables get features of their own.
     shapes_jamo: bool = false
+    /// Whether the tables of Apple choose the glyphs, in place of `GSUB`.
+    uses_apple_glyphs: bool = false
     /// Whether `GPOS` moves the glyphs.
     uses_gpos: bool = false
     /// Whether marks take no room.
@@ -157,8 +159,9 @@ priv fn script_tag(script: [u8; 4]) -> u32 {
 
 /// The plan for texts of a script, with the features that they ask for.
 priv fn shape_plan(font: Font, script: Option<[u8; 4]>, features: [Feature]) -> ShapePlan {
+    let plan = ShapePlan { uses_apple_glyphs: has_apple_glyphs(font) }
     let is_korean = script == .Some(b"Hang")
-    let plan = ShapePlan { shapes_jamo: is_korean }
+    plan.shapes_jamo = is_korean && !plan.uses_apple_glyphs
     let requests = feature_requests(features, plan.shapes_jamo)
     let tag: Option<u32> = .None
     if script is .Some(name) { tag = .Some(script_tag(name)) }
@@ -335,5 +338,6 @@ priv fn choose_steps(mut plan: ShapePlan, font: Font, is_korean: bool) {
     // The parts of Korean syllables that take no room are not marks.
     plan.zeroes_marks = !is_korean
     plan.places_marks = !plan.uses_gpos
-    plan.moves_zeroed_marks = plan.places_marks
+    // The emoji of Apple count on it that marks are not moved back.
+    plan.moves_zeroed_marks = plan.places_marks && !plan.uses_apple_glyphs
 }
