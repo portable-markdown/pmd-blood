@@ -1,0 +1,292 @@
+/// Embedded images and their sizes: section 5 of `LAYOUT.md`.
+namespace pmd.layout
+
+/// Units in one image pixel, which is one CSS `px`.
+priv const PIXEL: i64 = 750
+
+/// An embedded image that the body uses.
+pub struct Image {
+    /// The id of its asset.
+    pub id: str
+    pub media_type: str
+    pub bytes: Vec<u8>
+    /// Its intrinsic size.
+    pub width: i64
+    pub height: i64
+}
+
+/// The images used so far, in order of first use.
+priv struct Images { list: Vec<Image> }
+
+/// A width and a height, in units or in pixels.
+@derive(Copy, Eq, Show)
+priv struct ImageSize { width: i64, height: i64 }
+
+priv fn bad_image(id: str, why: str) -> Problem {
+    Problem { code: "bad-image", message: "asset `$id` $why" }
+}
+
+/// The place in the list of the image with this asset id, which is read if
+/// it is not there yet.
+priv fn image_index(mut images: Images, doc: pmd.Document, id: str) -> u64 fails { Problem } {
+    if images.list.find_index({ image => image.id == id }) is .Some(index) { return index }
+    images.list.push(load_image(doc, id)?)
+    images.list.len() - 1
+}
+
+/// Finds the image a target names and works out the size it takes, given
+/// the `img` element's style and the width available to it.
+priv fn place_image(
+    mut images: Images,
+    doc: pmd.Document,
+    target: str,
+    style: pmd.style.Style,
+    available: i64,
+) -> Placed fails { Problem } {
+    if !target.starts_with("asset:") {
+        fail Problem { code: "external-image", message: "image `$target` is not an embedded asset" }
+    }
+    let index = image_index(mut images, doc, target["asset:".len()..])?
+    let natural = ImageSize { width: images.list[index].width, height: images.list[index].height }
+    let size = fitted_image(natural, style.width.resolve(available), style.height.resolve(available), available)
+    Placed { width: size.width, above: size.height, below: 0, paint: .Image(index) }
+}
+
+/// The size of an image with these sizes in its style, and none wider than
+/// the width available to it.
+priv fn fitted_image(natural: ImageSize, width: Option<i64>, height: Option<i64>, available: i64) -> ImageSize {
+    let size = match (width, height) {
+        (.None, .None) => natural
+        (.Some(w), .None) => {
+            ImageSize { width: w, height: pmd.style.mul_div_round(natural.height, w, natural.width) }
+        }
+        (.None, .Some(h)) => {
+            ImageSize { width: pmd.style.mul_div_round(natural.width, h, natural.height), height: h }
+        }
+        (.Some(w), .Some(h)) => ImageSize { width: w, height: h }
+    }
+    let most = std.num.max(available, 0)
+    if size.width <= most { return size }
+    ImageSize { width: most, height: pmd.style.mul_div_round(size.height, most, size.width) }
+}
+
+priv fn load_image(doc: pmd.Document, id: str) -> Image fails { Problem } {
+    let .Some(asset) = doc.asset(id) else {
+        fail Problem { code: "unknown-asset", message: "no asset has the id `$id`" }
+    }
+    let bytes = match try asset.bytes() {
+        .Ok(bytes) => bytes
+        .Err(e) => fail Problem { code: e.code, message: e.message }
+    }
+    let media_type: view str = asset.media_type
+    let size: Option<ImageSize> = if media_type == "image/png" {
+        in_units(png_size(bytes))
+    } else if media_type == "image/jpeg" {
+        in_units(jpeg_size(bytes))
+    } else if media_type == "image/svg+xml" {
+        if (try std.bytes.to_str(bytes)).ok() is .Some(text) { svg_size(text) } else { .None }
+    } else {
+        fail bad_image(id, "is `$media_type`, not a PNG, JPEG or SVG image")
+    }
+    let .Some(found) = size else { fail bad_image(id, "does not say how large it is") }
+    if found.width <= 0 || found.height <= 0 { fail bad_image(id, "has no width or no height") }
+    Image { id: id[..].clone(), media_type: media_type.to_owned(), bytes, width: found.width, height: found.height }
+}
+
+/// A size in pixels, as units.
+priv fn in_units(pixels: Option<ImageSize>) -> Option<ImageSize> {
+    let size = pixels?
+    .Some(ImageSize { width: size.width * PIXEL, height: size.height * PIXEL })
+}
+
+priv const PNG_SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+/// The width and height in the `IHDR` chunk, which is always first.
+priv fn png_size(bytes: [u8]) -> Option<ImageSize> {
+    if bytes.len() < 24 || !bytes.starts_with(PNG_SIGNATURE) || bytes[12..16] != b"IHDR" { return .None }
+    .Some(ImageSize {
+        width: std.bytes.load_u32_be(bytes, 16).to_i64()
+        height: std.bytes.load_u32_be(bytes, 20).to_i64()
+    })
+}
+
+/// The width and height in the first frame header.
+priv fn jpeg_size(bytes: [u8]) -> Option<ImageSize> {
+    if bytes.len() < 2 || bytes[0] != 0xff || bytes[1] != 0xd8 { return .None }
+    let at: u64 = 2
+    loop {
+        if at >= bytes.len() || bytes[at] != 0xff { return .None }
+        // Any number of fill bytes may come before a marker.
+        while at + 1 < bytes.len() && bytes[at + 1] == 0xff { at += 1 }
+        if at + 1 >= bytes.len() { return .None }
+        let marker = bytes[at + 1]
+        at += 2
+        // Markers that stand alone.
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) { continue }
+        // The image data or the end came before any frame header.
+        if marker == 0xd9 || marker == 0xda { return .None }
+        let frame = marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc
+        if frame {
+            if at + 7 > bytes.len() { return .None }
+            return .Some(ImageSize {
+                width: std.bytes.load_u16_be(bytes, at + 5).to_i64()
+                height: std.bytes.load_u16_be(bytes, at + 3).to_i64()
+            })
+        }
+        if at + 2 > bytes.len() { return .None }
+        let length = std.bytes.load_u16_be(bytes, at).to_u64()
+        if length < 2 { return .None }
+        at += length
+    }
+}
+
+/// The offset of the first character from `at` on that is no white space.
+priv fn skip_white(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let next = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(next.c) { break }
+        at += next.len
+    }
+    at
+}
+
+/// `s` without the white space at its start and at its end.
+priv fn trim_white(s: str) -> view str {
+    let start = skip_white(s, 0)
+    let end = s.len()
+    while end > start {
+        let last = s.char_start_before(end)
+        if !std.text.is_whitespace(std.text.decode_char(s, last).c) { break }
+        end = last
+    }
+    s[start..end]
+}
+
+/// A decimal number scaled by a million, and the offset after it.
+@derive(Copy, Eq, Show)
+priv struct SvgNumber { value: i64, end: u64 }
+
+/// Reads a decimal number at the start of `s`, to six decimal places.
+priv fn svg_number(s: str) -> Option<SvgNumber> {
+    let b: [u8] = s
+    let start: u64 = if s.starts_with("+") { 1 } else { 0 }
+    let whole = s.skip_bytes(start, { b => std.text.is_ascii_digit(b) })
+    let end = whole
+    if whole < b.len() && b[whole] == '.' { end = s.skip_bytes(whole + 1, { b => std.text.is_ascii_digit(b) }) }
+    let decimals = if end > whole { end - whole - 1 } else { 0 }
+    if whole - start + decimals == 0 || whole - start > 12 { return .None }
+    let value: i64 = 0
+    for i in start..whole { value = value * 10 + (b[i] - '0').to_i64() }
+    for place in 0u64..6 {
+        value *= 10
+        if place < decimals { value += (b[whole + 1 + place] - '0').to_i64() }
+    }
+    .Some(SvgNumber { value, end })
+}
+
+/// A length as SVG's `width` and `height` write it, in units.
+priv fn svg_length(s: str) -> Option<i64> {
+    let written = trim_white(s)
+    let number = svg_number(written)?
+    let unit: view str = written[number.end..]
+    if unit == "" || unit == "px" { return .Some(pmd.style.mul_div_round(number.value, PIXEL, 1_000_000)) }
+    if unit == "pt" { return .Some(pmd.style.mul_div_round(number.value, 1000, 1_000_000)) }
+    if unit == "in" { return .Some(pmd.style.mul_div_round(number.value, 72_000, 1_000_000)) }
+    if unit == "mm" { return .Some(pmd.style.mul_div_round(number.value, 360_000, 127_000_000)) }
+    if unit == "cm" { return .Some(pmd.style.mul_div_round(number.value, 3_600_000, 127_000_000)) }
+    .None
+}
+
+/// The size of an SVG image: its `width` and `height` if both are lengths,
+/// and otherwise the size of its `viewBox`.
+priv fn svg_size(text: str) -> Option<ImageSize> {
+    let b: [u8] = text
+    let len = b.len()
+    let at = svg_root(text)?
+    let width: Option<i64> = .None
+    let height: Option<i64> = .None
+    let view_box: Option<ImageSize> = .None
+    loop {
+        at = skip_white(text, at)
+        if at >= len || b[at] == '>' || text.matches_at(at, "/>") { break }
+        let equals = text.find_byte_in(at, len, '=')
+        if equals == len { return .None }
+        let name: view str = text[at..equals]
+        let open = skip_white(text, equals + 1)
+        if open >= len || (b[open] != '"' && b[open] != '\'') { return .None }
+        let close = text.find_byte_in(open + 1, len, b[open])
+        if close == len { return .None }
+        let value: view str = text[open + 1..close]
+        let name = trim_white(name)
+        if name == "width" {
+            width = svg_length(value)
+        } else if name == "height" {
+            height = svg_length(value)
+        } else if name == "viewBox" && view_box_numbers(value) is .Some(numbers) {
+            view_box = numbers.size
+        }
+        at = close + 1
+    }
+    if width is .Some(width) && height is .Some(height) { return .Some(ImageSize { width, height }) }
+    view_box
+}
+
+/// The offset after the name of the root element, which is `svg`. The XML
+/// declaration, comments and the document type come before it.
+priv fn svg_root(text: str) -> Option<u64> {
+    let len = text.len()
+    let at: u64 = 0
+    while text.matches_at(at, "\u{feff}") { at += "\u{feff}".len() }
+    loop {
+        at = skip_white(text, at)
+        if text.matches_at(at, "<?") {
+            at = text.find_sub_in(at + 2, len, "?>")? + 2
+        } else if text.matches_at(at, "<!--") {
+            at = text.find_sub_in(at + 4, len, "-->")? + 3
+        } else if text.matches_at(at, "<!") {
+            let close = text.find_byte_in(at, len, '>')
+            if close == len { return .None }
+            // An internal subset: the declaration ends after its closing bracket.
+            if text.find_byte_in(at, close, '[') < close {
+                close = text.find_byte_in(text.find_byte_in(at, len, ']'), len, '>')
+                if close == len { return .None }
+            }
+            at = close + 1
+        } else {
+            break
+        }
+    }
+    if !text.matches_at(at, "<svg") { return .None }
+    at += "<svg".len()
+    if at >= len { return .None }
+    let next = text.byte(at)
+    if std.text.is_ascii_space(next) || next == '>' || next == '/' { .Some(at) } else { .None }
+}
+
+/// What a `viewBox` of four numbers says of the size, which may be nothing.
+@derive(Copy, Eq, Show)
+priv struct ViewBox { size: Option<ImageSize> }
+
+/// Reads a `viewBox`, or gives `None` if it does not have four parts.
+priv fn view_box_numbers(value: str) -> Option<ViewBox> {
+    let parts: Vec<view str> = []
+    let b: [u8] = value
+    let from: u64 = 0
+    for at in 0..b.len() + 1 {
+        if at < b.len() && b[at] != ',' && !std.text.is_ascii_space(b[at]) { continue }
+        if at > from { parts.push(value[from..at]) }
+        from = at + 1
+    }
+    if parts.len() != 4 { return .None }
+    let plain = !ends_with_letter(parts[2]) && !ends_with_letter(parts[3])
+    if plain && svg_length(parts[2]) is .Some(width) && svg_length(parts[3]) is .Some(height) {
+        return .Some(ViewBox { size: .Some(ImageSize { width, height }) })
+    }
+    .Some(ViewBox { size: .None })
+}
+
+/// Whether the last character of `s`, which is not empty, is a letter.
+priv fn ends_with_letter(s: str) -> bool {
+    std.text.is_alphabetic(std.text.decode_char(s, s.char_start_before(s.len())).c)
+}
