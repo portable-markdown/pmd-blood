@@ -50,7 +50,9 @@ pub fn parse(source: str, options: Options) -> Parsed {
     let link_ref_expansion_limit = std.num.max(source.len(), 100_000)
     let p = SecondPass { options, tree: blocks.tree, allocs: blocks.allocs, link_ref_expansion_limit }
     reset_tree(mut p.tree)
-    let events: Vec<Spanned> = []
+    // A node has no more than two events. A list that grows as they come would
+    // take nearly twice the memory.
+    let events: Vec<Spanned> = Vec.with_capacity(2 * p.tree.nodes.len())
     while next_event(mut p, source) is .Some(event) { events.push(event) }
     Parsed { events, definitions: std.mem.take(mut p.allocs.refdefs) }
 }
