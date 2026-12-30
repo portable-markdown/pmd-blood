@@ -1,0 +1,89 @@
+/// Page margin boxes: section 3.6 of `LAYOUT.md`.
+namespace pmd.layout
+
+/// The number of a page, how it is written, and the number of the last page
+/// that is numbered in one run with it.
+@derive(Copy, Eq, Show)
+priv struct PageNumber {
+    number: u64
+    style: pmd.style.CounterStyle
+    last: u64
+}
+
+/// Adds the margin boxes to every page. They are painted after the body and
+/// do not move it, so the number of pages is already final.
+@overflow(wrap)
+priv fn paint_margins(
+    doc: pmd.Document,
+    sheet: pmd.style.Stylesheet,
+    fonts: Fonts,
+    mut shaper: Shaper,
+    page: pmd.style.Page,
+    numbers: [PageNumber],
+    mut pages: Vec<Vec<Item>>,
+    mut warnings: Vec<pmd.Error>,
+) fails { pmd.Error } {
+    let left = page.margin_left
+    let content_width = page.width - page.margin_left - page.margin_right
+    // The rule of each box that was already reported as too wide.
+    let reported: Vec<u64> = []
+
+    for index in 0..pages.len() {
+        for position in pmd.style.MARGIN_POSITIONS {
+            let .Some(margin_box) = sheet.margin_box(position, index == 0) else { continue }
+            let line = margin_box.line
+            let content = margin_text(doc, margin_box, numbers[index])?
+            if content.is_empty() { continue }
+
+            // One line of text, with its spaces kept and no line breaking.
+            let style = sheet.margin_box_style(margin_box)
+            let builder = new_para(true)
+            let span = add_span(mut builder, style, false, fonts)
+            add_text(mut builder, span, content)
+            try {
+                let prepared = prepare_para(finish_para(builder), fonts, mut shaper)?
+
+                let width = para_width(prepared)
+                if width > content_width && !reported.contains(line) {
+                    reported.push(line)
+                    let message = "a margin box is wider than the page's content area"
+                    warnings.push(pmd.Error.new(line, "overfull-line", message))
+                }
+                let x = match position.align() {
+                    .Center => left + (content_width - width).div_floor(2)
+                    .End => left + content_width - width
+                    .Start | .Justify => left
+                }
+                // The line is centred vertically in its margin.
+                let top = if position.is_top() { 0 } else { page.height - page.margin_bottom }
+                let margin = if position.is_top() { page.margin_top } else { page.margin_bottom }
+                let line_top = top + (margin - style.line()).div_floor(2)
+                let baseline = line_top + text_baseline(style, fonts)?
+                pages[index].append_move(place_para(prepared, x, baseline, fonts, shaper))
+            } catch {
+                problem => fail pmd.Error.new(line, move problem.code, move problem.message)
+            }
+        }
+    }
+}
+
+/// The text of a margin box on the page with this number.
+priv fn margin_text(doc: pmd.Document, margin_box: pmd.style.MarginBox, page: PageNumber) -> str fails { pmd.Error } {
+    let text = std.text.Builder.new()
+    for part in margin_box.content {
+        match part {
+            .Text(written) => text.push_str(written)
+            // Without a style of its own, a counter is written as the page's
+            // label is.
+            .Page(style) => text.push_str((style ?? page.style).format(page.number))
+            .Pages(style) => text.push_str((style ?? page.style).format(page.last))
+            .Meta(key) => {
+                let .Some(value) = doc.meta_value(key) else {
+                    fail pmd.Error.new(margin_box.line, "unknown-meta", "the meta section has no `$key`")
+                }
+                text.push_str(value)
+            }
+        }
+    }
+    text.finish()
+}
