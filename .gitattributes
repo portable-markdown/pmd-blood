@@ -5,3 +5,4 @@
 *.jpg binary
 pkg/pmd/entity_names.blood linguist-generated
 pkg/style/default.blood linguist-generated
+pkg/compile/fonts/**/*.blood linguist-generated -diff

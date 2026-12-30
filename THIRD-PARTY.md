@@ -59,3 +59,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
+
+## The fonts
+
+The fonts in [`pkg/compile/fonts`](pkg/compile/fonts), which the compiler embeds, are Noto fonts, under the [SIL Open Font License 1.1](pkg/compile/fonts/OFL.txt). So are the `.blood` files there, which hold the same.
