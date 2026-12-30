@@ -1,0 +1,24 @@
+namespace pmd.layout
+
+test "numbers strings and dates are written as pdf writes them" {
+    assert thousandths(70866) == "70.866"
+    assert thousandths(11000) == "11"
+    assert thousandths(-500) == "-0.5"
+    assert thousandths(0) == "0"
+    assert thousandths(1050) == "1.05"
+    assert text_string("Q3 (draft) \\ 1") == "(Q3 \\(draft\\) \\\\ 1)"
+    assert text_string("Año") == "<FEFF004100F1006F>"
+    assert text_string("😀") == "<FEFFD83DDE00>"
+    assert pdf_date("2026-10-05") == "D:20261005"
+    assert pdf_date("2026-10-05T14:30:00Z") == "D:20261005143000Z"
+    assert pdf_date("2026-10-05T14:30:00+02:00") == "D:20261005143000+02'00'"
+    assert pdf_date("2026-10-05T14:30:00-05:30") == "D:20261005143000-05'30'"
+    assert font_name("serif bold/1") == "serif_bold_1"
+}
+
+test "a name says any text" {
+    assert pdf_name("vegetarian") == "/vegetarian"
+    assert pdf_name("extra large") == "/extra#20large"
+    assert pdf_name("a/b#(c)") == "/a#2Fb#23#28c#29"
+    assert pdf_name("caf\u{e9}") == "/caf#C3#A9"
+}

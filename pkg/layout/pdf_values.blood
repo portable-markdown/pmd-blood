@@ -1,0 +1,106 @@
+/// How a PDF file writes numbers, texts, names, colours and dates.
+namespace pmd.layout
+
+/// Formats units as points, with as many decimals as are needed.
+priv fn pt(units: i64) -> str { thousandths(units) }
+
+/// Writes a number of thousandths as a decimal number.
+priv fn thousandths(value: i64) -> str {
+    let text = if value < 0 { "-" } else { "" }
+    let size = value.unsigned_abs()
+    text.push_u64(size / 1000)
+    let rest = size % 1000
+    if rest == 0 { return text }
+    let digits: u64 = 3
+    while rest % 10 == 0 {
+        rest /= 10
+        digits -= 1
+    }
+    text.push_byte('.')
+    text.push_u64_pad_start(rest, digits, std.text.Char('0'))
+    text
+}
+
+/// A text string of a PDF dictionary: plain if it is printable ASCII, and
+/// UTF-16 otherwise.
+priv fn text_string(text: str) -> str {
+    let bytes: [u8] = text
+    if bytes.any({ byte => byte < 0x20 || byte >= 0x7f }) { return "<FEFF${utf16_hex(text)}>" }
+    let out = std.text.Builder.with_capacity(text.len() + 2)
+    out.push_byte('(')
+    let from: u64 = 0
+    for at in 0..bytes.len() {
+        if bytes[at] is '(' | ')' | '\\' {
+            out.push_str(text[from..at])
+            out.push_byte('\\')
+            from = at
+        }
+    }
+    out.push_str(text[from..])
+    out.push_byte(')')
+    out.finish()
+}
+
+/// The text in UTF-16, with four digits for each number of it.
+priv fn utf16_hex(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len() * 4)
+    for unit in std.utf16.utf8_to_utf16(text) { out.push_hex(unit.to_u64(), 4, .Upper) }
+    out.finish()
+}
+
+/// A colour as the three numbers of a PDF operator.
+priv fn rgb_numbers(color: pmd.Rgb) -> str {
+    let part: fn(u8) -> str = { value =>
+        thousandths(pmd.style.mul_div_round(value.to_i64(), 1000, 255))
+    }
+    "${part(color.r)} ${part(color.g)} ${part(color.b)}"
+}
+
+/// A PDF name for any text. A byte that a name cannot hold as it is, is
+/// written as its number.
+priv fn pdf_name(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len() + 1)
+    out.push_byte('/')
+    for byte in std.bytes.of_str(text) {
+        let sign = byte is '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '/' | '%' | '#'
+        if byte > 0x20 && byte < 0x7f && !sign {
+            out.push_byte(byte)
+        } else {
+            out.push_byte('#')
+            out.push_hex(byte.to_u64(), 2, .Upper)
+        }
+    }
+    out.finish()
+}
+
+/// The name of a font in the PDF: the id of its asset, with only the
+/// characters a PDF name takes as they are.
+priv fn font_name(asset: str) -> str {
+    let out = std.text.Builder.with_capacity(asset.len())
+    for ch in asset.chars() {
+        let code: u32 = ch
+        let kept = code < 128 && (std.text.is_ascii_alnum(code.to_u8()) || code is '-' | '_' | '.')
+        if kept { out.push_char(ch) } else { out.push_byte('_') }
+    }
+    out.finish()
+}
+
+/// A date of the meta section as PDF writes dates.
+priv fn pdf_date(date: str) -> str {
+    let bytes: [u8] = date
+    // The time starts after a `T`, and ends where its zone starts.
+    let zone = bytes.find_byte(0, bytes.len(), 'T')
+    while zone < bytes.len() && !(bytes[zone] is 'Z' | '+' | '-') { zone += 1 }
+    let out = std.text.Builder.from_str("D:")
+    for byte in bytes[..zone] {
+        if std.text.is_ascii_digit(byte) { out.push_byte(byte) }
+    }
+    let colon = bytes.find_byte(zone, bytes.len(), ':')
+    out.push_str(date[zone..colon])
+    if colon < bytes.len() {
+        out.push_byte('\'')
+        out.push_str(date[colon + 1..])
+        out.push_byte('\'')
+    }
+    out.finish()
+}
