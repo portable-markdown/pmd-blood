@@ -1,0 +1,62 @@
+/// Changes to the text of a file that a tool makes for its writer.
+namespace pmd
+
+/// The file `src` with every cell that a formula is about holding what the
+/// formula gives: section 3.5 of `SPEC.md`. A cell keeps its width where the
+/// new number fits in it. Nothing else in the file changes.
+///
+/// A formula reads the numbers as the cells hold them, so a cell that is
+/// worked out from another one is right one round after it. The rounds end
+/// when no cell is left to change.
+pub fn recalculated(src: str) -> str fails { Error } {
+    let text = src[..].clone()
+    // Each round but the last puts at least one cell right for good, unless
+    // the formulas go round in a circle, which the count of lines ends.
+    for _ in 0..count_newlines(src) + 1 {
+        let fixes = formula_fixes(parse(text)?)
+        if fixes.is_empty() { break }
+        let lines = [line.to_owned() for line in parts_between(text, '\n')]
+        let changed = false
+        for fix in fixes {
+            if fix.line > lines.len() { continue }
+            let .Some(written) = with_cell(lines[fix.line - 1], fix.column, fix.value) else { continue }
+            if written == lines[fix.line - 1] { continue }
+            changed = true
+            lines[fix.line - 1] = written
+        }
+        if !changed { break }
+        text = std.text.join(lines, "\n")
+    }
+    text
+}
+
+/// The row `line` of a table with `value` in its cell `column`, counted from
+/// zero. The cells are found as the parser finds them: `\|` is no end of a
+/// cell, and neither is a pipe in the attribute block that ends the row.
+priv fn with_cell(line: str, column: u64, value: str) -> Option<str> {
+    let bytes: [u8] = line
+    let start = (try line.find("|")).ok()? + 1
+    let cell: u64 = 0
+    let at = start
+    while at < bytes.len() {
+        if bytes[at] == '\\' { at += 2; continue }
+        if bytes[at] != '|' { at += 1; continue }
+        if cell == column {
+            let held: view str = line[start..at]
+            let kept = trim_end_white_space(held)
+            // The number keeps its right edge, and the cell its width.
+            let after = if kept.is_empty() { 1 } else { std.num.max(held.len() - kept.len(), 1) }
+            let taken = after + value.len()
+            let before = if held.len() > taken { held.len() - taken } else { 1 }
+            return .Some("${line[..start]}${" ".repeat(before)}$value${" ".repeat(after)}${line[at..]}")
+        }
+        cell += 1
+        at += 1
+        start = at
+        // The row ends here, short of the cell that was asked for.
+        let from = line.skip_bytes(start, { b => b == ' ' || b == '\t' })
+        let to = line.rskip_bytes(line.len(), { b => b == ' ' || b == '\t' })
+        if from < to && parse_attrs(line[from..to]).is_some() { return .None }
+    }
+    .None
+}

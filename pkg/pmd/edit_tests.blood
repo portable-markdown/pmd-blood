@@ -1,0 +1,104 @@
+namespace pmd
+
+/// Its rows are on lines 11 to 17, the lines of the order on 13 and 14.
+priv const INVOICE_FILE: str = """
+    %PMD-0.1
+    %PMD:meta
+    title: Invoice
+    %PMD:body
+    ::: table
+    :: column {name=item}
+    :: column {name=qty type=number}
+    :: column {name=price type=number decimals=2}
+    :: column {name=net type=number decimals=2 is="qty * price"}
+
+    | Item  | Qty | Price |     Net |
+    |:------|----:|------:|--------:|
+    | Paper |  12 |  4.50 |   54.00 |
+    | Toner |  20 | 61.90 | 1238.00 |
+    | Sum   |   < |     < | 1292.00 | {name=subtotal for=net is="sum(above)"}
+    | VAT   |   < |     < |  284.24 | {name=vat for=net is="round(subtotal * 0.22, 2)"}
+    | Total |   < |     < | 1576.24 | {for=net is="subtotal + vat"}
+    :::
+    %PMD:end
+
+    """
+
+/// The codes of the errors of a file, each with its line.
+priv fn file_codes(src: str) -> str fails { Error } { codes_of(check(parse(src)?)) }
+
+test "a file whose numbers are right is given back as it is" {
+    assert recalculated(INVOICE_FILE)? == INVOICE_FILE
+}
+
+test "a cell that was emptied holds its number again" {
+    // The total's cell, and then a line's, which the subtotal sums.
+    for (held, wrong) in [
+        ("| 1576.24 |", "wrong-value 17"),
+        ("|   54.00 |", "wrong-value 13, wrong-value 15"),
+    ] {
+        let emptied = INVOICE_FILE.replace(held, "|         |")
+        assert file_codes(emptied)? == wrong
+        assert recalculated(emptied)? == INVOICE_FILE
+    }
+}
+
+test "a row with no pipe at its start is left as it is" {
+    // Its cells are not where a row has them, and nothing is put in one.
+    let bare = INVOICE_FILE.replace("| Paper |  12 |  4.50 |   54.00 |", "Paper |  12 |  4.50 |   55.00 |")
+    assert file_codes(bare)? == "wrong-value 13, bad-table 13, wrong-value 15"
+    let settled = recalculated(bare)?
+    assert settled.contains("Paper |  12 |  4.50 |   55.00 |")
+    assert file_codes(settled)? == "wrong-value 13, bad-table 13"
+}
+
+test "a changed number goes through every cell that is worked out from it" {
+    let changed = INVOICE_FILE.replace("|  20 |", "|  21 |")
+    assert file_codes(changed)? == "wrong-value 14"
+    let settled = recalculated(changed)?
+    assert file_codes(settled)? == ""
+    let old = parts_between(changed, '\n')
+    let new = parts_between(settled, '\n')
+    let rows = [line.to_owned() for line in new if line.starts_with("|")]
+    assert rows[3..] == [
+        "| Toner |  21 | 61.90 | 1299.90 |"
+        "| Sum   |   < |     < | 1353.90 | {name=subtotal for=net is=\"sum(above)\"}"
+        "| VAT   |   < |     < |  297.86 | {name=vat for=net is=\"round(subtotal * 0.22, 2)\"}"
+        "| Total |   < |     < | 1651.76 | {for=net is=\"subtotal + vat\"}"
+    ]
+    // Nothing but those four cells is different.
+    assert old.len() == new.len()
+    let different = [i for i in 0..old.len() if old[i] != new[i]]
+    assert different == [13, 14, 15, 16]
+}
+
+test "a pipe in the attribute block of a row ends no cell" {
+    let row = r#"| Total | 2 | {for=net is="sum(above)" note="net | gross"}"#
+    assert with_cell(row, 1, "7") == .Some(r#"| Total | 7 | {for=net is="sum(above)" note="net | gross"}"#)
+    // The row is short: it has no third cell to hold the number.
+    assert with_cell(row, 2, "7") == .None
+    assert with_cell("$row  ", 2, "7") == .None
+    // What is not an attribute block is a cell.
+    assert with_cell("| Total | {x | y} |", 1, "7") == .Some("| Total |  7 | y} |")
+
+    // Nothing of such a row is lost, and the checker says what is wrong.
+    let total = r#"| Total |   < |     < | 1576.24 | {for=net is="subtotal + vat"}"#
+    let short = r#"| Total |   < |     < | {for=net is="subtotal + vat" note="net | gross"}"#
+    let changed = INVOICE_FILE.replace(total, short)
+    assert recalculated(changed)? == changed
+    assert file_codes(changed)? == "wrong-value 17, bad-table 17"
+}
+
+test "a cell grows for a number that does not fit and an empty one is filled" {
+    assert with_cell("| a | 1.00 |", 1, "1000.00") == .Some("| a | 1000.00 |")
+    assert with_cell("| a || b |", 1, "7") == .Some("| a | 7 | b |")
+    assert with_cell("| a |      |", 1, "7") == .Some("| a |    7 |")
+    assert with_cell("| a | 1.00 |", 1, "") == .Some("| a |      |")
+    assert with_cell(r"> | a \| b | 1 | {.sum}", 1, "22") == .Some(r"> | a \| b | 22 | {.sum}")
+    assert with_cell("| a | 1 |", 2, "7") == .None
+}
+
+test "a file that cannot be read is not changed" {
+    let .Err(error) = try recalculated("%PMD-0.1\n") else { assert false; return }
+    assert error.code == "missing-end"
+}
