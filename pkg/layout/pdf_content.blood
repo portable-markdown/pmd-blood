@@ -1,0 +1,156 @@
+/// What paints a page of a PDF file, or what a form field shows.
+namespace pmd.layout
+
+/// The content stream of one page, or of what a form field shows.
+priv struct PdfContent {
+    out: std.text.Builder
+    /// The height of the page: places are measured down it.
+    height: i64
+    in_text: bool = false
+    fill: Option<pmd.Rgb> = .None
+    /// The face and the size of the font in force.
+    font: Option<(u64, i64)> = .None
+}
+
+priv fn new_content(height: i64) -> PdfContent {
+    PdfContent { out: std.text.Builder.new(), height }
+}
+
+/// Starts a text object or ends it, if that is not done yet.
+priv fn set_in_text(mut content: PdfContent, on: bool) {
+    if on == content.in_text { return }
+    content.out.push_str(if on { "BT\n" } else { "ET\n" })
+    content.in_text = on
+}
+
+priv fn set_fill(mut content: PdfContent, color: pmd.Rgb) {
+    if content.fill == .Some(color) { return }
+    content.out.push_str("${rgb_numbers(color)} rg\n")
+    content.fill = .Some(color)
+}
+
+/// A rectangle of a page: its top left corner and its size.
+@derive(Copy, Eq, Show)
+priv struct PageBox { x: i64, y: i64, width: i64, height: i64 }
+
+@overflow(wrap)
+priv fn draw_rect(mut content: PdfContent, place: PageBox, color: pmd.Rgb) {
+    set_in_text(mut content, false)
+    set_fill(mut content, color)
+    let bottom = content.height - place.y - place.height
+    let size = "${pt(place.width)} ${pt(place.height)}"
+    content.out.push_str("${pt(place.x)} ${pt(bottom)} $size re f\n")
+}
+
+/// Paints an image in its place. The shapes of a drawing keep their own
+/// units, so the place says how large one of them is.
+@overflow(wrap)
+priv fn draw_image(mut content: PdfContent, place: PageBox, image: u64, drawing: Option<Drawing>) {
+    set_in_text(mut content, false)
+    let bottom = content.height - place.y - place.height
+    let .Some(shapes) = drawing else {
+        let size = "${pt(place.width)} 0 0 ${pt(place.height)}"
+        content.out.push_str("q $size ${pt(place.x)} ${pt(bottom)} cm /Im$image Do Q\n")
+        return
+    }
+    let points: fn(i64) -> f64 = { units => units.to_f64() / 1000.0 }
+    let (width, height) = (points(place.width), points(place.height))
+    let (across, up) = (width / shapes.width, height / shapes.height)
+    if !shapes.stretch {
+        across = std.f64.min(across, up)
+        up = across
+    }
+    // What is left of the place is shared between the two sides.
+    let x = points(place.x) + (width - across * shapes.width) / 2.0
+    let y = points(bottom) + (height - up * shapes.height) / 2.0
+    let size = "${number_text(across, 6)} 0 0 ${number_text(up, 6)}"
+    content.out.push_str("q $size ${number_text(x, 4)} ${number_text(y, 4)} cm /Im$image Do Q\n")
+}
+
+/// Shows a run. Each glyph goes where layout put it: the numbers between
+/// the glyphs make up for what the glyphs' own advances do not give.
+///
+/// `space` is the glyph of a space to show after the run, where it
+/// paints nothing: [[pmd.layout.space_after_word]].
+@overflow(wrap)
+priv fn draw_run(
+    mut content: PdfContent,
+    run: TextRun,
+    font: FontUse,
+    plain: bool,
+    space: Option<u16>,
+) {
+    // Text of no size paints nothing. Its glyphs could not be placed
+    // either: the numbers between them are parts of the size.
+    if run.size == 0 { return }
+    set_in_text(mut content, true)
+    set_fill(mut content, run.color)
+    if content.font != .Some((run.face, run.size)) {
+        content.out.push_str("/F${run.face} ${pt(run.size)} Tf\n")
+        content.font = .Some((run.face, run.size))
+    }
+    content.out.push_str("1 0 0 1 ${pt(run.x)} ${pt(content.height - run.baseline)} Tm\n")
+    if !plain {
+        let after = if space.is_some() { "0020" } else { "" }
+        content.out.push_str("/Span << /ActualText <FEFF${utf16_hex(run.text)}$after> >> BDC\n")
+    }
+    // How far the pen has moved from the start of the run, in millionths of
+    // the font size.
+    let moved: i64 = 0
+    // Whether a string of glyphs is open in the array.
+    let open = false
+    content.out.push_byte('[')
+    for glyph in run.glyphs {
+        // A number in the array moves the pen back by that many
+        // thousandths of the font size. Tenths of them are fine enough.
+        let tenths = pen_tenths(moved, run.x, run.x + glyph.x, run.size)
+        if open && (tenths != 0 || glyph.y != 0) {
+            content.out.push_byte('>')
+            open = false
+        }
+        if tenths != 0 {
+            content.out.push_str(thousandths(tenths * 100))
+            moved -= tenths * 100
+        }
+        let id = glyph.id.to_u16()
+        if glyph.y != 0 {
+            // A glyph off the baseline is shown by itself, raised.
+            content.out.push_str("] TJ ${pt(glyph.y)} Ts [<")
+            content.out.push_hex(id.to_u64(), 4, .Upper)
+            content.out.push_str(">] TJ 0 Ts [")
+        } else {
+            if !open { content.out.push_byte('<') }
+            open = true
+            content.out.push_hex(id.to_u64(), 4, .Upper)
+        }
+        moved += glyph_width(font, id)
+    }
+    if space is .Some(glyph) {
+        if !open { content.out.push_byte('<') }
+        open = true
+        content.out.push_hex(glyph.to_u64(), 4, .Upper)
+    }
+    if open { content.out.push_byte('>') }
+    content.out.push_str("] TJ\n")
+    if !plain { content.out.push_str("EMC\n") }
+}
+
+/// How far the pen is after the place where a glyph goes, in tenths of a
+/// thousandth of the font size, rounded half up. The pen has moved from
+/// `start` by `moved` millionths of the font size.
+@overflow(wrap)
+priv fn pen_tenths(moved: i64, start: i64, place: i64, size: i64) -> i64 {
+    // The way from the start to the place in millionths of the size, rounded
+    // up. A place and a size may be as large as an `i64` holds, so the
+    // product has twice as many bits.
+    let way = if place < start { start - place } else { place - start }
+    let by = size.unsigned_abs()
+    let product = way.to_u64().mul_wide(1_000_000)
+    let wide = std.u64.Wide { hi: product.hi % by, lo: product.lo }
+    let (whole, rest) = std.u64.div_rem_wide(wide, by) ?? (0, 0)
+    let millionths = whole.to_i64()
+    if place < start { millionths = -millionths } else if rest > 0 { millionths += 1 }
+    // A length that is too large for an `i64` may come out below zero.
+    if size < 0 { return -pmd.style.mul_div_round(-moved - millionths - 100, 1, 100) }
+    pmd.style.mul_div_round(moved - millionths, 1, 100)
+}
