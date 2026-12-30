@@ -1,0 +1,248 @@
+/// Tests of blocks with columns in whole documents.
+namespace pmd.layout
+
+/// Paragraphs of one line each, `from` to `to`, named `<prefix><n>`.
+priv fn numbered_paragraphs(prefix: str, from: u64, to: u64) -> str {
+    std.text.join(["$prefix$n" for n in from..=to], "\n\n")
+}
+
+/// The style of the tests of columns: lines of 15225 units, of which 45 fit
+/// the page, and two columns of 221772 units with 10000 between them.
+priv const COLUMN_STYLE: str = r"p, h2 { margin: 0; line-height: 15.225pt; }
+cols { column-count: 2; column-gap: 10pt; }"
+
+/// From the start of a column to the start of the next one.
+priv const COLUMN_STEP: i64 = 231_772
+
+/// Whether a page has the first word that is `text`.
+priv fn is_on_page(layout: Layout, page: u64, text: str) -> bool fails { pmd.Error } {
+    page_runs(layout.pages[page]).contains(word_run(layout, text)?)
+}
+
+test "the content of a block fills its columns one after the other" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("::: cols\n${numbered_paragraphs("p", 1, 100)}\n:::", COLUMN_STYLE)?
+        let left = laid.page.margin_left
+        // 45 lines fill the first column and 45 the second, which starts as
+        // high.
+        let first = word_run(laid, "p1")?
+        let last = word_run(laid, "p45")?
+        let next = word_run(laid, "p46")?
+        assert (first.x, last.x, next.x) == (left, left, left + COLUMN_STEP)
+        assert next.baseline == first.baseline
+        assert last.baseline == first.baseline + 44 * 15_225
+        // The other ten are on the second page, five in each column.
+        assert laid.pages.len() == 2
+        assert is_on_page(laid, 1, "p91")? && is_on_page(laid, 1, "p100")?
+        assert !is_on_page(laid, 1, "p90")?
+        let one = word_run(laid, "p91")?
+        let six = word_run(laid, "p96")?
+        assert (one.x, six.x) == (left, left + COLUMN_STEP)
+        assert (one.baseline, six.baseline) == (first.baseline, first.baseline)
+        assert word_run(laid, "p95")?.baseline == first.baseline + 4 * 15_225
+
+        // A line is as wide as its column and no wider.
+        let laid = lay("::: cols\n${"word ".repeat(200)}\n:::", COLUMN_STYLE)?
+        let in_first: u64 = 0
+        let in_second: u64 = 0
+        for run in all_runs(laid) {
+            if run.x >= left + COLUMN_STEP {
+                in_second += 1
+                continue
+            }
+            in_first += 1
+            let end = run.x + run.glyphs[run.glyphs.len() - 1].x
+            assert end < left + COLUMN_STEP - 10_000
+        }
+        assert in_first > 0 && in_second > 0
+    }
+}
+
+/// Where a word starts, from the start of the content area, and its baseline.
+priv fn column_place(layout: Layout, text: str) -> (i64, i64) fails { pmd.Error } {
+    let run = word_run(layout, text)?
+    (run.x - layout.page.margin_left, run.baseline)
+}
+
+test "columns are made equal above a block that takes all of them" {
+    provide { std.sys.SystemFs } {
+        let above = numbered_paragraphs("p", 1, 6)
+        let under = numbered_paragraphs("q", 1, 5)
+        let inside = "$above\n\n## Across {.wide}\n\n$under"
+        let style = "$COLUMN_STYLE\nh2.wide { column-span: all; text-align: center; }"
+        let laid = lay("before\n\n::: cols\n$inside\n:::\n\nafter", style)?
+        assert laid.pages.len() == 1
+        let top = column_place(laid, "before")?.1 + 15_225
+        // Three and three above the heading.
+        assert column_place(laid, "p1")? == (0, top)
+        assert column_place(laid, "p3")? == (0, top + 2 * 15_225)
+        assert column_place(laid, "p4")? == (COLUMN_STEP, top)
+        assert column_place(laid, "p6")? == (COLUMN_STEP, top + 2 * 15_225)
+        // The heading is under them, in the middle of the whole width.
+        let heading = column_place(laid, "Across")?
+        assert heading.1 > column_place(laid, "p6")?.1
+        assert heading.0 > COLUMN_STEP / 2 && heading.0 < COLUMN_STEP
+        // Three and two under it: the first columns are the fuller ones.
+        let first = column_place(laid, "q1")?
+        let third = column_place(laid, "q3")?
+        assert first.0 == 0
+        assert third.0 == 0
+        assert column_place(laid, "q4")? == (COLUMN_STEP, first.1)
+        assert first.1 > heading.1
+        // What follows the block is under its tallest column.
+        assert column_place(laid, "after")? == (0, third.1 + 15_225)
+
+        // A block that is not a child of the block with columns stays in its
+        // column.
+        let nested = "::: cols\np1\n\n::: note\n## Across {.wide}\n:::\n\np2\n:::"
+        let laid = lay(nested, style)?
+        // It is in the second column, which starts as high as the first.
+        let across = column_place(laid, "Across")?
+        let after = column_place(laid, "p2")?
+        assert across.0 > COLUMN_STEP
+        assert across.1 < after.1
+        assert after.0 == COLUMN_STEP
+    }
+}
+
+test "the last columns are made equal only if the block asks for it" {
+    provide { std.sys.SystemFs } {
+        let body = "::: cols\n${numbered_paragraphs("p", 1, 10)}\n:::\n\nafter"
+        let laid = lay(body, COLUMN_STYLE)?
+        let left = laid.page.margin_left
+        assert word_run(laid, "p6")?.x == left + COLUMN_STEP
+        assert word_run(laid, "p6")?.baseline == word_run(laid, "p1")?.baseline
+        assert word_run(laid, "after")?.baseline == word_run(laid, "p5")?.baseline + 15_225
+
+        let laid = lay(body, "$COLUMN_STYLE\ncols { column-fill: auto; }")?
+        assert word_run(laid, "p10")?.x == left
+        assert word_run(laid, "after")?.baseline == word_run(laid, "p10")?.baseline + 15_225
+    }
+}
+
+test "a cut between columns can be asked for" {
+    provide { std.sys.SystemFs } {
+        let body = "::: cols\np1\n\np2\n\n## Next {.next}\n\np3\n:::\n\n## Later {.next}"
+        let laid = lay(body, "$COLUMN_STYLE\nh2.next { break-before: column; }")?
+        let left = laid.page.margin_left
+        let next = word_run(laid, "Next")?
+        let second = word_run(laid, "p2")?
+        assert next.x == left + COLUMN_STEP
+        assert next.baseline < second.baseline
+        assert word_run(laid, "p1")?.baseline < second.baseline
+        // Where there are no columns, it asks for nothing.
+        assert laid.pages.len() == 1
+        assert word_run(laid, "Later")?.baseline > word_run(laid, "p3")?.baseline
+
+        // A cut of the page ends the columns of the page.
+        let laid = lay(body, "$COLUMN_STYLE\nh2.next { break-before: page; }")?
+        assert laid.pages.len() == 3
+        assert word_run(laid, "Next")?.x == left
+    }
+}
+
+test "a cut between columns asked for outside columns leaves other wishes alone" {
+    provide { std.sys.SystemFs } {
+        // 44 lines, then a heading on the page's last line: it stays with the
+        // paragraph after it, which goes to the next page.
+        let body = "${numbered_paragraphs("p", 1, 44)}\n\n## Keep\n\nafter"
+        let style = "$COLUMN_STYLE\nh2 { break-after: avoid; }"
+        let plain = lay(body, style)?
+        assert page_texts(plain, 1)[0] == "Keep"
+        let asked = lay(body, "$style\np { break-before: column; }")?
+        assert asked.pages == plain.pages
+
+        // Nor does it undo what the first block inside asks for.
+        let body = "${numbered_paragraphs("p", 1, 45)}\n\n::: note\n## Inner\n:::"
+        let note = "note { margin: 0; padding: 0; border: none; break-before: column; }"
+        let laid = lay(body, "$COLUMN_STYLE\nh2 { break-before: avoid; }\n$note")?
+        assert page_texts(laid, 1)[0] == "p45"
+    }
+}
+
+/// The rectangles of the first page in one colour.
+priv fn boxes_on_first_page(layout: Layout, wanted: pmd.Rgb) -> Vec<ItemBox> {
+    let found: Vec<ItemBox> = []
+    for item in layout.pages[0] {
+        if item is .Rect { x, y, width, height, color } && color == wanted {
+            found.push(ItemBox { x, y, width, height })
+        }
+    }
+    found
+}
+
+test "a box around columns is painted once and a box in them in each column" {
+    provide { std.sys.SystemFs } {
+        let around = "cols { background-color: #112233; padding: 5pt; }"
+        let inside = "note { background-color: #445566; padding: 0; margin: 0; border: none; }"
+        let style = "$COLUMN_STYLE\n$around\n$inside"
+        let laid = lay("::: cols\n${numbered_paragraphs("p", 1, 8)}\n:::", style)?
+        let page = laid.page
+        let left = page.margin_left
+        // Four lines in each column, and the padding above and under them.
+        assert boxes_on_first_page(laid, test_color(0x11, 0x22, 0x33)) == [
+            ItemBox {
+                x: left
+                y: page.margin_top
+                width: page.width - left - page.margin_right
+                height: 4 * 15_225 + 10_000
+            }
+        ]
+        assert word_run(laid, "p5")?.x == left + 5_000 + COLUMN_STEP - 5_000
+
+        // A note of eight lines, cut by the end of the first column.
+        let laid = lay("::: cols\n::: note\n${numbered_paragraphs("p", 1, 8)}\n:::\n:::", style)?
+        let width = COLUMN_STEP - 10_000 - 5_000
+        let x = left + 5_000
+        let y = page.margin_top + 5_000
+        assert boxes_on_first_page(laid, test_color(0x44, 0x55, 0x66)) == [
+            ItemBox { x, y, width, height: 4 * 15_225 }
+            ItemBox { x: x + COLUMN_STEP - 5_000, y, width, height: 4 * 15_225 }
+        ]
+    }
+}
+
+/// The place of a word among the words of a layout.
+priv fn word_place(texts: [str], wanted: str) -> u64 fails { pmd.Error } {
+    let .Some(place) = texts.find_index({ text => text == wanted }) else {
+        fail pmd.Error.new(0, "no-word", "no word `$wanted`")
+    }
+    place
+}
+
+test "a table that goes on in the next column starts with its header again" {
+    provide { std.sys.SystemFs } {
+        let rows = std.text.join(["| r$n | $n |" for n in 1u64..=60], "\n")
+        let laid = lay("::: cols\n| Name | Value |\n|:--|--:|\n$rows\n:::", COLUMN_STYLE)?
+        assert laid.pages.len() == 1
+        let headers = [run.clone() for run in all_runs(laid) if run.text == "Name"]
+        assert headers.len() == 2
+        assert headers[1].x == headers[0].x + COLUMN_STEP
+        assert headers[1].baseline == headers[0].baseline
+        // The rows are shared between the columns, and read down the first one
+        // first.
+        let texts = all_texts(laid)
+        assert word_place(texts, "r30")? < word_place(texts, "r31")?
+        assert word_run(laid, "r31")?.x == word_run(laid, "r1")?.x + COLUMN_STEP
+        assert word_run(laid, "r31")?.baseline == word_run(laid, "r1")?.baseline
+    }
+}
+
+test "columns are refused where they cannot be" {
+    provide { std.sys.SystemFs } {
+        let body = "::: cols\ntext\n:::"
+        assert code_of(body, "$COLUMN_STYLE\ncols p { column-count: 2; }")? == "nested-columns"
+        // A block that takes all the columns is not in them, and may have its
+        // own.
+        let style = "$COLUMN_STYLE\ncols p { column-count: 2; column-span: all; }"
+        assert lay(body, style)?.pages.len() == 1
+        assert code_of("text", "p { column-count: 0; }")? == "bad-style"
+        assert code_of("text", "p { column-gap: -1pt; }")? == "bad-style"
+        assert code_of("text", "p { column-span: 2; }")? == "bad-style"
+        // A table has no columns of this kind.
+        let laid = lay("| a | b |\n|:--|:--|\n| c | d |", "table { column-count: 2; }")?
+        let c = word_run(laid, "c")?
+        assert c.baseline == word_run(laid, "d")?.baseline
+        assert word_run(laid, "a")?.baseline < c.baseline
+    }
+}

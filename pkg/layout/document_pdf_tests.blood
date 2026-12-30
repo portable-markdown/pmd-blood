@@ -1,0 +1,359 @@
+/// Tests of the PDF files that whole documents give.
+namespace pmd.layout
+
+/// The objects of a PDF file, each as it was before it was packed.
+priv fn unpacked_objects(pdf: [u8]) -> Vec<Vec<u8>> fails { pmd.Error } {
+    let .Some(objects) = unpack(pdf) else { fail pmd.Error.new(0, "bad-pdf", "the file cannot be read") }
+    objects
+}
+
+/// The objects of a PDF file, one after the other.
+priv fn loose_objects(pdf: [u8]) -> Vec<u8> fails { pmd.Error } {
+    let loose: Vec<u8> = []
+    for object in unpacked_objects(pdf)? {
+        if loose.len() > 0 { loose.push('\n') }
+        loose.append_copy(object)
+    }
+    loose
+}
+
+/// Whether `part` is in the objects of a PDF file.
+priv fn objects_hold(objects: [u8], part: str) -> bool {
+    std.bytes.find(objects, 0, objects.len(), part) < objects.len()
+}
+
+/// Checks the frame of a PDF file: its first and last lines, and that every
+/// object is where the table at the end says. Gives the number of objects
+/// but those that pack the others and the table.
+priv fn count_objects(pdf: [u8]) -> u64 needs { std.test.Asserts } fails { pmd.Error } {
+    assert pdf.starts_with(b"%PDF-1.7\n")
+    assert pdf.ends_with(b"\n%%EOF\n")
+    let count: u64 = 0
+    for object in unpacked_objects(pdf)? {
+        let body: [u8] = object
+        if !body.starts_with(b"<< /Type /ObjStm ") && !body.starts_with(b"<< /Type /XRef ") { count += 1 }
+    }
+    count
+}
+
+/// Checks that each of `parts` is in the objects of a PDF file.
+priv fn holds_all(pdf: [u8], parts: [str]) needs { std.test.Asserts } fails { pmd.Error } {
+    let objects = loose_objects(pdf)?
+    for part in parts { std.test.assert_eq(part, objects_hold(objects, part), true) }
+}
+
+/// Checks that none of `parts` is in the objects of a PDF file.
+priv fn holds_none(pdf: [u8], parts: [str]) needs { std.test.Asserts } fails { pmd.Error } {
+    let objects = loose_objects(pdf)?
+    for part in parts { std.test.assert_eq(part, objects_hold(objects, part), false) }
+}
+
+/// The PDF file that the layout section of a document gives.
+priv fn recorded_pdf(src: str, record: str) -> Vec<u8> fails { pmd.Error } {
+    let doc = with_record(src, record)?
+    paint(doc)?.pdf(doc)?
+}
+
+test "a pdf holds the pages with their fonts and what the meta section says" {
+    provide { std.sys.SystemFs } {
+        let src = sample_text("invoice")?
+        let doc = pmd.parse(src)?
+        let laid = layout(doc)?
+        let pdf = laid.pdf(doc)?
+        // The catalogue, the pages, the information, the resources, a page with
+        // its content and its one link, five objects for each of three fonts,
+        // and the outline with its three headings. Then the tree of the
+        // document: its root, its 71 elements, and the way from the content of
+        // the page to them.
+        assert count_objects(pdf)? == 4 + 3 + 3 * 5 + 4 + 73
+        holds_all(pdf, [
+            "/Type /Pages /Count 1 "
+            "/MediaBox [0 0 595.276 841.89]"
+            "/Title (Invoice 2026-0412)"
+            "/Author (Northwind Paper Ltd)"
+            "/CreationDate (D:20261201)"
+            "/Lang (en)"
+            "/PageLabels << /Nums [0 << /P (1) >> ]"
+            // A font's name follows six letters that stand for its glyphs in use.
+            "+serif-bold /Encoding /Identity-H"
+            "/Subtype /CIDFontType2 /BaseFont /"
+            "+serif-italic /CIDSystemInfo"
+            "/CIDToGIDMap /Identity"
+            // The ids of the document are places that a link to the PDF can name.
+            "(order) ["
+            "(total) ["
+            // The headings are the outline, each under the one it belongs to.
+            " /Outlines "
+            "<< /Type /Outlines /First "
+            "/Title (Invoice 2026-0412) /Parent "
+            "/Title (Deliveries) /Parent "
+            // The link at the foot of the page leads to its top.
+            "/Subtype /Link /Rect ["
+            "/Dest (top) /Contents (order confirmation) /StructParent 1 >>"
+        ])?
+        // The same bytes come every time, and from the layout section as well.
+        assert layout(doc)?.pdf(doc)? == pdf
+        assert recorded_pdf(src, laid.record())? == pdf
+    }
+}
+
+test "a pdf holds only the fonts its pages use" {
+    provide { std.sys.SystemFs } {
+        let doc = pmd.parse(test_document("An office, a café.\n\n`office`", "")?)?
+        let pdf = layout(doc)?.pdf(doc)?
+        let _ = count_objects(pdf)?
+        // Faces that no page uses are left out: here the italic and the bold.
+        let objects = loose_objects(pdf)?
+        assert !objects_hold(objects, "+serif-italic ")
+        assert objects_hold(objects, "+serif-regular ")
+        let fonts: u64 = 0
+        for at in 0..objects.len() {
+            if objects[at..].starts_with(b"/FontFile2 ") { fonts += 1 }
+        }
+        assert fonts == 2
+    }
+}
+
+test "a pdf has the links of its pages" {
+    provide { std.sys.SystemFs } {
+        let body = "# Top {#top}\n\nSee [the site](https://example.org/a) and [the top](#top)."
+        let doc = pmd.parse(test_document(body, "")?)?
+        let pdf = layout(doc)?.pdf(doc)?
+        let _ = count_objects(pdf)?
+        holds_all(pdf, [
+            " /Annots ["
+            "/Subtype /Link /Rect ["
+            // A link says what its words say.
+            "/Border [0 0 0] /A << /S /URI /URI (https://example.org/a) >> /Contents (the site) "
+            "/Border [0 0 0] /Dest (top) /Contents (the top) /StructParent "
+            "(top) ["
+        ])?
+    }
+}
+
+test "a pdf has the form with its values" {
+    provide { std.sys.SystemFs } {
+        let src = sample_text("form")?
+        let doc = pmd.parse(src)?
+        let laid = layout(doc)?
+        let pdf = laid.pdf(doc)?
+        let _ = count_objects(pdf)?
+        let typed = "/DA (/Helv 10.5 Tf 0.102 0.31 0.545 rg)"
+        let square = "/DA (/ZaDb 0 Tf 0.102 0.31 0.545 rg)"
+        holds_all(pdf, [
+            " /AcroForm << /Fields ["
+            "/BaseFont /Helvetica /Encoding /WinAnsiEncoding"
+            "/Subtype /Widget /Rect [163.824 613.124 415.824 628.349] /F 4 /P "
+            "/FT /Tx /T (full-name) /TU (full-name) $typed /V (Ada Lovelace) >>"
+            // A field with no value says nothing of it.
+            "/FT /Tx /T (organisation) /TU (organisation) $typed >>"
+            "/AS /Yes /FT /Btn /T (day-1) /TU (day-1) $square /V /Yes >>"
+            "/AS /Off /FT /Btn /T (day-2) /TU (day-2) $square /V /Off >>"
+            // The choices of a name are one field with a box for each value.
+            "/FT /Btn /Ff 32768 /T (lunch) /TU (lunch) $square /V /vegetarian /Kids ["
+            "/MK << /CA (n) >> /AP << /N << /vegetarian "
+        ])?
+        // The layout section gives the same form.
+        assert recorded_pdf(src, laid.record())? == pdf
+
+        // A file with no fields has no form.
+        let doc = pmd.parse(sample_text("invoice")?)?
+        holds_none(layout(doc)?.pdf(doc)?, ["/AcroForm", "/Helvetica"])?
+    }
+}
+
+test "a pdf says what its content is" {
+    provide { std.sys.SystemFs } {
+        let src = sample_text("report")?
+        let doc = pmd.parse(src)?
+        let laid = layout(doc)?
+        let pdf = laid.pdf(doc)?
+        let _ = count_objects(pdf)?
+        holds_all(pdf, [
+            // The file says that it has a tree of what its content is, and
+            // each page that its content is read in the order of the tree.
+            " /MarkInfo << /Marked true >> /StructTreeRoot "
+            " /ViewerPreferences << /DisplayDocTitle true >>"
+            " /StructParents 0 /Tabs /S"
+            "<< /Type /StructTreeRoot /K "
+            "<< /S /Document /P "
+            "<< /S /H1 /P "
+            "<< /S /H2 /P "
+            "/A << /O /List /ListNumbering /Decimal >>"
+            "<< /S /Lbl /P "
+            "<< /S /Table /P "
+            "/A << /O /Table /Scope /Column >>"
+            // A figure says what it shows and where it is on its page.
+            "<< /S /Figure /P "
+            " /Alt (Bar chart"
+            " /A << /O /Layout /BBox ["
+            // A link and a note hold what a reader acts on.
+            "<< /S /Link /P "
+            "<< /S /Annot /P "
+            "<< /Type /OBJR /Obj "
+            "<< /S /Div /P "
+        ])?
+
+        // The layout section gives the same PDF.
+        let record = laid.record()
+        assert recorded_pdf(src, record)? == pdf
+
+        // A table says which cells are joined and what its headers are of.
+        let invoice = pmd.parse(sample_text("invoice")?)?
+        holds_all(layout(invoice)?.pdf(invoice)?, [
+            "<< /S /Caption /P "
+            "<< /S /THead /P "
+            " /A << /O /Table /Scope /Column /ColSpan 2 >>"
+            " /A << /O /Table /Scope /Column /RowSpan 2 >>"
+            " /A << /O /Table /Scope /Row /ColSpan 3 >>"
+            " /A << /O /Table /Scope /Row /RowSpan 2 >>"
+        ])?
+
+        // A layout section that does not say which part of the body its words
+        // are of, gives the pages without the tree.
+        let bare = std.text.lines(record)
+        bare.retain({ line => !line.starts_with("block ") && !line.starts_with("marker ") })
+        let plain = recorded_pdf(src, std.text.join(bare, "\n"))?
+        let _ = count_objects(plain)?
+        holds_none(plain, ["/StructTreeRoot", "/MarkInfo", "/StructParent", "/S /P "])?
+        assert plain.len() < pdf.len()
+    }
+}
+
+test "a pdf says which language a passage is in" {
+    provide { std.sys.SystemFs } {
+        let link = "[a :span[lien]{lang=fr}](https://example.org/)"
+        let said = "Said :span[bonjour à tous]{lang=fr} and $link, :span[![chat](asset:box)]{lang=fr-CA}."
+        let src = test_document("$said\n\n| A | B |\n|:--|:--|\n| c | d | {lang=nl}", "")?
+        let doc = pmd.parse(src)?
+        let laid = layout(doc)?
+        let pdf = laid.pdf(doc)?
+        let _ = count_objects(pdf)?
+        holds_all(pdf, [
+            // The passage is an element of the paragraph, between the words
+            // before it and those after it.
+            "<< /S /P /P 9 0 R /Pg 5 0 R /K [0 21 0 R 2 20 0 R 5 23 0 R 7] >>"
+            "<< /S /Span /P 10 0 R /Pg 5 0 R /Lang (fr) /K 1 >>"
+            // One in a link is an element of the link.
+            "<< /S /Link /P 10 0 R /Pg 5 0 R /K [3 22 0 R << /Type /OBJR /Obj 6 0 R >>] >>"
+            "<< /S /Span /P 20 0 R /Pg 5 0 R /Lang (fr) /K 4 >>"
+            // What an image says is in the language of the passage it is in.
+            "<< /S /Figure /P 10 0 R /Pg 5 0 R /Lang (fr-CA) /Alt (chat) "
+            // A row of a table states the language of its cells.
+            "<< /S /TR /P 16 0 R /Lang (nl) /K [18 0 R 19 0 R] >>"
+        ])?
+        // The layout section gives the same PDF.
+        assert recorded_pdf(src, laid.record())? == pdf
+    }
+}
+
+test "a pdf says the box of a list item" {
+    provide { std.sys.SystemFs } {
+        let src = test_document("- [ ] open\n- [x] done\n- plain", "")?
+        let doc = pmd.parse(src)?
+        let laid = layout(doc)?
+        let pdf = laid.pdf(doc)?
+        let _ = count_objects(pdf)?
+        // The label of an item with a box says a ballot box, or one with a
+        // cross in it, and holds nothing of the page. The label of another
+        // item holds its marker.
+        let objects = std.text.from_utf8_lossy(loose_objects(pdf)?)
+        let labels = lines_with(objects, "<< /S /Lbl ")
+        assert labels.len() == 3
+        assert labels[0].ends_with(" /ActualText <FEFF2610> >>")
+        assert labels[1].ends_with(" /ActualText <FEFF2612> >>")
+        assert labels[2].contains(" /K ") && !labels[2].contains("/ActualText")
+
+        // A note says the boxes of its comment the same way.
+        let comment = "::: comment {by=\"Ann\" date=2026-10-08}\n- [x] seen\n- [ ] agreed\n:::"
+        let doc = pmd.parse(src.replace("%PMD:end\n", "%PMD:comments\n$comment\n%PMD:end\n"))?
+        assert pmd.check(doc).is_empty()
+        holds_all(layout(doc)?.pdf(doc)?, [
+            "/Contents <FEFF26120020007300650065006E000A26100020006100670072006500650064>"
+        ])?
+        // The layout section gives the same PDF.
+        assert recorded_pdf(src, laid.record())? == pdf
+    }
+}
+
+test "a pdf has the comments as notes" {
+    provide { std.sys.SystemFs } {
+        // One more comment, about the whole document.
+        let about_all = "\n::: comment {by=\"Ann\" date=2026-10-08}\nGood to go.\n:::\n%PMD:end\n"
+        let src = sample_text("report")?.replace("%PMD:end\n", about_all)
+        let doc = pmd.parse(src)?
+        assert pmd.check(doc).is_empty()
+        let laid = layout(doc)?
+        let pdf = laid.pdf(doc)?
+        let _ = count_objects(pdf)?
+        let points = "119.046 734.815 170.768 734.815 119.046 719.833 170.768 719.833"
+        let on_page = "/Subtype /Text /Rect [8 813.89 28 833.89]"
+        holds_all(pdf, [
+            // A quoted passage is a highlight over its place.
+            "/Subtype /Highlight /Rect [119.046 719.833 170.768 734.815] /QuadPoints [$points]"
+            "/NM (comment-0) /Contents (Is this before or after returns?) /T (Sam Lee) /M (D:20261006)"
+            // A reply goes with the note it answers.
+            "/Subtype /Text /Rect [119.046 719.833 170.768 734.815] /IRT "
+            "/NM (comment-1) /Contents (After returns, as the appendix says.) /T (Jane Doe)"
+            // A comment may say nothing.
+            "/NM (comment-2) /Contents () /T (Sam Lee)"
+            // A comment on a block, and one on the whole document.
+            "/Name /Comment /C [1 0.914 0.541] /NM (comment-3) /Contents (To be replaced by the audited figures in November.)"
+            "$on_page /Name /Comment /C [1 0.914 0.541] /NM (comment-4) /Contents (Good to go.) /T (Ann)"
+        ])?
+        holds_all(pdf, [
+            // A note is in the tree where its comment starts: in the paragraph
+            // before the passage, and its reply is with it.
+            "<< /S /Annot /P 20 0 R /Pg 6 0 R /K [<< /Type /OBJR /Obj 10 0 R >> << /Type /OBJR /Obj 15 0 R >>] >>"
+            "<< /S /P /P 18 0 R /Pg 6 0 R /K [1 80 0 R 2 "
+            // In a cell of a table, and before the first words of a block.
+            "<< /S /Annot /P 44 0 R /Pg 6 0 R /K << /Type /OBJR /Obj 11 0 R >> >>"
+            " /Pg 6 0 R /K [82 0 R "
+            "<< /S /Annot /P 72 0 R /Pg 6 0 R /K << /Type /OBJR /Obj 12 0 R >> >>"
+            " /Pg 6 0 R /K [85 0 R "
+            // A comment on the whole document comes after all of it.
+            "<< /S /Annot /P 18 0 R /Pg 6 0 R /K << /Type /OBJR /Obj 16 0 R >> >>"
+            " 79 0 R 87 0 R] >>"
+        ])?
+        // The layout section gives the same notes.
+        assert recorded_pdf(src, laid.record())? == pdf
+    }
+}
+
+test "every sample is written as a pdf" {
+    provide { std.sys.SystemFs } {
+        let pages: [(str, u64); 4] = [("article", 4), ("form", 1), ("invoice", 1), ("report", 2)]
+        for (name, count) in pages {
+            let doc = pmd.parse(sample_text(name)?)?
+            let pdf = layout(doc)?.pdf(doc)?
+            let _ = count_objects(pdf)?
+            holds_all(pdf, ["/Type /Pages /Count $count "])?
+        }
+    }
+}
+
+/// The PDF file of a document.
+priv fn pdf_of(src: str) -> Vec<u8> fails { pmd.Error } {
+    let doc = pmd.parse(src)?
+    layout(doc)?.pdf(doc)?
+}
+
+test "a pdf draws the shapes of an image and refuses what it cannot draw" {
+    provide { std.sys.SystemFs } {
+        let src = test_document("![box](asset:box)", "")?
+        let pdf = pdf_of(src)?
+        let _ = count_objects(pdf)?
+        // The shapes keep the units of the image, which is 40 by 20 of them.
+        holds_all(pdf, ["/Subtype /Form /BBox [0 0 40 20] ", "/XObject << /Im0 "])?
+
+        // Words in an image need a font, and no image has one.
+        let words = src.replace("<rect width=\"40\" height=\"20\"/>", "<text>Forty</text>")
+        let .Err(error) = try pdf_of(words) else { fail pmd.Error.new(0, "drawn", "the words are drawn") }
+        assert error.code == "not-implemented"
+        assert error.message.contains("asset `box`")
+        assert error.message.contains("element `text`")
+        let cut = src.replace("<rect width=\"40\" height=\"20\"/>", "<rect width=\"40\">")
+        let error = (try pdf_of(cut)).err()
+        assert error is .Some(e) && e.code == "bad-image"
+    }
+}

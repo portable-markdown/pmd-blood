@@ -1,0 +1,195 @@
+/// Tests of comments in whole documents.
+namespace pmd.layout
+
+/// A test document with a comments section that holds `notes`.
+priv fn commented_document(body: str, style: str, notes: str) -> str needs { std.sys.Fs } fails { pmd.Error } {
+    with_section(test_document(body, style)?, "%PMD:comments\n$notes\n")?
+}
+
+/// Lays out a test document with these comments.
+priv fn lay_commented(body: str, style: str, notes: str) -> Layout needs { std.sys.Fs } fails { pmd.Error } {
+    laid_out(commented_document(body, style, notes)?)?
+}
+
+/// Where a comment applies: its page, its box and its number.
+@derive(Copy, Eq, Show)
+priv struct CommentPlace { page: u64, at: ItemBox, comment: u64 }
+
+priv fn comment_places(layout: Layout) -> Vec<CommentPlace> {
+    let found: Vec<CommentPlace> = []
+    for page in 0..layout.pages.len() {
+        for item in layout.pages[page] {
+            if item is .Comment { x, y, width, height, comment } {
+                found.push(CommentPlace { page, at: ItemBox { x, y, width, height }, comment })
+            }
+        }
+    }
+    found
+}
+
+/// Where the words of a layout that are `text` start, in order.
+priv fn word_starts(layout: Layout, text: str) -> Vec<i64> {
+    [run.x for run in all_runs(layout) if run.text == text]
+}
+
+/// The box of the comment that quotes a part of the table of numbers, whose
+/// large number is shown with commas, and where that number starts.
+priv fn quoted_number(quote: str) -> (ItemBox, i64) needs { std.sys.Fs, std.test.Asserts } fails { pmd.Error } {
+    let note = ":: comment {at=5 quote=\"$quote\" by=A}"
+    let laid = lay_commented(NUMBER_TABLE, "table { number-group: \",\"; }", note)?
+    let found = comment_places(laid)
+    std.test.assert_eq(quote, found.len(), 1)
+    (found[0].at, word_run(laid, "-1,234,567.50")?.x)
+}
+
+test "a quote in a number marks the number as it is shown" {
+    provide { std.sys.SystemFs } {
+        // Any part of the number as it is written stands for all of it.
+        let (all, start) = quoted_number("-1234567.50")?
+        assert all.x == start
+        let (part, part_start) = quoted_number("4567")?
+        assert (part.x, part.width, part_start) == (all.x, all.width, start)
+        // A part of a number that is shown as written is marked alone.
+        let (whole, _) = quoted_number("999")?
+        let (part, _) = quoted_number("99")?
+        assert part.x == whole.x && part.width < whole.width
+        // What is only shown is not text of the body.
+        let note = ":: comment {at=5 quote=\"1,234\" by=A}"
+        let src = commented_document(NUMBER_TABLE, "table { number-group: \",\"; }", note)?
+        assert layout_error(src)?.code == "bad-comment"
+    }
+}
+
+test "a comment on a block is at the corner of its box" {
+    provide { std.sys.SystemFs } {
+        let body = "# Head {#head}\n\ntext\n\n- one\n- two\n\n::: note\ninside\n:::"
+        let on_blocks = ":: comment {at=5 by=A}\n\n:: comment {at=1 by=B}\n\n:: comment {at=8 by=A}"
+        let notes = ":: comment {by=A}\n\n:: comment {at=1 by=A}\n\n$on_blocks"
+        let style = "note { margin-inline-start: 10pt; padding: 5pt; }"
+        let laid = lay_commented(body, style, notes)?
+        let plain = lay(body, style)?
+        let found = comment_places(laid)
+        // The first comment is about the whole document, so it has no place.
+        assert [place.comment for place in found] == [1, 3, 2, 4]
+        let head = anchor_places(laid)[0].clone()
+        assert found[0].at == ItemBox { x: head.x, y: head.y, width: 0, height: 0 }
+        // A comment on a list's line is about the first paragraph of its first
+        // item.
+        let one = word_run(laid, "one")?
+        assert found[2].at.x == one.x
+        assert found[2].at.y < one.baseline
+        assert found[3].at.x == laid.page.margin_left + 10_000
+        // Nothing is painted for them, and nothing moves.
+        assert color_boxes(laid) == color_boxes(plain)
+        assert all_runs(laid) == all_runs(plain)
+        assert laid.record().contains("comment ${head.x} ${head.y} 0 0 1\n")
+    }
+}
+
+test "a quoted passage is highlighted where it is" {
+    provide { std.sys.SystemFs } {
+        let body = "Some plain text here."
+        let laid = lay_commented(body, "", ":: comment {at=1 quote=\"plain text\" by=A}")?
+        let plain = lay(body, "")?
+        // The comment changes nothing but what is behind the text.
+        assert all_runs(laid) == all_runs(plain)
+        let first = word_run(laid, "plain")?
+        let last = word_run(laid, "text")?
+        let found = color_boxes(laid)
+        assert found.len() == 1
+        assert found[0].color == YELLOW
+        let at = found[0].at
+        assert at.x == first.x
+        let end = at.x + at.width
+        assert end > last.x && end < word_run(laid, "here.")?.x
+        assert at.y < first.baseline && at.y + at.height > first.baseline
+        assert comment_places(laid) == [CommentPlace { page: 0, at, comment: 0 }]
+        // The highlight is painted before the text.
+        assert rect_is_behind_text(laid.pages[0])
+
+        // A passage that starts and ends inside words is cut at its letters.
+        let inner = lay_commented(body, "", ":: comment {at=1 quote=\"lain tex\" by=A}")?
+        let found = rect_boxes(inner)
+        assert found.len() == 1
+        assert found[0].x > at.x && found[0].x < at.x + 8_000
+        let inner_end = found[0].x + found[0].width
+        assert inner_end < end && inner_end > last.x
+        assert all_runs(inner) == all_runs(plain)
+    }
+}
+
+test "a quoted passage follows its text from line to line" {
+    provide { std.sys.SystemFs } {
+        let body = "::: narrow\naaaa bbbb cccc dddd\n:::"
+        let note = ":: comment {at=2 quote=\"bbbb cccc\" by=A}"
+        let style = "narrow { width: 40pt; }\nmark { background-color: #00ff00; }"
+        let laid = lay_commented(body, style, note)?
+        let found = comment_places(laid)
+        assert found.len() == 2
+        let b = word_run(laid, "bbbb")?
+        let c = word_run(laid, "cccc")?
+        assert (found[0].at.x, found[1].at.x) == (b.x, c.x)
+        assert found[1].at.y - found[0].at.y == c.baseline - b.baseline
+        assert [box.color for box in color_boxes(laid)] == [test_color(0, 0xff, 0), test_color(0, 0xff, 0)]
+
+        // With no background for marks, the passage still has its place.
+        let clear = "narrow { width: 40pt; }\nmark { background-color: transparent; }"
+        let laid = lay_commented(body, clear, note)?
+        assert color_boxes(laid).is_empty()
+        assert comment_places(laid).len() == 2
+    }
+}
+
+test "a quote is found in the text of the body only" {
+    provide { std.sys.SystemFs } {
+        // The label of the page reference is `1`, but it is not text of the
+        // body.
+        let body = "see :page{of=t} then 1 more\n\n# T {#t}"
+        let laid = lay_commented(body, "", ":: comment {at=1 quote=1 by=A}")?
+        let ones = word_starts(laid, "1")
+        assert ones.len() == 2
+        assert comment_places(laid)[0].at.x == ones[1]
+
+        // Markup is not part of the text, and spaces count once.
+        let laid = lay_commented("a *b*   `c`\nd", "", ":: comment {at=1 quote=\"b c d\" by=A}")?
+        let found = comment_places(laid)
+        assert found.len() == 1
+        assert found[0].at.x == word_run(laid, "b")?.x
+        assert found[0].at.x + found[0].at.width > word_run(laid, "d")?.x
+    }
+}
+
+/// The box of the first place of a comment.
+priv fn first_place(found: [CommentPlace], comment: u64) -> ItemBox fails { pmd.Error } {
+    for place in found {
+        if place.comment == comment { return place.at }
+    }
+    fail pmd.Error.new(0, "no-place", "comment $comment has no place")
+}
+
+test "a quote in a table is in the first cell that has it" {
+    provide { std.sys.SystemFs } {
+        let body = "| a | b |\n|--|--|\n| one | two one |\n| one | x |"
+        let quotes = ":: comment {at=1 quote=one by=A}\n\n:: comment {at=1 quote=\"two one\" by=B}"
+        let laid = lay_commented(body, "", "$quotes\n\n:: comment {at=1 by=C}")?
+        let found = comment_places(laid)
+        assert found.len() == 3
+        assert first_place(found, 0)?.x == word_starts(laid, "one")[0]
+        assert first_place(found, 1)?.x == word_run(laid, "two")?.x
+        // The comment on the whole table is at its corner.
+        assert first_place(found, 2)?.width == 0
+    }
+}
+
+test "a comment whose passage is missing is an error" {
+    provide { std.sys.SystemFs } {
+        let body = "text\n\n```\ncode\n```"
+        let notes = ":: comment {by=A}\n\n:: comment {at=1 quote=other by=A}"
+        let error = layout_error(commented_document(body, "", notes)?)?
+        assert error.code == "bad-comment"
+        // The document has 10 lines before its comments section.
+        assert error.line > 10
+        let error = layout_error(commented_document(body, "", ":: comment {at=3 quote=code by=A}")?)?
+        assert error.code == "bad-comment"
+    }
+}

@@ -1,0 +1,308 @@
+/// Tests of the text and the images of whole documents.
+namespace pmd.layout
+
+test "struck text has a line through it" {
+    provide { std.sys.SystemFs } {
+        assert rect_boxes(lay("was twenty euros, now ten", "")?).is_empty()
+        let laid = lay("was ~~twenty euros~~, now ten", "")?
+        let twenty = word_run(laid, "twenty")?
+        let euros = word_run(laid, "euros")?
+        // The line runs over the two words and the space between them, above
+        // the baseline and inside the height of the letters.
+        let found = rect_boxes(laid)
+        assert found.len() == 3
+        assert found[0].x == twenty.x
+        assert found[1].x == found[0].x + found[0].width
+        assert found[2].x == euros.x
+        assert found[2].x + found[2].width < word_run(laid, "now")?.x
+        for line in found {
+            assert line.height > 0 && line.y + line.height < twenty.baseline
+            assert line.y > twenty.baseline - twenty.size
+        }
+        // A link in struck text has that line and its own, under the baseline.
+        let laid = lay("~~[a](https://example.org/)~~", "")?
+        let a = word_run(laid, "a")?
+        let found = rect_boxes(laid)
+        assert found.len() == 2
+        assert found[0].x == a.x && found[1].x == a.x
+        assert found.any({ line => line.y >= a.baseline })
+        assert found.any({ line => line.y + line.height < a.baseline })
+        // A rule can take the line away, or put it on any text.
+        assert rect_boxes(lay("~~a~~", "del { text-decoration: none; }")?).is_empty()
+        assert rect_boxes(lay("# a", "h1 { text-decoration: line-through; }")?).len() == 1
+    }
+}
+
+test "ligatures form in text but not in code" {
+    provide { std.sys.SystemFs } {
+        let all = all_runs(lay("office `office`", "")?)
+        assert all[0].text == "office"
+        assert all[1].text == "office"
+        // `ffi` is one glyph.
+        assert all[0].glyphs.len() < 6
+        assert all[1].glyphs.len() == 6
+        assert all[0].face != all[1].face
+    }
+}
+
+test "features can be turned off" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("office", "p { font-feature-settings: \"liga\" 0; }")?
+        assert word_run(laid, "office")?.glyphs.len() == 6
+    }
+}
+
+test "spaces collapse and a hard break ends the line" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("one   two\\\nthree", "")?
+        let one = word_run(laid, "one")?
+        let two = word_run(laid, "two")?
+        let three = word_run(laid, "three")?
+        assert one.baseline == two.baseline
+        assert two.x > one.x
+        assert three.x == one.x
+        // 10.5pt at line-height 1.45 is 15.225pt, which is 15225 units.
+        assert three.baseline - one.baseline == 15_225
+    }
+}
+
+test "alignment moves the line" {
+    provide { std.sys.SystemFs } {
+        let start = lay("word", "")?
+        let end = lay("word", "p { text-align: end; }")?
+        let center = lay("word", "p { text-align: center; }")?
+        let left = start.page.margin_left
+        let free = word_run(end, "word")?.x - word_run(start, "word")?.x
+        assert word_run(start, "word")?.x == left
+        assert free > 0
+        assert word_run(center, "word")?.x == left + free.div_floor(2)
+    }
+}
+
+/// Where the words of the first line start.
+priv fn first_line_starts(layout: Layout) -> Vec<i64> {
+    let all = all_runs(layout)
+    [run.x for run in all if run.baseline == all[0].baseline]
+}
+
+test "justified lines end at the same place as the block" {
+    provide { std.sys.SystemFs } {
+        let words = "wide words fill every line of this block to its end ".repeat(6)
+        let plain = lay(words, "")?
+        let justified = lay(words, "p { text-align: justify; }")?
+        let a = first_line_starts(plain)
+        let b = first_line_starts(justified)
+        assert a.len() == b.len()
+        assert a[0] == b[0]
+        for i in 1..a.len() { assert b[i] > a[i] }
+        // The last line is not stretched.
+        let plain_runs = all_runs(plain)
+        let justified_runs = all_runs(justified)
+        assert plain_runs[plain_runs.len() - 1].x == justified_runs[justified_runs.len() - 1].x
+    }
+}
+
+test "a soft hyphen shows only where the line breaks" {
+    provide { std.sys.SystemFs } {
+        // A break opportunity ends a shaping unit, so the word is two runs
+        // either way.
+        let unbroken = lay("extra\u{ad}ordinary", "")?
+        assert all_texts(unbroken) == ["extra", "ordinary"]
+        assert all_runs(unbroken)[0].baseline == all_runs(unbroken)[1].baseline
+
+        let broken = lay("extra\u{ad}ordinary", "p { width: 60pt; }")?
+        assert all_texts(broken) == ["extra", "-", "ordinary"]
+        assert broken.warnings.is_empty()
+    }
+}
+
+test "a word wider than its block is reported" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("incomprehensibilities", "p { width: 40pt; }")?
+        assert laid.warnings.len() == 1
+        assert laid.warnings[0].code == "overfull-line"
+    }
+}
+
+test "code blocks keep spaces and expand tabs" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("```\na\n    b\n\tc\n```", "")?
+        let a = word_run(laid, "a")?
+        let b = word_run(laid, "b")?
+        let c = word_run(laid, "c")?
+        assert b.baseline > a.baseline && c.baseline > b.baseline
+        assert b.x > a.x
+        // A tab stop is eight columns, twice the four spaces before `b`.
+        assert c.x - a.x == 2 * (b.x - a.x)
+    }
+}
+
+test "an inline directive is an element of its own name" {
+    provide { std.sys.SystemFs } {
+        let style = "term { font-style: italic; }\nterm.big { font-size: 20pt; }\n#one { color: #ff0000; }"
+        let laid = lay("a :term[b :term[c]{.big}]{#one} d :term{.big} *i*\n\n::: term\ne\n:::", style)?
+        let upright = word_run(laid, "a")?.face
+        let italic = word_run(laid, "i")?.face
+        assert word_run(laid, "b")?.face == italic
+        assert word_run(laid, "c")?.face == italic
+        assert word_run(laid, "d")?.face == upright
+        assert word_run(laid, "e")?.face == italic
+        assert word_run(laid, "b")?.size == 10_500
+        assert word_run(laid, "c")?.size == 20_000
+        assert word_run(laid, "d")?.size == 10_500
+        assert word_run(laid, "b")?.color == word_run(laid, "c")?.color
+        assert word_run(laid, "a")?.color != word_run(laid, "b")?.color
+        // An inline directive with no content adds nothing to the line.
+        assert all_texts(laid) == ["a", "b", "c", "d", "i", "e"]
+    }
+}
+
+test "a directive may not take the name of an element" {
+    provide { std.sys.SystemFs } {
+        assert code_of("a :em[b]", "")? == "reserved-name"
+        assert code_of("::: tr\na\n:::", "")? == "reserved-name"
+        assert code_of(":: caption", "")? == "reserved-name"
+        assert code_of("a :table[b]", "")? == "reserved-name"
+        // A `table` directive is the table itself, and must hold one.
+        assert code_of("::: table\na\n:::", "")? == "bad-table"
+    }
+}
+
+/// The background of `mark` in the default stylesheet.
+priv const YELLOW: pmd.Rgb = pmd.Rgb { r: 0xff, g: 0xe9, b: 0x8a }
+
+/// Whether the first rectangle of a page is painted before its first text.
+priv fn rect_is_behind_text(items: [Item]) -> bool {
+    let rect = items.find_index({ item => item is .Rect { .. } })
+    let text = items.find_index({ item => item is .Text(_) })
+    rect is .Some(rect) && text is .Some(text) && rect < text
+}
+
+test "an inline background is behind all of its text" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("a :mark[b c *d*] e", "")?
+        let found = color_boxes(laid)
+        assert found.len() == 1
+        assert found[0].color == YELLOW
+        let at = found[0].at
+        let b = word_run(laid, "b")?
+        // It starts with the first word and ends with the last, spaces between
+        // them included.
+        assert at.x == b.x
+        assert at.x + at.width > word_run(laid, "d")?.x && at.x + at.width < word_run(laid, "e")?.x
+        assert at.x > word_run(laid, "a")?.x
+        // It covers the ascent and the descent of the face, not the whole line.
+        assert at.y < b.baseline && at.y + at.height > b.baseline
+        assert at.y > laid.page.margin_top && at.height < 15_225
+        // It is painted before the text.
+        assert rect_is_behind_text(laid.pages[0])
+    }
+}
+
+test "an inline background follows its text from line to line" {
+    provide { std.sys.SystemFs } {
+        let style = "narrow { width: 40pt; }\nmark.red { background-color: #ff0000; }"
+        let laid = lay("::: narrow\naaaa :mark[bbbb cccc] dddd\n:::", style)?
+        let found = color_boxes(laid)
+        // One for each line, as wide as its word: the space that ends a line
+        // hangs.
+        assert found.len() == 2
+        let b = word_run(laid, "bbbb")?
+        let c = word_run(laid, "cccc")?
+        assert found[0].at.x == b.x
+        assert found[1].at.x == c.x
+        let alone = lay("::: narrow\naaaa :mark[bbbb] cccc dddd\n:::", style)?
+        assert color_boxes(alone) == [found[0]]
+        assert found[1].at.y - found[0].at.y == c.baseline - b.baseline
+
+        // An element inside has the background too, unless it sets its own.
+        let found = color_boxes(lay(":mark[a `b` :mark[c]{.red} d]", style)?)
+        assert [box.color for box in found] == [YELLOW, test_color(0xff, 0, 0), YELLOW]
+        // They meet with no gap.
+        assert found[0].at.x + found[0].at.width == found[1].at.x
+        assert found[1].at.x + found[1].at.width == found[2].at.x
+    }
+}
+
+test "text of no size takes no room and is painted nowhere" {
+    provide { std.sys.SystemFs } {
+        let src = test_document("# Hidden\n\nSeen.", "h1 { font-size: 0; margin: 0; }")?
+        let laid = laid_out(src)?
+        let hidden = word_run(laid, "Hidden")?
+        assert hidden.size == 0
+        for glyph in hidden.glyphs { assert glyph.x == 0 }
+        let alone = lay("Seen.", "")?
+        assert word_run(laid, "Seen.")?.baseline == word_run(alone, "Seen.")?.baseline
+        let pdf = laid.pdf(pmd.parse(src)?)?
+        holds_none(pdf, [" 0 Tf"])?
+
+        // It is recorded as any other text is.
+        let doc = with_record(src, laid.record())?
+        assert pmd.check(doc).is_empty()
+        let painted = paint(doc)?
+        assert painted.pages == laid.pages
+        assert painted.pdf(doc)? == pdf
+    }
+}
+
+/// Every image of the layout.
+priv fn image_boxes(layout: Layout) -> Vec<ItemBox> {
+    let found: Vec<ItemBox> = []
+    for items in layout.pages {
+        for item in items {
+            if item is .Image { x, y, width, height, .. } { found.push(ItemBox { x, y, width, height }) }
+        }
+    }
+    found
+}
+
+/// The width and the height of the first image.
+priv fn image_shape(layout: Layout) -> (i64, i64) {
+    let image = image_boxes(layout)[0]
+    (image.width, image.height)
+}
+
+test "an image has its own size unless the style sets one" {
+    provide { std.sys.SystemFs } {
+        // 40 by 20 px is 30 by 15 pt.
+        let laid = lay("![box](asset:box)", "")?
+        let page = laid.page
+        assert image_boxes(laid) == [
+            ItemBox { x: page.margin_left, y: page.margin_top, width: 30_000, height: 15_000 }
+        ]
+        assert laid.images[0].id == "box"
+
+        assert image_shape(lay("![box](asset:box)", "img { width: 60pt; }")?) == (60_000, 30_000)
+        assert image_shape(lay("![box](asset:box)", "img { height: 5pt; }")?) == (10_000, 5_000)
+        let content = page.width - page.margin_left - page.margin_right
+        let laid = lay("![box](asset:box)", "img { width: 50%; height: 10pt; }")?
+        assert image_shape(laid) == (content / 2, 10_000)
+
+        // 1000 px is 750pt, wider than the page: it shrinks to fit and keeps
+        // its shape.
+        assert image_shape(lay("![wide](asset:wide)", "")?) == (content, 45_354)
+    }
+}
+
+test "an image sits on the baseline and makes its line taller" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("before ![box](asset:box) after\\\nnext", "img { height: 50pt; }")?
+        let before = word_run(laid, "before")?
+        let after = word_run(laid, "after")?
+        let image = image_boxes(laid)[0]
+        assert before.baseline == after.baseline
+        assert image.y + image.height == before.baseline
+        assert image.y == laid.page.margin_top
+        assert image.x > before.x && after.x >= image.x + image.width
+        // The next line is a normal line below the tall one.
+        assert word_run(laid, "next")?.baseline - before.baseline == 15_225
+    }
+}
+
+test "an image must be an embedded image" {
+    provide { std.sys.SystemFs } {
+        assert code_of("![x](asset:nope)", "")? == "unknown-asset"
+        assert code_of("![x](https://example.com/x.png)", "")? == "external-image"
+        assert code_of("![x](asset:serif-regular)", "")? == "bad-image"
+    }
+}

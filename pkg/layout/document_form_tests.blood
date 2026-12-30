@@ -1,0 +1,185 @@
+/// Tests of forms in whole documents.
+namespace pmd.layout
+
+/// A document with one more section at its end. `section` starts with the
+/// marker of the section and ends with a line end.
+priv fn with_section(src: str, section: str) -> str fails { pmd.Error } {
+    let end = "%PMD:end\n"
+    if !src.ends_with(end) { fail pmd.Error.new(0, "no-end", "the document has no end marker") }
+    "${src[..src.len() - end.len()]}$section$end"
+}
+
+/// Lays out a test document whose form is filled in as `form` says.
+priv fn lay_filled(body: str, style: str, form: str) -> Layout needs { std.sys.Fs } fails { pmd.Error } {
+    laid_out(with_section(test_document(body, style)?, "%PMD:form\n$form")?)?
+}
+
+/// Every field of the layout, in order.
+priv fn field_boxes(layout: Layout) -> Vec<FieldBox> {
+    let found: Vec<FieldBox> = []
+    for items in layout.pages {
+        for item in items {
+            if item is .Field(box) { found.push(box.clone()) }
+        }
+    }
+    found
+}
+
+test "a field is a box on its line" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("Name: :field{name=full-name} end", "")?
+        let name = word_run(laid, "Name:")?
+        let found = field_boxes(laid)
+        assert found.len() == 1
+        let box = found[0]
+        assert box.name == "full-name"
+        assert box.value.is_none()
+        // Twelve ems of 10.5pt wide, and as tall as a line of 1.45 times
+        // 10.5pt.
+        assert (box.width, box.height) == (126_000, 15_225)
+        assert box.y == laid.page.margin_top
+        let end = word_run(laid, "end")?
+        assert box.x > name.x && end.x > box.x + box.width
+        assert end.baseline == name.baseline
+        // The default style draws a line under it.
+        assert rect_boxes(laid) == [
+            ItemBox { x: box.x, y: box.y + box.height - 500, width: box.width, height: 500 }
+        ]
+        assert laid.record().contains("field ${box.x} ${box.y} 126000 15225 full-name\n")
+    }
+}
+
+/// The line of a record before the field with this name.
+priv fn line_before_field(lines: [str], name: str) -> str fails { pmd.Error } {
+    for index in 1..lines.len() {
+        if lines[index].starts_with("field ") && lines[index].ends_with(name) {
+            return lines[index - 1].clone()
+        }
+    }
+    fail pmd.Error.new(0, "no-field", "no field `$name`")
+}
+
+test "a field has the font of what is typed into it" {
+    provide { std.sys.SystemFs } {
+        let style = "field { font-size: 9pt; color: #1a4f8b; }\ncheck { color: #cc0000; }"
+        let laid = lay("Name: :field{name=who} and :check{name=ok} yes", style)?
+        let face = word_run(laid, "Name:")?.face
+        let found = field_boxes(laid)
+        assert found.len() == 2
+        assert (found[0].face, found[0].size, found[0].color) == (face, 9_000, test_color(0x1a, 0x4f, 0x8b))
+        assert (found[1].face, found[1].size, found[1].color) == (face, 10_500, test_color(0xcc, 0, 0))
+
+        // The font is in force where the record of the field stands, though the
+        // field shows no text.
+        let record = laid.record()
+        let lines = std.text.lines(record)
+        assert line_before_field(lines, "who")? == "font $face 9000 1a4f8b"
+        assert line_before_field(lines, "ok")? == "font $face 10500 cc0000"
+        // One for each of the two fields, and one for the words before, between
+        // and after them.
+        assert record.count("\nfont ") == 5
+    }
+}
+
+test "filling a form moves nothing" {
+    provide { std.sys.SystemFs } {
+        let choices = ":choice{name=size value=s} S :choice{name=size value=l} L"
+        let body = "Name: :field{name=who} and :check{name=ok} yes\n\n$choices\n\nafter"
+        let blank = lay(body, "")?
+        let done = lay_filled(body, "", "who: Ada Lovelace\nok: yes\nsize: l\n")?
+        assert done.warnings.is_empty()
+        assert field_boxes(blank) == field_boxes(done)
+        let after = all_runs(done)
+        for run in all_runs(blank) { std.test.assert_eq(run.text, after.contains(run), true) }
+        assert rect_boxes(done).len() == rect_boxes(blank).len() + 2
+
+        // The value starts where the field does, on the baseline of the line.
+        let value = word_run(done, "Ada")?
+        assert value.x == field_boxes(done)[0].x
+        assert value.baseline == word_run(done, "Name:")?.baseline
+        assert [text.clone() for text in all_texts(done) if text == "Lovelace"].len() == 1
+    }
+}
+
+test "a check and a choice are squares on the baseline" {
+    provide { std.sys.SystemFs } {
+        let choices = ":choice{name=c value=x} x :choice{name=c value=y} y"
+        let laid = lay_filled(":check{name=a} a :check{name=b} b $choices", "", "a: yes\nb: no\nc: y\n")?
+        let baseline = word_run(laid, "a")?.baseline
+        let boxes = field_boxes(laid)
+        assert boxes.len() == 4
+        for box in boxes {
+            // Four fifths of 10.5pt.
+            assert (box.width, box.height) == (8_400, 8_400)
+            assert box.y + box.height == baseline
+        }
+        assert boxes[2].value is .Some(value) && value == "x"
+        assert boxes[3].value is .Some(value) && value == "y"
+        // A box that is ticked or chosen holds a square, a quarter of its side
+        // in.
+        let all = rect_boxes(laid)
+        assert [box for box in all if (box.width, box.height) == (4_200, 4_200)] == [
+            ItemBox { x: boxes[0].x + 2_100, y: boxes[0].y + 2_100, width: 4_200, height: 4_200 }
+            ItemBox { x: boxes[3].x + 2_100, y: boxes[3].y + 2_100, width: 4_200, height: 4_200 }
+        ]
+        // Each box has four borders.
+        assert all.len() == 4 * 4 + 2
+    }
+}
+
+test "the style sizes and draws a field" {
+    provide { std.sys.SystemFs } {
+        let look = "width: 50%; border: none; background-color: #eeeeee; padding-inline-start: 4pt;"
+        let sizes = ".short { width: 30pt; }\ncheck { width: 20pt; }\nfield.tall { line-height: 40pt; }"
+        let style = "field { $look }\n$sizes"
+        let body = ":field{name=a}\n\n:field{name=b .short} :check{name=c}\n\nx :field{name=d .tall} y\n\nz"
+        let laid = lay_filled(body, style, "a: Ada\n")?
+        let page = laid.page
+        let content = page.width - page.margin_left - page.margin_right
+        let boxes = field_boxes(laid)
+        assert boxes[0].width == content / 2
+        assert boxes[1].width == 30_000
+        assert (boxes[2].width, boxes[2].height) == (20_000, 20_000)
+        // The value starts after the padding.
+        assert word_run(laid, "Ada")?.x == boxes[0].x + 4_000
+        // The background fills the box.
+        let first = ItemBox { x: boxes[0].x, y: boxes[0].y, width: boxes[0].width, height: boxes[0].height }
+        assert rect_boxes(laid).contains(first)
+        // A field taller than its line makes the line as tall as it needs.
+        let tall = boxes[3].y
+        assert boxes[3].height == 40_000
+        let x = word_run(laid, "x")?.baseline
+        let z = word_run(laid, "z")?.baseline
+        assert tall < x && tall + 40_000 > x
+        let plain = lay_filled(body.replace(" .tall", ""), style, "a: Ada\n")?
+        assert z - word_run(plain, "z")?.baseline == 40_000 - 15_225
+        assert z > tall + 40_000
+    }
+}
+
+test "a field is never wider than its block" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("::: narrow\n:field{name=a}\n:::", "narrow { width: 50pt; }")?
+        assert field_boxes(laid)[0].width == 50_000
+    }
+}
+
+test "a value too wide for its field is reported" {
+    provide { std.sys.SystemFs } {
+        let value = "a: a long value for a short field\n"
+        let laid = lay_filled("a\n\n:field{name=a}", "field { width: 20pt; }", value)?
+        assert laid.warnings.len() == 1
+        assert laid.warnings[0].code == "overfull-field"
+        assert laid.warnings[0].line == 7
+    }
+}
+
+test "a field needs a name and fonts for its value" {
+    provide { std.sys.SystemFs } {
+        assert code_of(":field{.wide}", "")? == "bad-field"
+        assert code_of(":check[x]{name=a}", "")? == "bad-field"
+        assert code_of(":choice{name=a}", "")? == "bad-field"
+        let src = with_section(test_document(":field{name=a}", "")?, "%PMD:form\na: 漢字\n")?
+        assert layout_error(src)?.code == "missing-glyph"
+    }
+}

@@ -1,0 +1,139 @@
+/// Tests of lists in whole documents.
+namespace pmd.layout
+
+test "list items have markers on their first line" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("- first item\n- second", "")?
+        assert all_texts(laid) == ["\u{2022}", "first", "item", "\u{2022}", "second"]
+        let all = all_runs(laid)
+        let left = laid.page.margin_left
+        assert all[0].baseline == all[1].baseline
+        // The list's padding of 1.5em moves the items, and the marker sits in it.
+        assert all[1].x == left + 15_750
+        assert all[4].x == all[1].x
+        assert all[0].x > left && all[0].x < all[1].x - 5_250
+    }
+}
+
+test "ordered lists count from their start and nest" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("9. nine\n10. ten\n    - inner\n11. eleven", "")?
+        assert all_texts(laid) == ["9.", "nine", "10.", "ten", "\u{2022}", "inner", "11.", "eleven"]
+        let nine = word_run(laid, "nine")?
+        assert word_run(laid, "ten")?.x == nine.x
+        assert word_run(laid, "inner")?.x == nine.x + 15_750
+        // Markers end at the same place, so the wider one starts further left.
+        assert word_run(laid, "10.")?.x < word_run(laid, "9.")?.x
+
+        assert all_texts(lay("1. one", "ol { list-style-type: none; }")?) == ["one"]
+    }
+}
+
+test "a list item holds blocks" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("- one\n\n  two\n\n  ```\n  code\n  ```\n- three", "")?
+        assert all_texts(laid) == ["\u{2022}", "one", "two", "code", "\u{2022}", "three"]
+        assert word_run(laid, "two")?.x == word_run(laid, "one")?.x
+        assert word_run(laid, "two")?.baseline > word_run(laid, "one")?.baseline
+    }
+}
+
+test "a list item that holds nothing is as tall as a line" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("- one\n-\n- three\n- four", "")?
+        let bullet = "\u{2022}"
+        assert all_texts(laid) == [
+            bullet.clone(), "one", bullet.clone(), bullet.clone(), "three", bullet.clone(), "four",
+        ]
+        let all = all_runs(laid)
+        // The marker of the empty item is on a line of its own, and the items
+        // are as far from each other as the ones that hold a line of text.
+        let step = all[5].baseline - all[3].baseline
+        assert step > 0
+        assert all[2].baseline - all[0].baseline == step
+        assert all[3].baseline - all[2].baseline == step
+    }
+}
+
+test "a list item with a box has the box where its marker would be" {
+    provide { std.sys.SystemFs } {
+        let body = "- [ ] open\n- [x] done\n- plain\n\n1. [x] first\n2. second"
+        let laid = lay(body, "")?
+        // A box is in place of the bullet or of the number, and is no text.
+        assert all_texts(laid) == ["open", "done", "\u{2022}", "plain", "first", "2.", "second"]
+        let open = word_run(laid, "open")?
+        let done = word_run(laid, "done")?
+        let first = word_run(laid, "first")?
+        // Four borders for each of three boxes, and a square in the two that
+        // are ticked: a quarter of the side in, as in a `check` of a form.
+        let all = rect_boxes(laid)
+        assert all.len() == 3 * 4 + 2
+        // The side is four fifths of 10.5pt. The box ends half an em before
+        // the item's content and sits on the baseline of the item's first line.
+        let x = open.x - 5_250 - 8_400
+        assert [box for box in all if box.width == 4_200] == [
+            ItemBox { x: x + 2_100, y: done.baseline - 8_400 + 2_100, width: 4_200, height: 4_200 }
+            ItemBox { x: x + 2_100, y: first.baseline - 8_400 + 2_100, width: 4_200, height: 4_200 }
+        ]
+        let sides = [box for box in all if box.width == 8_400]
+        assert (sides[0].x, sides[0].y) == (x, open.baseline - 8_400)
+
+        // A box is of no part of the body, and the layout has no record of it
+        // but its rectangles: what it says is in the body.
+        assert times_stated(laid.pages[0], .Marker(1)) == 0
+        assert times_stated(laid.pages[0], .Marker(3)) == 1
+        let record = laid.record()
+        assert record.count("\nmarker ") == 2
+        assert !record.contains("\nfield ")
+        // The section gives the same pages when it is painted.
+        assert paint(with_record(test_document(body, "")?, record)?)?.pages == laid.pages
+
+        // The box is a `check` in its item: the style sizes and draws it, and
+        // `list-style-type` says nothing of it.
+        let look = "check { width: 6pt; border: none; background-color: #eeeeee; color: #ff0000; }"
+        let styled = lay("- [x] done", "ul { list-style-type: none; }\n$look")?
+        assert all_texts(styled) == ["done"]
+        let done = word_run(styled, "done")?
+        let x = done.x - 5_250 - 6_000
+        assert color_boxes(styled) == [
+            ColorBox {
+                at: ItemBox { x, y: done.baseline - 6_000, width: 6_000, height: 6_000 }
+                color: test_color(0xee, 0xee, 0xee)
+            }
+            ColorBox {
+                at: ItemBox { x: x + 1_500, y: done.baseline - 4_500, width: 3_000, height: 3_000 }
+                color: test_color(0xff, 0, 0)
+            }
+        ]
+    }
+}
+
+test "a box with nothing beside it is on a line of its own" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("- [ ]\n- [x]\n  > quoted\n- [ ] last", "")?
+        assert all_texts(laid) == ["quoted", "last"]
+        // The top and the bottom of each box, from its four borders.
+        let borders = [box for box in rect_boxes(laid) if (box.width, box.height) != (4_200, 4_200)]
+        assert borders.len() == 3 * 4
+        let tops: Vec<i64> = []
+        let bottoms: Vec<i64> = []
+        for index in 0u64..3 {
+            let top = borders[4 * index].y
+            let bottom = top
+            for side in borders[4 * index..4 * index + 4] {
+                top = std.num.min(top, side.y)
+                bottom = std.num.max(bottom, side.y + side.height)
+            }
+            assert bottom - top == 8_400
+            tops.push(top)
+            bottoms.push(bottom)
+        }
+        // The item that holds nothing is as tall as a line, so the box of the
+        // next item is under its box.
+        assert bottoms[0] < tops[1] && bottoms[1] < tops[2]
+        // A box over a quote is where the first line of the item's own text
+        // would be, at the top of the item.
+        assert bottoms[1] == word_run(laid, "quoted")?.baseline
+        assert bottoms[2] == word_run(laid, "last")?.baseline
+    }
+}

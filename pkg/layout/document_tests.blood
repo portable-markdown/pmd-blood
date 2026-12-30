@@ -1,0 +1,537 @@
+/// Tests that lay out whole documents. The functions here serve the other
+/// files of such tests too.
+namespace pmd.layout
+
+/// The text of a sample.
+priv fn sample_text(name: str) -> str needs { std.sys.Fs } fails { pmd.Error } {
+    try {
+        pmd.testing.read_text("spec/samples/$name.pmd")?
+    } catch {
+        _ => fail pmd.Error.new(0, "no-sample", name.clone())
+    }
+}
+
+/// Two images for test documents: `box` is 40 by 20 px and `wide` is 1000
+/// by 100 px.
+priv const TEST_IMAGES: str = r#"%PMD:asset box image/svg+xml utf8
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20"/></svg>
+%PMD:asset wide image/svg+xml utf8
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 100"><rect width="1000" height="100"/></svg>"#
+
+/// A document with the fonts and the style of the article, the given body,
+/// and extra style rules. It also embeds the two images.
+priv fn test_document(body: str, style: str) -> str needs { std.sys.Fs } fails { pmd.Error } {
+    let article = sample_text("article")?
+    let style_mark = "\n%PMD:style\n"
+    let asset_mark = "\n%PMD:asset "
+    let len = article.len()
+    let .Some(style_at) = article.find_sub_in(0, len, style_mark) else {
+        fail pmd.Error.new(0, "no-style", "the article has no style")
+    }
+    let base_start = style_at + style_mark.len()
+    let .Some(base_end) = article.find_sub_in(base_start, len, asset_mark) else {
+        fail pmd.Error.new(0, "no-assets", "the article has no assets")
+    }
+    // Without the article's page footer, so a test sees only what it asks for.
+    let base = std.text.lines(article[base_start..base_end])
+    base.retain({ line => !line.starts_with("@page") })
+    let base_style = std.text.join(base, "\n")
+    let head = "%PMD-0.1\n%PMD:meta\ntitle: Test\n%PMD:body\n$body"
+    "$head\n%PMD:style\n$base_style\n$style\n$TEST_IMAGES${article[base_end..]}"
+}
+
+/// Reads a document and lays it out.
+priv fn laid_out(src: str) -> Layout fails { pmd.Error } { layout(pmd.parse(src)?)? }
+
+/// Lays out a test document.
+priv fn lay(body: str, style: str) -> Layout needs { std.sys.Fs } fails { pmd.Error } {
+    laid_out(test_document(body, style)?)?
+}
+
+/// Why a document that can be read is not laid out.
+priv fn layout_error(src: str) -> pmd.Error fails { pmd.Error } {
+    let doc = pmd.parse(src)?
+    match try layout(doc) {
+        .Ok(_) => fail pmd.Error.new(0, "laid-out", "the document is laid out")
+        .Err(error) => error
+    }
+}
+
+/// The code of the error for which a test document is not laid out.
+priv fn code_of(body: str, style: str) -> str needs { std.sys.Fs } fails { pmd.Error } {
+    let error = layout_error(test_document(body, style)?)?
+    error.code
+}
+
+/// The document with this text as its layout section, read again.
+priv fn with_record(src: str, record: str) -> pmd.Document fails { pmd.Error } {
+    pmd.parse(pmd.with_layout(src, .Some(record))?)?
+}
+
+/// The words of a page, each with its glyphs.
+priv fn page_runs(items: [Item]) -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    for item in items {
+        if item is .Text(run) { runs.push(run.clone()) }
+    }
+    runs
+}
+
+/// The words of all pages, each with its glyphs.
+priv fn all_runs(layout: Layout) -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    for items in layout.pages { runs.append_move(page_runs(items)) }
+    runs
+}
+
+/// The first word of the layout that is `text`.
+priv fn word_run(layout: Layout, text: str) -> TextRun fails { pmd.Error } {
+    for items in layout.pages {
+        for item in items {
+            if item is .Text(run) && run.text == text { return run.clone() }
+        }
+    }
+    fail pmd.Error.new(0, "no-word", "no run `$text`")
+}
+
+/// The words of a page.
+priv fn page_texts(layout: Layout, index: u64) -> Vec<str> {
+    [run.text.clone() for run in page_runs(layout.pages[index])]
+}
+
+/// The words of all pages.
+priv fn all_texts(layout: Layout) -> Vec<str> { [run.text.clone() for run in all_runs(layout)] }
+
+/// The lines of a text that start with `start`.
+priv fn lines_with(text: str, start: str) -> Vec<str> {
+    [line.to_owned() for line in std.text.lines_views(text) if line.starts_with(start)]
+}
+
+/// The place of the first line that is `wanted`, counted from 1, or 0.
+priv fn line_number(text: str, wanted: str) -> u64 {
+    let number: u64 = 0
+    for line in std.text.lines_views(text) {
+        number += 1
+        if line == wanted { return number }
+    }
+    0
+}
+
+/// Where something is on its page, and how large it is.
+@derive(Copy, Eq, Show)
+priv struct ItemBox { x: i64, y: i64, width: i64, height: i64 }
+
+/// A rectangle and its colour.
+@derive(Copy, Eq, Show)
+priv struct ColorBox { at: ItemBox, color: pmd.Rgb }
+
+/// Every rectangle of the layout, with its colour.
+priv fn color_boxes(layout: Layout) -> Vec<ColorBox> {
+    let found: Vec<ColorBox> = []
+    for items in layout.pages {
+        for item in items {
+            if item is .Rect { x, y, width, height, color } {
+                found.push(ColorBox { at: ItemBox { x, y, width, height }, color })
+            }
+        }
+    }
+    found
+}
+
+/// Every rectangle of the layout.
+priv fn rect_boxes(layout: Layout) -> Vec<ItemBox> { [found.at for found in color_boxes(layout)] }
+
+/// The rectangles of the layout in one colour, in the order they are painted.
+priv fn boxes_in(layout: Layout, color: pmd.Rgb) -> Vec<ItemBox> {
+    [found.at for found in color_boxes(layout) if found.color == color]
+}
+
+priv fn test_color(r: u8, g: u8, b: u8) -> pmd.Rgb { pmd.Rgb { r, g, b } }
+
+/// The place of an id: its page, its corner and the id.
+@derive(Eq, Show)
+priv struct AnchorPlace { page: u64, x: i64, y: i64, id: str }
+
+priv fn anchor_places(layout: Layout) -> Vec<AnchorPlace> {
+    let found: Vec<AnchorPlace> = []
+    for page in 0..layout.pages.len() {
+        for item in layout.pages[page] {
+            if item is .Anchor { x, y, id } { found.push(AnchorPlace { page, x, y, id: id.clone() }) }
+        }
+    }
+    found
+}
+
+/// The layout of each sample is recorded as `recorded/<name>.layout`.
+priv fn matches_the_recorded_layout(
+    name: str,
+) needs { std.sys.Fs, std.test.Asserts } fails { pmd.Error, std.sys.IoError, std.Malformed } {
+    let src = sample_text(name)?
+    let laid = laid_out(src)?
+    assert laid.warnings.is_empty()
+    let record = laid.record()
+    let recorded = pmd.testing.read_text("pkg/layout/recorded/$name.layout")?
+    let got = std.text.lines(record)
+    let want = std.text.lines(recorded)
+    for i in 0..std.num.min(got.len(), want.len()) {
+        std.test.assert_eq("line ${i + 1} of the layout", got[i], want[i])
+    }
+    assert got.len() == want.len()
+
+    // With its layout recorded, the file is still valid, the section is
+    // confirmed, and a viewer that only reads the section paints the same
+    // pages, down to the glyph.
+    let doc = with_record(src, record)?
+    assert pmd.check(doc).is_empty()
+    let .Some(section) = doc.layout else { fail pmd.Error.new(0, "no-layout", "the section is gone") }
+    layout(doc)?.confirm(section)?
+    let painted = paint(doc)?
+    assert painted.pages == laid.pages
+    assert painted.labels == laid.labels
+    assert painted.record() == record
+}
+
+test "article matches the recorded layout" {
+    provide { std.sys.SystemFs } { matches_the_recorded_layout("article")? }
+}
+
+test "report matches the recorded layout" {
+    provide { std.sys.SystemFs } { matches_the_recorded_layout("report")? }
+}
+
+test "form matches the recorded layout" {
+    provide { std.sys.SystemFs } { matches_the_recorded_layout("form")? }
+}
+
+test "invoice matches the recorded layout" {
+    provide { std.sys.SystemFs } { matches_the_recorded_layout("invoice")? }
+}
+
+test "a layout section that is not the layout of its document is stale" {
+    provide { std.sys.SystemFs } {
+        let src = test_document("One line of text.\n\nAnother.", "")?
+        let laid = laid_out(src)?
+        let record = laid.record()
+        let recorded = pmd.with_layout(src, .Some(record))?
+
+        // The body changes and the section stays as it was.
+        let changed = recorded.replace("\nAnother.\n", "\nAnother one.\n")
+        let doc = pmd.parse(changed)?
+        assert pmd.check(doc).is_empty()
+        let .Some(section) = doc.layout else { fail pmd.Error.new(0, "no-layout", "the section is gone") }
+        let .Err(error) = try layout(doc)?.confirm(section) else {
+            fail pmd.Error.new(0, "confirmed", "the section is the layout")
+        }
+        assert error.code == "stale-layout"
+        let stale: u64 = 0
+        for line in std.text.lines_views(changed) {
+            stale += 1
+            if line.starts_with("text ") && line.ends_with(" Another.") { break }
+        }
+        assert error.line == stale
+        // A viewer paints what the section says, so it shows the old text.
+        let painted = paint(doc)?
+        assert all_texts(painted).contains("Another.")
+        assert !all_texts(painted).contains("one.")
+
+        // A section that stops early or goes on is stale as well.
+        let count = std.text.lines(record).len()
+        assert (try laid.confirm(pmd.Raw { line: 100, text: record.clone() })).is_ok()
+        let short = record[..record.rfind("\n")?].clone()
+        let error = (try laid.confirm(pmd.Raw { line: 100, text: short })).err()
+        assert error is .Some(e) && e.line == 100 + count
+        let error = (try laid.confirm(pmd.Raw { line: 100, text: "$record\nrect 0 0 1 1 000000" })).err()
+        assert error is .Some(e) && e.line == 101 + count
+
+        // With no section there is nothing to paint from.
+        let error = (try paint(pmd.parse(src)?)).err()
+        assert error is .Some(e) && e.code == "no-layout"
+    }
+}
+
+test "a record says all that shaping a word needs" {
+    provide { std.sys.SystemFs } {
+        // A space in a word is written with an escape.
+        let laid = lay(NUMBER_TABLE, "table { number-group: \" \"; }")?
+        assert laid.record().contains(" -1\\s234\\s567.50")
+        // Code is shaped without ligatures, and the record says so.
+        let fonts = lines_with(lay("office `office`", "")?.record(), "font ")
+        assert fonts.len() == 2
+        assert !fonts[0].contains("=")
+        assert fonts[1].ends_with(" liga=0 clig=0 calt=0")
+        // Words on one baseline in one font are one record.
+        let texts = lines_with(lay("one two three", "")?.record(), "text ")
+        assert texts.len() == 1
+        assert texts[0].split(" ").len() == 2 + 3 * 2
+    }
+}
+
+test "layout is repeatable down to the glyph" {
+    provide { std.sys.SystemFs } {
+        let src = sample_text("article")?
+        let first = laid_out(src)?
+        let second = laid_out(src)?
+        assert first.warnings.is_empty()
+        assert first.pages.len() == 4
+        assert first.pages == second.pages
+        assert first.record() == second.record()
+    }
+}
+
+test "every page stays inside the content area" {
+    provide { std.sys.SystemFs } {
+        let laid = laid_out(sample_text("article")?)?
+        let page = laid.page
+        let bottom = page.height - page.margin_bottom
+        for run in all_runs(laid) {
+            assert run.x >= page.margin_left
+            assert run.baseline > page.margin_top
+            // Only the footer, which is set in 9pt, is below the content area.
+            assert run.baseline < bottom || run.size == 9_000
+        }
+    }
+}
+
+test "what the slice leaves out is an error not a guess" {
+    provide { std.sys.SystemFs } {
+        assert code_of("text", "p { direction: rtl; }")? == "not-implemented"
+        assert code_of("שלום", "")? == "not-implemented"
+        assert code_of("مرحبا", "")? == "unsupported-script"
+    }
+}
+
+test "fonts are never substituted" {
+    provide { std.sys.SystemFs } {
+        assert code_of("漢字", "")? == "missing-glyph"
+        assert code_of("***bold italic***", "")? == "no-font"
+        assert code_of("text", "p { font-family: \"Helvetica\"; }")? == "no-font"
+        let face = "@font-face { font-family: \"X\"; src: url(asset:nope); font-weight: 400; font-style: normal; }"
+        assert code_of("text", face)? == "unknown-asset"
+        assert code_of("text", "p { colour: red; }")? == "bad-style"
+    }
+}
+
+test "an error names the line in the file" {
+    provide { std.sys.SystemFs } {
+        let src = test_document("fine\n\nnot 漢 fine", "")?
+        let error = layout_error(src)?
+        assert error.line == line_number(src, "not 漢 fine")
+        assert error.code == "missing-glyph"
+
+        // In a table, the error names the row.
+        let src = test_document("| a |\n|:--|\n| b |\n| 漢 |", "")?
+        let error = layout_error(src)?
+        assert error.line == line_number(src, "| 漢 |")
+        assert error.code == "missing-glyph"
+    }
+}
+
+/// A word and the part of the body it is of.
+@derive(Eq, Show)
+priv struct PartWord { part: Part, text: str }
+
+/// The words of a page, each with the part of the body it is of.
+priv fn part_words(items: [Item]) -> Vec<PartWord> {
+    let part: Part = .None
+    let found: Vec<PartWord> = []
+    for item in items {
+        match item {
+            .Part(next) => part = next
+            .Text(run) => found.push(PartWord { part, text: run.text.clone() })
+            _ => {}
+        }
+    }
+    found
+}
+
+/// How many times a page states a part of the body.
+priv fn times_stated(items: [Item], part: Part) -> u64 {
+    let count: u64 = 0
+    for item in items {
+        if item is .Part(stated) && stated == part { count += 1 }
+    }
+    count
+}
+
+test "every word says which block of the body it is of" {
+    provide { std.sys.SystemFs } {
+        let list = "- - inner\n- second"
+        let body = "# Title\n\nSome *words*\nhere.\n\n$list\n\n| A | B |\n|:--|:--|\n| c | d |\n\n```\ncode\n```"
+        let laid = lay(body, "@page { @bottom-center { content: \"foot\"; } }")?
+        let bullet = "\u{2022}"
+        assert part_words(laid.pages[0]) == [
+            PartWord { part: .Text(1), text: "Title" }
+            PartWord { part: .Text(3), text: "Some" }
+            PartWord { part: .Text(3), text: "words" }
+            PartWord { part: .Text(3), text: "here." }
+            // Two items start on one line: the outer one comes first.
+            PartWord { part: .Marker(6), text: bullet.clone() }
+            PartWord { part: .Marker(6), text: bullet.clone() }
+            PartWord { part: .Text(6), text: "inner" }
+            PartWord { part: .Marker(7), text: bullet.clone() }
+            PartWord { part: .Text(7), text: "second" }
+            PartWord { part: .Cell { line: 9, cell: 0 }, text: "A" }
+            PartWord { part: .Cell { line: 9, cell: 1 }, text: "B" }
+            PartWord { part: .Cell { line: 11, cell: 0 }, text: "c" }
+            PartWord { part: .Cell { line: 11, cell: 1 }, text: "d" }
+            PartWord { part: .Text(13), text: "code" }
+            // A margin box is no part of the body.
+            PartWord { part: .None, text: "foot" }
+        ]
+        // A part is stated once, where it starts, and not for every line. Each
+        // marker is stated, though two are of one line.
+        assert times_stated(laid.pages[0], .Text(3)) == 1
+        assert times_stated(laid.pages[0], .Marker(6)) == 2
+        let record = laid.record()
+        for line in ["block 1", "block 3", "marker 7", "block 6", "block 9 1", "block 0"] {
+            std.test.assert_eq(line, record.count("\n$line\n"), 1)
+        }
+        assert lines_with(record, "block ").len() == 10
+    }
+}
+
+/// A word and the language that an inline element gives it.
+@derive(Eq, Show)
+priv struct LanguageWord { lang: Option<str>, text: str }
+
+/// The words of a page, each with the language that an inline element gives it.
+priv fn language_words(items: [Item]) -> Vec<LanguageWord> {
+    let lang: Option<str> = .None
+    let found: Vec<LanguageWord> = []
+    for item in items {
+        match item {
+            .Lang(next) => lang = next.clone()
+            .Text(run) => found.push(LanguageWord { lang: lang.clone(), text: run.text.clone() })
+            _ => {}
+        }
+    }
+    found
+}
+
+test "the words of an inline element say its language" {
+    provide { std.sys.SystemFs } {
+        let first = "Said :span[bonjour à tous]{lang=fr} and :span[*ciao*]{lang=it}, then left."
+        let body = "$first\n\n:span[Fin]{lang=fr}\n\nNext :span[x]{lang=q}."
+        let laid = lay(body, "")?
+        assert language_words(laid.pages[0]) == [
+            LanguageWord { lang: .None, text: "Said" }
+            LanguageWord { lang: .Some("fr"), text: "bonjour" }
+            LanguageWord { lang: .Some("fr"), text: "à" }
+            LanguageWord { lang: .Some("fr"), text: "tous" }
+            // After the element, the words are in the language of their block
+            // again.
+            LanguageWord { lang: .None, text: "and" }
+            LanguageWord { lang: .Some("it"), text: "ciao" }
+            LanguageWord { lang: .None, text: "," }
+            LanguageWord { lang: .None, text: "then" }
+            LanguageWord { lang: .None, text: "left." }
+            LanguageWord { lang: .Some("fr"), text: "Fin" }
+            LanguageWord { lang: .None, text: "Next" }
+            // What is no language tag states no language.
+            LanguageWord { lang: .None, text: "x" }
+            LanguageWord { lang: .None, text: "." }
+        ]
+        // A language is stated where it starts and where it ends, and the
+        // layout section gives the pages as they are.
+        let record = laid.record()
+        assert lines_with(record, "lang") == ["lang fr", "lang", "lang it", "lang", "lang fr", "lang"]
+        let doc = with_record(test_document(body, "")?, record)?
+        assert paint(doc)?.pages == laid.pages
+
+        // Text with no such element states nothing.
+        let plain = lay("Said *bonjour* and left.", "")?
+        for item in plain.pages[0] { assert !(item is .Lang(_)) }
+    }
+}
+
+test "a header row that is painted again is no part of the body" {
+    provide { std.sys.SystemFs } {
+        let rows = std.text.join(["| row$i | x |\n" for i in 0u64..60], "")
+        let laid = lay("| Head | y |\n|:--|:--|\n$rows", "")?
+        assert laid.pages.len() == 2
+        let first = part_words(laid.pages[0])
+        let second = part_words(laid.pages[1])
+        assert first[..3] == [
+            PartWord { part: .Cell { line: 1, cell: 0 }, text: "Head" }
+            PartWord { part: .Cell { line: 1, cell: 1 }, text: "y" }
+            PartWord { part: .Cell { line: 3, cell: 0 }, text: "row0" }
+        ]
+        assert second[..2] == [PartWord { part: .None, text: "Head" }, PartWord { part: .None, text: "y" }]
+        assert second[2].part is .Cell { cell, .. } && cell == 0
+        assert second[2].text.starts_with("row")
+    }
+}
+
+test "every heading has a place with or without an id" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("# One {#one}\n\nText.\n\n::: note\n## Two\n:::\n\nMore text.\n\n- ### Three", "")?
+        let page = laid.pages[0]
+        let numbers: Vec<u64> = []
+        let places: Vec<ItemBox> = []
+        for item in page {
+            if item is .Heading { x, y, heading } {
+                numbers.push(heading)
+                places.push(ItemBox { x, y, width: 0, height: 0 })
+            }
+        }
+        assert numbers == [0, 1, 2]
+        // The place is where the anchor of the block is, if it has one.
+        let anchors = anchor_places(laid)
+        assert anchors[0] == AnchorPlace { page: 0, x: places[0].x, y: places[0].y, id: "one" }
+        assert places[0].y < places[1].y && places[1].y < places[2].y
+        // A heading inside a list starts where its own box does.
+        assert places[2].x > places[0].x
+        let lines = lines_with(laid.record(), "heading ")
+        assert lines.len() == 3
+        assert lines[2].ends_with(" 2")
+    }
+}
+
+/// The part of a link on one line, and where the link leads.
+@derive(Eq, Show)
+priv struct LinkPlace { at: ItemBox, target: str }
+
+/// The links of a page.
+priv fn link_places(items: [Item]) -> Vec<LinkPlace> {
+    let found: Vec<LinkPlace> = []
+    for item in items {
+        if item is .Link { x, y, width, height, target } {
+            found.push(LinkPlace { at: ItemBox { x, y, width, height }, target: target.clone() })
+        }
+    }
+    found
+}
+
+test "a link has a place on every line it is on" {
+    provide { std.sys.SystemFs } {
+        let body = "# Top {#top}\n\nSee [the *whole* site](https://example.org/a) and page :page{of=top}."
+        let laid = lay(body, "")?
+        let found = link_places(laid.pages[0])
+        assert [link.target.clone() for link in found] == ["https://example.org/a", "#top"]
+        // The place runs from the first word of the link to the end of its last.
+        let the = word_run(laid, "the")?
+        let site = found[0].at
+        assert site.x == the.x
+        assert site.x + site.width > word_run(laid, "site")?.x && site.x + site.width < word_run(laid, "and")?.x
+        assert site.y < the.baseline && site.y + site.height > the.baseline
+        // The place of the page reference is as wide as the label it shows.
+        assert found[1].at.x > word_run(laid, "page")?.x && found[1].at.width > 0
+
+        // A link on two lines has two places, and the second starts its line.
+        let words = std.text.join(["word" for _ in 0u64..40], " ")
+        let long = lay("First. [$words](#far)\n\n# Far {#far}", "")?
+        let parts = link_places(long.pages[0])
+        assert parts.len() >= 2
+        for link in parts { assert link.target == "#far" }
+        assert parts[1].at.y > parts[0].at.y && parts[1].at.x < parts[0].at.x
+
+        // The layout section says where the links are, and a viewer reads them.
+        let src = test_document(body, "")?
+        let record = laid.record()
+        assert record.contains(" https://example.org/a\n")
+        assert lines_with(record, "link ").any({ line => line.ends_with(" #top") })
+        let doc = with_record(src, record)?
+        assert pmd.check(doc).is_empty()
+        assert link_places(paint(doc)?.pages[0]) == found
+    }
+}

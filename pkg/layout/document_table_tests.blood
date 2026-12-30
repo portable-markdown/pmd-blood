@@ -1,0 +1,413 @@
+/// Tests of tables in whole documents.
+namespace pmd.layout
+
+/// A table with a column of numbers that are shown with marks, and one of
+/// numbers that are not.
+priv const NUMBER_TABLE: str = r"::: table
+:: column
+:: column {type=number decimals=2}
+:: column {type=number .plain}
+| Item | Net | Count |
+|--|--|--|
+| a | -1234567.50 | 12345 |
+| 1234.5 | 0.25 | 999 |
+:::"
+
+test "a table is as wide as its columns need" {
+    provide { std.sys.SystemFs } {
+        let body = "| a | bb |\n|:--|:--|\n| ccc | d |"
+        let laid = lay(body, "table { border-top: 1pt solid #000; }")?
+        assert laid.warnings.is_empty()
+        let a = word_run(laid, "a")?
+        let bb = word_run(laid, "bb")?
+        let ccc = word_run(laid, "ccc")?
+        assert a.baseline == bb.baseline
+        assert ccc.x == a.x
+        assert word_run(laid, "d")?.x == bb.x
+        assert ccc.baseline > a.baseline
+        // Its border is far narrower than the page's content area.
+        let page = laid.page
+        let border = rect_boxes(laid)[0]
+        assert border.x == page.margin_left
+        assert border.width < 100_000
+
+        // With a width of its own, the table fills it.
+        let laid = lay(body, "table { width: 100%; border-top: 1pt solid #000; }")?
+        assert rect_boxes(laid)[0].width == page.width - page.margin_left - page.margin_right
+
+        // Auto margins centre it.
+        let style = "table { margin-inline-start: auto; margin-inline-end: auto; }"
+        assert word_run(lay("| a |\n|:--|\n| b |", style)?, "a")?.x > page.width / 2 - 20_000
+    }
+}
+
+test "a column aligns its cells unless the style says otherwise" {
+    provide { std.sys.SystemFs } {
+        let body = "| n | name |\n|--:|:-:|\n| 1 | a |\n| 1000 | abcdefgh |"
+        let laid = lay(body, "")?
+        // Right-aligned: the short number starts further right than the long one.
+        assert word_run(laid, "1")?.x > word_run(laid, "1000")?.x
+        // Centred: the short name starts inside the long one.
+        assert word_run(laid, "a")?.x > word_run(laid, "abcdefgh")?.x
+
+        let laid = lay(body, "td { text-align: start; }")?
+        assert word_run(laid, "1")?.x == word_run(laid, "1000")?.x
+        assert word_run(laid, "a")?.x == word_run(laid, "abcdefgh")?.x
+    }
+}
+
+test "long cells wrap and the row grows" {
+    provide { std.sys.SystemFs } {
+        let long = "many words that will not fit on one line of this table ".repeat(3)
+        let laid = lay("| k | text |\n|:--|:--|\n| a | $long |\n| b | short |", "")?
+        assert laid.warnings.is_empty()
+        // The second row starts below all the lines of the first.
+        assert word_run(laid, "b")?.baseline - word_run(laid, "a")?.baseline > 2 * 15_225
+        let right = laid.page.width - laid.page.margin_right
+        for run in all_runs(laid) { assert run.x < right }
+
+        // A word that cannot break makes the table too wide, and that is
+        // reported.
+        let laid = lay("| a |\n|:--|\n| incomprehensibilities |", "table { width: 40pt; }")?
+        assert laid.warnings.len() == 1
+        assert laid.warnings[0].code == "overfull-line"
+    }
+}
+
+/// The colour of the boxes that these tests look for.
+priv const GREY: pmd.Rgb = pmd.Rgb { r: 0xee, g: 0xee, b: 0xee }
+
+test "cells have boxes as tall as their row" {
+    provide { std.sys.SystemFs } {
+        let long = "words ".repeat(40)
+        let style = "th, td { padding: 0; } td { background-color: #eeeeee; }"
+        let boxes = rect_boxes(lay("| a | b |\n|:--|:--|\n| $long | c |", style)?)
+        assert boxes.len() == 2
+        // Both cells of the body row are as tall as the wrapped one, and meet
+        // edge to edge.
+        let height = boxes[0].height
+        assert height > 15_225 && height % 15_225 == 0
+        assert boxes[1].height == height
+        assert boxes[0].x + boxes[0].width == boxes[1].x
+        assert boxes[0].y == boxes[1].y
+    }
+}
+
+test "a row takes its id and classes from the block that ends it" {
+    provide { std.sys.SystemFs } {
+        let body = "| a |\n|:--|\n| b |\n| c | {#sum .total}\n\nsee [the sum](#sum)"
+        let laid = lay(body, "th, td { padding: 0; } tr.total { background-color: #eeeeee; }")?
+        let boxes = boxes_in(laid, GREY)
+        assert boxes.len() == 1
+        assert boxes[0].x == word_run(laid, "c")?.x
+        // The row's anchor is its top start corner, where its background starts.
+        assert anchor_places(laid) == [AnchorPlace { page: 0, x: boxes[0].x, y: boxes[0].y, id: "sum" }]
+    }
+}
+
+/// The baseline of the first word of a page that is `text`.
+priv fn baseline_on_page(items: [Item], text: str) -> Option<i64> {
+    for item in items {
+        if item is .Text(run) && run.text == text { return .Some(run.baseline) }
+    }
+    .None
+}
+
+test "a table cut by a page repeats its header" {
+    provide { std.sys.SystemFs } {
+        let rows = std.text.join(["| row$i | x |\n" for i in 0u64..60], "")
+        let laid = lay("| Head | y |\n|:--|:--|\n$rows", "")?
+        assert laid.pages.len() == 2
+        assert page_texts(laid, 0)[..3] == ["Head", "y", "row0"]
+        assert page_texts(laid, 1)[..2] == ["Head", "y"]
+        // Every row appears once, and the header twice.
+        let all = all_texts(laid)
+        assert [text.clone() for text in all if text.starts_with("row")].len() == 60
+        assert [text.clone() for text in all if text == "Head"].len() == 2
+        // The header sits at the same height on both pages.
+        assert baseline_on_page(laid.pages[0], "Head") == baseline_on_page(laid.pages[1], "Head")
+    }
+}
+
+priv const SMALL_TABLE: str = r"| Head | y |
+|:--|:--|
+| one | two |"
+
+test "a table directive gives the table its id and classes" {
+    provide { std.sys.SystemFs } {
+        let bare = lay("before\n\n$SMALL_TABLE\n\nafter", "")?
+        let wrapped = lay("before\n\n::: table\n$SMALL_TABLE\n:::\n\nafter", "")?
+        assert all_runs(bare) == all_runs(wrapped)
+        assert rect_boxes(bare) == rect_boxes(wrapped)
+
+        let style = "table { border: 1pt solid #000; } table.wide { width: 100%; }"
+        let laid = lay("before\n\n::: table {#t .wide}\n$SMALL_TABLE\n:::", style)?
+        let before = word_run(laid, "before")?
+        let around = outer_box(rect_boxes(laid))
+        // The width is that of the columns, and the borders are outside it.
+        assert around.x == before.x
+        assert around.width == 595_276 - 2 * before.x + 2_000
+        assert anchor_places(laid) == [AnchorPlace { page: 0, x: around.x, y: around.y, id: "t" }]
+    }
+}
+
+/// The least box that holds all of `boxes`, of which there is at least one.
+priv fn outer_box(boxes: [ItemBox]) -> ItemBox {
+    let left = boxes[0].x
+    let top = boxes[0].y
+    let right = left
+    let bottom = top
+    for box in boxes {
+        left = std.num.min(left, box.x)
+        top = std.num.min(top, box.y)
+        right = std.num.max(right, box.x + box.width)
+        bottom = std.num.max(bottom, box.y + box.height)
+    }
+    ItemBox { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+/// Where the last letter of a word starts.
+priv fn last_letter(layout: Layout, text: str) -> i64 fails { pmd.Error } {
+    let run = word_run(layout, text)?
+    run.x + run.glyphs[run.glyphs.len() - 1].x
+}
+
+test "a column line gives its cells classes an alignment and a role" {
+    provide { std.sys.SystemFs } {
+        let columns = ":: column {.label}\n:: column {type=number decimals=2 .amount}\n:: column {type=number}"
+        let rows = "| Item | Net | Count |\n|--|--|:--|\n| wide label | 1.50 | 7 |\n| x | 1234.50 | 8 |"
+        let style = "th, td { padding: 0; } td.amount { color: #ff0000; } .label { color: #0000ff; }"
+        let laid = lay("::: table {header-columns=1}\n$columns\n$rows\n:::", style)?
+        // Numbers end where their column does: both have their last zero in one
+        // place. The header above them is at the end too.
+        // Glyph positions are rounded one by one, so the two may be a unit apart.
+        assert (last_letter(laid, "1.50")? - last_letter(laid, "1234.50")?).abs() <= 1
+        assert word_run(laid, "1.50")?.x > word_run(laid, "1234.50")?.x
+        assert word_run(laid, "Net")?.x > word_run(laid, "1234.50")?.x
+        // The delimiter row's alignment still wins.
+        assert word_run(laid, "7")?.x == word_run(laid, "Count")?.x
+        assert word_run(laid, "x")?.x == word_run(laid, "Item")?.x
+
+        // A cell has its column's classes, in a header row too.
+        assert word_run(laid, "1.50")?.color == test_color(0xff, 0, 0)
+        assert word_run(laid, "Net")?.color == test_color(0, 0, 0)
+        assert word_run(laid, "x")?.color == test_color(0, 0, 0xff)
+        assert word_run(laid, "Item")?.color == test_color(0, 0, 0xff)
+        // The first column holds headers, so its cells are set as the header
+        // row is.
+        assert word_run(laid, "x")?.face == word_run(laid, "Item")?.face
+        assert word_run(laid, "x")?.face != word_run(laid, "1.50")?.face
+    }
+}
+
+test "a number is shown with the marks of its cell" {
+    provide { std.sys.SystemFs } {
+        let marks = "number-decimal: \",\"; number-group: \".\"; number-minus: \"- \";"
+        let laid = lay(NUMBER_TABLE, "table { $marks }\n.plain { number-group: none; }")?
+        let shown = all_texts(laid)
+        for text in ["- 1.234.567,50", "0,25", "12345", "999"] {
+            std.test.assert_eq(text, shown.contains(text), true)
+        }
+        // Only a number in a column of numbers is changed.
+        assert shown.contains("1234.5")
+        // The numbers still end in one place.
+        assert (last_letter(laid, "- 1.234.567,50")? - last_letter(laid, "0,25")?).abs() <= 1
+
+        // Without the properties a number is shown as it is written.
+        assert all_texts(lay(NUMBER_TABLE, "")?).contains("-1234567.50")
+
+        // A number is never broken, whatever its marks.
+        let style = "table { width: 20pt; number-group: \" \"; } th, td { padding: 0; }"
+        assert all_texts(lay(NUMBER_TABLE, style)?).contains("-1 234 567.50")
+    }
+}
+
+priv const GREY_CELLS: str = "th, td { padding: 0; } td { background-color: #eeeeee; }"
+
+test "a cell of several columns is as wide as all of them" {
+    provide { std.sys.SystemFs } {
+        let head = "::: table\n| aa | b | c |\n|--|--|--|"
+        let plain = lay("$head\n| x | y | z |\n:::", GREY_CELLS)?
+        let joined = lay("$head\n| wide wide wide wide | < | zz |\n| x | y | z |\n:::", GREY_CELLS)?
+        // The place holds no text.
+        assert !all_texts(joined).contains("<")
+
+        let found = boxes_in(joined, GREY)
+        assert found.len() == 5
+        let wide = found[0]
+        let zz = found[1]
+        let x = found[2]
+        let y = found[3]
+        assert (wide.x, wide.width) == (x.x, x.width + y.width)
+        assert zz.x == wide.x + wide.width
+        assert zz.height == wide.height
+        // What the wide cell needs beyond its two columns is shared equally by
+        // them.
+        let before = boxes_in(plain, GREY)
+        let first = x.width - before[0].width
+        let second = y.width - before[1].width
+        assert second > 0
+        assert first == second || first == second + 1
+
+        // A wide cell that fits its columns changes nothing.
+        let fits = lay("$head\n| wide wide wide wide | y | z |\n| w | < | < |\n:::", GREY_CELLS)?
+        let found = boxes_in(fits, GREY)
+        assert found.len() == 4
+        assert found[3].x == found[0].x
+        assert found[3].width == found[0].width + found[1].width + found[2].width
+    }
+}
+
+test "a cell of several rows is as tall as all of them" {
+    provide { std.sys.SystemFs } {
+        let table = "| a | b |\n|--|--|\n| tall | one |\n| ^ | two |\n| x | y |\n:::"
+        let laid = lay("::: table\n$table", GREY_CELLS)?
+        // A cell is painted with the last of its rows.
+        let found = boxes_in(laid, GREY)
+        assert found.len() == 5
+        let one = found[0]
+        let tall = found[1]
+        let two = found[2]
+        assert (tall.y, tall.height) == (one.y, one.height + two.height)
+        assert tall.x + tall.width == one.x
+        assert two.y == one.y + one.height
+        assert found[3].y == two.y + two.height
+        assert one.height == two.height
+        // Its text starts at the top of the first of them.
+        assert word_run(laid, "tall")?.baseline == word_run(laid, "one")?.baseline
+
+        // If the cell needs more than its rows have, the last of them grows.
+        let laid = lay("::: table {header-columns=1}\n$table", "$GREY_CELLS th { font-size: 40pt; }")?
+        // The cells that are not headers.
+        let found = boxes_in(laid, GREY)
+        assert found.len() == 3
+        let one = found[0]
+        let two = found[1]
+        assert two.height > one.height
+        assert one.height + two.height >= 40_000
+        let baseline = word_run(laid, "tall")?.baseline
+        assert one.y < baseline && baseline < two.y + two.height
+    }
+}
+
+/// How many words start with `start`.
+priv fn count_starts(texts: [str], start: str) -> u64 {
+    let count: u64 = 0
+    for text in texts {
+        if text.starts_with(start) { count += 1 }
+    }
+    count
+}
+
+test "no page is cut inside a cell of several rows" {
+    provide { std.sys.SystemFs } {
+        let pairs = std.text.join(["| pair$i | a$i |\n| ^ | b$i |\n" for i in 0u64..40], "")
+        // With or without the row that comes first, some page would end between
+        // the two rows of a pair.
+        for first in ["", "| single | row |\n"] {
+            let laid = lay("::: table\n| Head | y |\n|--|--|\n$first$pairs:::", "")?
+            assert laid.pages.len() >= 2
+            for index in 0..laid.pages.len() {
+                let texts = page_texts(laid, index)
+                assert count_starts(texts, "a") == count_starts(texts, "b")
+                assert count_starts(texts, "a") == count_starts(texts, "pair")
+                assert count_starts(texts, "Head") == 1
+            }
+        }
+    }
+}
+
+test "places that join no cell are an error" {
+    provide { std.sys.SystemFs } {
+        let head = "::: table\n| a | b |\n|--|--|"
+        assert code_of("$head\n| < | c |\n:::", "")? == "bad-table"
+        assert code_of("$head\n| c | ^ |\n:::", "")? == "bad-table"
+        assert code_of("$head\n| c | < |\n| ^ | d |\n:::", "")? == "bad-table"
+        // With no directive around the table, the cells hold text.
+        let texts = all_texts(lay("| a | b |\n|--|--|\n| < | ^ |", "")?)
+        assert texts.contains("<") && texts.contains("^")
+    }
+}
+
+/// The box around everything that is painted in another colour than grey.
+priv fn borders_around(layout: Layout) -> ItemBox {
+    outer_box([found.at for found in color_boxes(layout) if found.color != GREY])
+}
+
+test "a caption is as wide as its table and stays with it" {
+    provide { std.sys.SystemFs } {
+        let words = "caption ".repeat(12)
+        let table = "table { border: 1pt solid #000; margin-inline-start: 30pt; }"
+        let style = "$table\ncaption { margin: 5pt 0; background-color: #eeeeee; }"
+        let above = lay("::: table {#t}\n$words\n\n$SMALL_TABLE\n:::", style)?
+        let below = lay("::: table {#t}\n$SMALL_TABLE\n\n$words\n:::", style)?
+        // The caption starts where the table's border box does and is as wide,
+        // so its text takes several lines.
+        let borders = borders_around(above)
+        let caption = boxes_in(above, GREY)[0]
+        assert (caption.x, caption.width) == (borders.x, borders.width)
+        assert caption.height > 2 * 15_225
+        // Five points lie between the two, and the id is at the top of both.
+        assert caption.y + caption.height + 5_000 == borders.y
+        assert anchor_places(above) == [AnchorPlace { page: 0, x: borders.x, y: caption.y, id: "t" }]
+        let borders = borders_around(below)
+        let caption = boxes_in(below, GREY)[0]
+        assert (caption.x, caption.width) == (borders.x, borders.width)
+        assert caption.height > 2 * 15_225
+        assert borders.y + borders.height + 5_000 == caption.y
+        assert anchor_places(below) == [AnchorPlace { page: 0, x: borders.x, y: borders.y, id: "t" }]
+    }
+}
+
+test "no page is cut between a table and its caption" {
+    provide { std.sys.SystemFs } {
+        // Seven lines, then a caption of one line and a table of two rows: the
+        // caption would fit on the first page, and goes to the second.
+        let style = "$SMALL_PAGE\ntd, th { padding: 0; } table, caption { margin: 0; }"
+        let table = "| a |\n|--|\n| b |"
+        let above = lay("${"line\\\n".repeat(6)}line\n\n::: table\nCaption\n\n$table\n:::", style)?
+        assert page_texts(above, 1) == ["Caption", "a", "b"]
+        // Six lines and the two rows fill the first page, and the caption would
+        // be alone on the second.
+        let below = lay("${"line\\\n".repeat(5)}line\n\n::: table\n$table\n\nCaption\n:::", style)?
+        assert below.pages.len() == 2
+        assert page_texts(below, 1) == ["a", "b", "Caption"]
+    }
+}
+
+/// The baselines of all words that are `text`.
+priv fn baselines_of(layout: Layout, text: str) -> Vec<i64> {
+    [run.baseline for run in all_runs(layout) if run.text == text]
+}
+
+test "every header row is repeated and none is cut from the next" {
+    provide { std.sys.SystemFs } {
+        let rows = "| x | y |\n".repeat(12)
+        let style = "$SMALL_PAGE\ntd, th { padding: 0; border: none; }"
+        let laid = lay("| Group | Group |\n| one | two |\n|--|--|\n$rows", style)?
+        assert laid.pages.len() > 1
+        for page in 0..laid.pages.len() {
+            assert page_texts(laid, page)[..5] == ["Group", "Group", "one", "two", "x"]
+        }
+        // The second header row is below the first by the same step on every
+        // page.
+        let groups = baselines_of(laid, "Group")
+        let ones = baselines_of(laid, "one")
+        assert groups.len() == 2 * laid.pages.len()
+        for page in 0..ones.len() {
+            assert ones[page] - groups[2 * page] == ones[0] - groups[0]
+        }
+    }
+}
+
+test "a repeated table header keeps its id in one place" {
+    provide { std.sys.SystemFs } {
+        let rows = "| x |\n".repeat(12)
+        let style = "$SMALL_PAGE\ntd, th { padding: 0; border: none; }"
+        let laid = lay("| :span[head]{#head} |\n|--|\n$rows\nsee :page{of=head}", style)?
+        assert laid.pages.len() > 1
+        assert baselines_of(laid, "head").len() == laid.pages.len()
+        assert anchor_places(laid).len() == 1
+        assert anchor_places(laid)[0].page == 0
+    }
+}

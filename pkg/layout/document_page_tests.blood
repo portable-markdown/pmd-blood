@@ -1,0 +1,304 @@
+/// Tests of the pages of whole documents: cuts, margin boxes, labels, and
+/// references to pages.
+namespace pmd.layout
+
+test "a page break starts a new page" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("one\n\n:: page-break\n\ntwo", "")?
+        assert laid.pages.len() == 2
+        // Both are the first line of their page, so they sit at the same height.
+        assert word_run(laid, "one")?.baseline == word_run(laid, "two")?.baseline
+    }
+}
+
+/// A paragraph of this many lines, none of which is long.
+priv fn short_lines(count: u64) -> str { "${"x\\\n".repeat(count - 1)}x" }
+
+test "a heading is not left at the bottom of a page" {
+    provide { std.sys.SystemFs } {
+        // 15225 units a line, 700000 units of page: 45 lines fit. The heading
+        // would be line 45.
+        let style = "p, h2 { margin: 0; line-height: 15.225pt; }"
+        let laid = lay("${short_lines(44)}\n\n## Heading\n\nbody", style)?
+        assert laid.pages.len() == 2
+        // The heading moved to the top of page 2.
+        assert word_run(laid, "Heading")?.baseline < all_runs(laid)[0].baseline + 15_225
+    }
+}
+
+test "a paragraph does not leave one line behind" {
+    provide { std.sys.SystemFs } {
+        // 44 lines of one paragraph fill the page but for one line; the next
+        // paragraph has three lines.
+        let body = "${short_lines(44)}\n\na\\\nb\\\nc"
+        let laid = lay(body, "p { margin: 0; line-height: 15.225pt; }")?
+        assert laid.pages.len() == 2
+        assert word_run(laid, "a")?.baseline == all_runs(laid)[0].baseline
+
+        // With orphans and widows of one, its first line stays on page 1.
+        let laid = lay(body, "p { margin: 0; line-height: 15.225pt; orphans: 1; widows: 1; }")?
+        assert word_run(laid, "b")?.baseline == all_runs(laid)[0].baseline
+        assert word_run(laid, "a")?.baseline > word_run(laid, "b")?.baseline
+    }
+}
+
+/// The first rectangle of a page in this colour.
+priv fn first_box_in(items: [Item], wanted: pmd.Rgb) -> ItemBox fails { pmd.Error } {
+    for item in items {
+        if item is .Rect { x, y, width, height, color } && color == wanted {
+            return ItemBox { x, y, width, height }
+        }
+    }
+    fail pmd.Error.new(0, "no-box", "the page has no such background")
+}
+
+test "a box cut by a page keeps its background on both pages" {
+    provide { std.sys.SystemFs } {
+        let laid = lay("::: note\n${"line\\\n".repeat(59)}line\n:::", "")?
+        assert laid.pages.len() == 2
+        let page = laid.page
+        let first = first_box_in(laid.pages[0], test_color(0xee, 0xf5, 0xf2))?
+        let second = first_box_in(laid.pages[1], test_color(0xee, 0xf5, 0xf2))?
+        assert first.y == page.margin_top
+        assert first.y + first.height <= page.height - page.margin_bottom
+        assert second.y == page.margin_top
+    }
+}
+
+test "margin boxes number the pages" {
+    provide { std.sys.SystemFs } {
+        let body = "one\n\n:: page-break\n\ntwo"
+        let style = "@page { @bottom-center { content: counter(page) \" / \" counter(pages); } }"
+        let laid = lay(body, style)?
+        assert laid.warnings.is_empty()
+        // Line breaking allows no break before a slash, so "1 /" is one piece.
+        assert page_texts(laid, 0) == ["one", "1 /", "2"]
+        assert page_texts(laid, 1) == ["two", "2 /", "2"]
+
+        // The footer sits in the bottom margin, and the body has not moved.
+        let page = laid.page
+        let footer = word_run(laid, "1 /")?
+        assert footer.baseline > page.height - page.margin_bottom && footer.baseline < page.height
+        assert word_run(laid, "one")?.baseline == word_run(lay(body, "")?, "one")?.baseline
+        // Its line of 15.225pt is centred in the margin of 70.866pt: 27.82pt
+        // above it.
+        let unmoved = word_run(lay("/", "p { margin: 0; }")?, "/")?.baseline - page.margin_top
+        let line_top = page.height - page.margin_bottom + (page.margin_bottom - 15_225) / 2
+        assert footer.baseline == line_top + unmoved
+    }
+}
+
+test "margin boxes sit at the left the centre and the right" {
+    provide { std.sys.SystemFs } {
+        let top = "@top-left { content: \"left\"; } @top-center { content: \"centre\"; } @top-right { content: \"right\"; }"
+        let laid = lay("body", "@page { $top @bottom-right { content: \"end\"; } }")?
+        let page = laid.page
+        let left = word_run(laid, "left")?
+        let centre = word_run(laid, "centre")?
+        let right = word_run(laid, "right")?
+        assert left.x == page.margin_left
+        assert centre.x > left.x && centre.x < page.width / 2
+        assert right.x > page.width / 2 && right.x < page.width - page.margin_right
+        assert left.baseline == centre.baseline
+        assert centre.baseline == right.baseline
+        assert left.baseline < page.margin_top
+        // The same text ends at the same place in the top margin and in the
+        // bottom one.
+        let laid = lay("body", "@page { @top-right { content: \"end\"; } @bottom-right { content: \"end\"; } }")?
+        let ends = [run.x for run in all_runs(laid) if run.text == "end"]
+        assert ends.len() == 2
+        assert ends[0] == ends[1]
+    }
+}
+
+test "margin boxes take text from the meta section and their own style" {
+    provide { std.sys.SystemFs } {
+        let content = "content: meta(title) \" \" counter(page, lower-roman);"
+        let look = "font-size: 8pt; font-style: italic; color: #777777;"
+        let laid = lay("one\n\n:: page-break\n\ntwo", "@page { @top-right { $content $look } }")?
+        assert page_texts(laid, 1) == ["two", "Test", "ii"]
+        let title = word_run(laid, "Test")?
+        assert title.size == 8_000
+        assert title.color == test_color(0x77, 0x77, 0x77)
+        assert title.face != word_run(laid, "one")?.face
+
+        assert code_of("x", "@page { @top-left { content: meta(subtitle); } }")? == "unknown-meta"
+        assert code_of("x", "@page { @top-left { content: \"漢\"; } }")? == "missing-glyph"
+    }
+}
+
+test "the first page can have its own margin boxes" {
+    provide { std.sys.SystemFs } {
+        let every = "@page { @top-left { content: \"running\"; } @bottom-left { content: \"foot\"; } }"
+        let style = "$every\n@page :first { @top-left { content: none; } }"
+        let laid = lay("one\n\n:: page-break\n\ntwo", style)?
+        assert page_texts(laid, 0) == ["one", "foot"]
+        assert page_texts(laid, 1) == ["two", "running", "foot"]
+    }
+}
+
+test "a margin box wider than the page is reported once" {
+    provide { std.sys.SystemFs } {
+        let long = "word ".repeat(40)
+        let laid = lay("one\n\n:: page-break\n\ntwo", "@page { @top-left { content: \"$long\"; } }")?
+        assert laid.warnings.len() == 1
+        assert laid.warnings[0].code == "overfull-line"
+    }
+}
+
+/// A page 200pt square with room for eight lines of 20pt, and no space
+/// between blocks.
+priv const SMALL_PAGE: str = r"@page { size: 200pt 200pt; margin: 20pt; }
+body { line-height: 20pt; }
+p, h1 { margin: 0; font-size: 10pt; }"
+
+/// The words of a page, one after the other with nothing between them.
+priv fn page_text(layout: Layout, index: u64) -> str { std.text.join(page_texts(layout, index), "") }
+
+test "pages are labelled in decimal from one unless a block says otherwise" {
+    provide { std.sys.SystemFs } {
+        let content = "content: counter(page) \"|\" counter(pages) \"|\" counter(page, decimal);"
+        let footer = "@page { @bottom-left { $content } }"
+        assert lay("a\n\n:: page-break\n\nb", footer)?.labels == ["1", "2"]
+
+        let front = "::: front\na\n\n:: page-break\n\nb\n:::"
+        let main = "::: main\nc\n\n:: page-break\n\nd\n\n:: page-break\n\ne\n:::"
+        let runs = "front { page-label: lower-roman; }\nmain { break-before: page; page-label: decimal 5; }"
+        let laid = lay("$front\n\n$main", "$footer\n.x { color: #000; }\n$runs")?
+        assert laid.labels == ["i", "ii", "5", "6", "7"]
+        // A counter with no style is written as the label is, and `pages` is
+        // the last number of the run the page is in.
+        assert page_text(laid, 0) == "ai|ii|1"
+        assert page_text(laid, 1) == "bii|ii|2"
+        assert page_text(laid, 2) == "c5|7|5"
+        assert page_text(laid, 4) == "e7|7|7"
+        assert laid.record().contains("\npage 595276 841890 ii\n")
+    }
+}
+
+test "a label takes effect on the page where its block starts" {
+    provide { std.sys.SystemFs } {
+        // The block starts in the middle of the first page, so that page is
+        // the first of the run.
+        let body = "a\n\n::: main\nb\n\n:: page-break\n\nc\n:::"
+        assert lay(body, "main { page-label: upper-roman 9; }")?.labels == ["IX", "X"]
+        // Of two blocks that start on one page, the later one decides.
+        let style = "main { page-label: upper-roman 9; }\nback { page-label: decimal 3; }"
+        assert lay("::: main\na\n:::\n\n::: back\nb\n:::", style)?.labels == ["3"]
+    }
+}
+
+/// The place of the element with this id.
+priv fn anchor_of(layout: Layout, id: str) -> AnchorPlace fails { pmd.Error } {
+    for found in anchor_places(layout) {
+        if found.id == id { return found.clone() }
+    }
+    fail pmd.Error.new(0, "no-anchor", "no place for `$id`")
+}
+
+test "every id has a place on a page" {
+    provide { std.sys.SystemFs } {
+        let first = "# One {#one}\n\ntext :span[here]{#here}\n\n::: note {#note}\ninside\n:::"
+        let body = "$first\n\n:: page-break\n\n| a |\n|--|\n| :span{#cell} b |"
+        let laid = lay(body, "note { margin-inline-start: 10pt; padding: 5pt; border: 1pt solid #000; }")?
+        let found = anchor_places(laid)
+        assert [place.id.clone() for place in found] == ["one", "here", "note", "cell"]
+        assert [place.page for place in found] == [0, 0, 0, 1]
+
+        let page = laid.page
+        // A block's place is the top corner of its box, at its border.
+        let one = anchor_of(laid, "one")?
+        assert (one.x, one.y) == (page.margin_left, page.margin_top)
+        let boxes = rect_boxes(laid)
+        let corner = (boxes[0].x, boxes[0].y)
+        for box in boxes {
+            if box.x < corner.0 || (box.x == corner.0 && box.y < corner.1) { corner = (box.x, box.y) }
+        }
+        let note = anchor_of(laid, "note")?
+        assert (note.x, note.y) == corner
+        assert note.x == page.margin_left + 10_000
+        // An inline element's place is the start of its block's text and the
+        // top of its line.
+        let here = anchor_of(laid, "here")?
+        let word = word_run(laid, "here")?
+        assert here.x == page.margin_left
+        assert here.y < word.baseline && word.baseline - here.y < 20_000
+        assert laid.record().contains("anchor ${page.margin_left} ${page.margin_top} one\n")
+    }
+}
+
+/// On which line of a small page something is.
+priv fn small_page_line(layout: Layout, y: i64) -> i64 { (y - layout.page.margin_top) / 20_000 }
+
+test "an inline id is on the line where its element starts" {
+    provide { std.sys.SystemFs } {
+        // Each word takes a line of the narrow block.
+        let body = "::: narrow\naaaa bbbb :span[cccc dddd]{#c} :span{#end}\n:::"
+        let laid = lay(body, "$SMALL_PAGE\nnarrow { width: 40pt; }")?
+        assert small_page_line(laid, word_run(laid, "cccc")?.baseline) == 2
+        assert small_page_line(laid, anchor_of(laid, "c")?.y) == 2
+        // An element with nothing after it is on the last line.
+        assert small_page_line(laid, anchor_of(laid, "end")?.y) == 3
+
+        // A block that holds nothing but an id still has a place.
+        let laid = lay("a\n\n:span{#alone}\n\nb", SMALL_PAGE)?
+        assert anchor_places(laid).len() == 1
+        assert small_page_line(laid, word_run(laid, "b")?.baseline) == 1
+    }
+}
+
+test "a page reference shows the label of the page its target is on" {
+    provide { std.sys.SystemFs } {
+        let first = "see :page{of=two} and :page{of=word} and :page{of=one}\n\n# One {#one}"
+        let body = "$first\n\n:: page-break\n\n::: part {#two}\n# Two\n\na :span[word]{#word}\n:::"
+        let laid = lay(body, "part { page-label: lower-roman 3; }\npage { font-weight: bold; }")?
+        assert laid.labels == ["1", "iii"]
+        assert page_texts(laid, 0) == ["see", "iii", "and", "iii", "and", "1", "One"]
+        // A reference is an element named `page`, so the style can reach it.
+        assert word_run(laid, "iii")?.face != word_run(laid, "see")?.face
+        assert laid.warnings.is_empty()
+    }
+}
+
+/// A reference to a heading that starts on the last line of the first small
+/// page, if the reference takes one line.
+priv fn body_with_reference() -> str {
+    "::: narrow\na :page{of=t}\n:::\n\n${"x\n\n".repeat(6)}# T {#t}"
+}
+
+test "a reference that moves its target is laid out again" {
+    provide { std.sys.SystemFs } {
+        // The first page has room for eight lines. With the label in place of
+        // the `0` that the first pass shows, the reference takes a second line,
+        // which moves the target from page 100 to page 101.
+        let body = body_with_reference()
+        let style = "$SMALL_PAGE\nbody { page-label: decimal 100; }\nnarrow { width: 20pt; }"
+        assert lay(body.replace(":page{of=t}", "0"), style)?.labels == ["100"]
+        let laid = lay(body, style)?
+        assert laid.labels == ["100", "101"]
+        assert page_texts(laid, 0)[..2] == ["a", "101"]
+        assert anchor_places(laid)[0].page == 1
+    }
+}
+
+test "references that never settle are an error" {
+    provide { std.sys.SystemFs } {
+        // On page viii the label is too wide for its line, and on page ix it
+        // is not, so each pass moves the target to the other page.
+        let body = body_with_reference()
+        let style = "$SMALL_PAGE\nbody { page-label: lower-roman 8; }\nnarrow { width: 20pt; }"
+        assert lay(body.replace(":page{of=t}", "0"), style)?.labels.len() == 1
+        assert lay(body.replace(":page{of=t}", "ix"), style)?.labels.len() == 1
+        assert lay(body.replace(":page{of=t}", "viii"), style)?.labels.len() == 2
+        assert code_of(body, style)? == "unstable-reference"
+    }
+}
+
+test "a page reference must name an id and hold nothing" {
+    provide { std.sys.SystemFs } {
+        assert code_of("a :page{of=nowhere}", "")? == "unknown-id"
+        assert code_of("a :page[b]{of=a}\n\n# A {#a}", "")? == "bad-directive"
+        assert code_of("a :page{to=a}\n\n# A {#a}", "")? == "bad-directive"
+        assert layout_error(test_document("a\n\nb :page{of=nowhere}", "")?)?.line == 7
+    }
+}
