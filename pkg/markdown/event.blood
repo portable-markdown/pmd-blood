@@ -1,0 +1,121 @@
+/// Reads Markdown: CommonMark, and the tables, footnotes, struck text and
+/// boxes of GitHub.
+///
+/// This is a port of the crate pulldown-cmark, version 0.13.6.
+namespace pmd.markdown
+
+/// What is read besides CommonMark.
+@derive(Copy, Eq, Show, Default)
+pub struct Options {
+    pub tables: bool = false
+    pub footnotes: bool = false
+    pub strikethrough: bool = false
+    pub tasklists: bool = false
+    /// The quotes that GitHub shows as notes, such as `> [!NOTE]`.
+    pub gfm: bool = false
+}
+
+/// An event, and the bytes of the source that it is of.
+@derive(Eq, Show)
+pub struct Spanned {
+    pub event: Event
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Everything up to the matching `End` is in this.
+    Start(Tag)
+    End(TagEnd)
+    Text(str)
+    /// Code in a line.
+    Code(str)
+    /// A line of an HTML block.
+    Html(str)
+    /// HTML in a line.
+    InlineHtml(str)
+    /// A reference to the footnote of this name.
+    FootnoteReference(str)
+    SoftBreak
+    HardBreak
+    Rule
+    /// The box of a list item, and whether it is ticked.
+    TaskListMarker(bool)
+}
+
+@derive(Eq, Show)
+pub enum Tag {
+    Paragraph
+    /// `level` is from 1 to 6.
+    Heading { level: u8 }
+    BlockQuote(Option<QuoteKind>)
+    CodeBlock(CodeBlockKind)
+    HtmlBlock
+    /// A list, with the first number of an ordered one.
+    List(Option<u64>)
+    Item
+    FootnoteDefinition(str)
+    Table(Vec<Alignment>)
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Strikethrough
+    /// `id` is the label of a link by reference, and empty for any other.
+    Link { kind: LinkKind, target: str, title: str, id: str }
+    Image { kind: LinkKind, target: str, title: str, id: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TagEnd {
+    Paragraph
+    Heading { level: u8 }
+    BlockQuote(Option<QuoteKind>)
+    CodeBlock
+    HtmlBlock
+    /// Whether the list is ordered.
+    List(bool)
+    Item
+    FootnoteDefinition
+    Table
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Strikethrough
+    Link
+    Image
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuoteKind { Note, Tip, Important, Warning, Caution }
+
+@derive(Eq, Show)
+pub enum CodeBlockKind {
+    Indented
+    /// The info string.
+    Fenced(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Alignment { None, Left, Center, Right }
+
+/// How a link or an image is written.
+@derive(Copy, Eq, Show)
+pub enum LinkKind {
+    /// `[text](target)`
+    Inline
+    /// `[text][label]`
+    Reference
+    /// `[label][]`
+    Collapsed
+    /// `[label]`
+    Shortcut
+    /// `<target>`
+    Autolink
+    /// `<name@example.org>`
+    Email
+}

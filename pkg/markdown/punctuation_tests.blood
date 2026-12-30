@@ -1,0 +1,33 @@
+namespace pmd.markdown
+
+test "ascii" {
+    assert is_ascii_punctuation('!')
+    assert is_ascii_punctuation('@')
+    assert is_ascii_punctuation('~')
+    assert !is_ascii_punctuation(' ')
+    assert !is_ascii_punctuation('0')
+    assert !is_ascii_punctuation('A')
+    assert !is_ascii_punctuation(0xa1)
+}
+
+test "unicode" {
+    assert is_punctuation('~')
+    assert !is_punctuation(' ')
+
+    assert is_punctuation('\u{a1}')
+    assert is_punctuation('\u{60c}')
+    assert is_punctuation('\u{ff65}')
+    assert is_punctuation('\u{1bc9f}')
+    assert !is_punctuation('\u{1bca0}')
+}
+
+test "the ranges are in order and apart" {
+    for at in 1..PUNCTUATION.len() {
+        if at % 2 == 1 {
+            assert PUNCTUATION[at - 1] <= PUNCTUATION[at]
+        } else {
+            assert PUNCTUATION[at - 1] + 1 < PUNCTUATION[at]
+        }
+    }
+    assert PUNCTUATION[0] > 0x7f
+}
