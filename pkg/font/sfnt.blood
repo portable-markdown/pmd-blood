@@ -1,4 +1,7 @@
 /// Reads the tables of a font file, and makes smaller font files.
+///
+/// [[pmd.font.cut]] is for a document that uses some characters of a font.
+/// [[pmd.font.subset]] is for a PDF, whose pages name glyphs by their numbers.
 namespace pmd.font
 
 /// What a whole font file adds up to, when the number that makes up for the

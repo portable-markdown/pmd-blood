@@ -1,0 +1,185 @@
+/// Makes a font file that has some characters of another, for a document
+/// that embeds it for these.
+namespace pmd.font
+
+/// The records of the `name` table that are kept: the notice of the
+/// copyright, the names of the font, and its licence.
+priv const KEPT_NAMES: [u16; 9] = [0, 1, 2, 3, 4, 5, 6, 13, 14]
+
+/// A run of characters whose glyphs have numbers in a row: the first and the
+/// last character, and the number of the glyph of the first.
+@derive(Copy)
+priv struct CharRun { start: u32, end: u32, glyph: u16 }
+
+/// Makes a font file that has the characters `chars` of the font `data`, as
+/// far as that font has them. Each keeps its outline and its width. What
+/// depends on the characters beside it is left out: kerning, ligatures and
+/// the place of a mark. Gives `None` for a font whose outlines are not in a
+/// `glyf` table, and for one that cannot be read.
+pub fn cut(data: [u8], chars: [u32]) -> Option<Vec<u8>> {
+    let sfnt = Sfnt { data }
+    let outlines = read_outlines(sfnt)?
+    let head = sfnt.table(b"head")?
+    let maxp = sfnt.table(b"maxp")?
+    let hhea = sfnt.table(b"hhea")?
+    let hmtx = sfnt.table(b"hmtx")?
+    // The characters that the font has, in their order, each with its glyph.
+    let glyphs: std.BTreeMap<u32, u64> = std.BTreeMap.new()
+    for ch in chars {
+        if sfnt.glyph(ch) is .Some(glyph) { glyphs.insert(ch, glyph.to_u64()) }
+    }
+    let shown = glyphs.entries_cloned()
+
+    // The glyphs are numbered anew: first the one shown for a missing
+    // character, then those of the characters in their order, and then the
+    // ones that these are made of.
+    let order: Vec<u64> = [0]
+    for (_, glyph) in shown { order.push(glyph) }
+    for part in glyphs_with_parts(outlines, order.clone())?.to_vec_cloned() { order.push(part) }
+    let kept: Vec<u64> = []
+    let numbers: std.BTreeMap<u64, u16> = std.BTreeMap.new()
+    for glyph in order {
+        if numbers.contains(glyph) { continue }
+        if kept.len() > 0xFFFF { return .None }
+        numbers.insert(glyph, kept.len().to_u16())
+        kept.push(glyph)
+    }
+
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    let measures: Vec<u8> = []
+    let long_records = u16_at(hhea, 34)?.to_u64()
+    for glyph in kept {
+        loca.push_u32_be(glyf.len().to_u32())
+        let outline = outline_of(outlines, glyph)?.to_vec()
+        for at in glyph_parts(outline)? {
+            let part = u16_at(outline, at)?.to_u64()
+            outline.put_u16_be(at, numbers.get_cloned(part)?)
+        }
+        glyf.push_bytes(outline)
+        fill_word(mut glyf)
+        // The glyphs after the last long record have its advance.
+        if long_records == 0 { return .None }
+        let long = std.num.min(glyph, long_records - 1)
+        let side = if glyph < long_records { 4 * glyph + 2 } else { 2 * (glyph + long_records) }
+        measures.push_u16_be(u16_at(hmtx, 4 * long)?)
+        measures.push_u16_be(u16_at(hmtx, side)?)
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+
+    let count = (kept.len() & 0xFFFF).to_u16()
+    let new_hhea = hhea.to_vec()
+    new_hhea.put_u16_be(34, count)
+    let new_maxp = maxp.to_vec()
+    new_maxp.put_u16_be(4, count)
+    let runs = char_runs(shown, numbers)
+
+    // The tables in the order of their names.
+    let tables: Vec<FontTable> = []
+    if sfnt.table(b"OS/2") is .Some(table) {
+        let os2 = table.to_vec()
+        if os2.len() >= 68 && !runs.is_empty() {
+            // The first and the last character that the font has.
+            os2.put_u16_be(64, std.num.min(runs[0].start, 0xFFFF).to_u16())
+            os2.put_u16_be(66, std.num.min(runs[runs.len() - 1].end, 0xFFFF).to_u16())
+        }
+        tables.push(FontTable { name: b"OS/2", data: os2 })
+    }
+    tables.push(FontTable { name: b"cmap", data: new_cmap(runs)? })
+    tables.push(FontTable { name: b"glyf", data: glyf })
+    tables.push(FontTable { name: b"head", data: new_head(head) })
+    tables.push(FontTable { name: b"hhea", data: new_hhea })
+    tables.push(FontTable { name: b"hmtx", data: measures })
+    tables.push(FontTable { name: b"loca", data: loca })
+    tables.push(FontTable { name: b"maxp", data: new_maxp })
+    if sfnt.table(b"name") is .Some(table) && new_name(table) is .Some(name) {
+        tables.push(FontTable { name: b"name", data: name })
+    }
+    if sfnt.table(b"post") is .Some(table) && table.len() >= 32 {
+        // Without the names of the glyphs.
+        let post = table[..32].to_vec()
+        post.put_u32_be(0, 0x0003_0000)
+        tables.push(FontTable { name: b"post", data: post })
+    }
+    .Some(font_file(tables))
+}
+
+/// The characters as runs, by the new numbers of their glyphs.
+priv fn char_runs(shown: [(u32, u64)], numbers: std.BTreeMap<u64, u16>) -> Vec<CharRun> {
+    let runs: Vec<CharRun> = []
+    for (ch, glyph) in shown {
+        let number = numbers.get_cloned(glyph) ?? 0
+        if !runs.is_empty() {
+            let last = runs[runs.len() - 1]
+            if last.end + 1 == ch && last.glyph.to_u32() + (ch - last.start) == number.to_u32() {
+                runs[runs.len() - 1].end = ch
+                continue
+            }
+        }
+        runs.push(CharRun { start: ch, end: ch, glyph: number })
+    }
+    runs
+}
+
+/// The table that gives each character its glyph: a subtable for the
+/// characters up to U+FFFF, which every program reads, and one for all of
+/// them if there are others.
+priv fn new_cmap(runs: [CharRun]) -> Option<Vec<u8>> {
+    // U+FFFF is no character. It ends the subtable.
+    let low: Vec<CharRun> = [run for run in runs if run.end < 0xFFFF]
+    low.push(CharRun { start: 0xFFFF, end: 0xFFFF, glyph: 0 })
+    if low.len() >= 0x1000 { return .None }
+    let count = low.len().to_u16()
+    let power = 15 - count.leading_zeros()
+    let length = 16 + 8 * count
+    let all = runs.any({ run => run.end > 0xFFFF })
+
+    let table: Vec<u8> = []
+    // Where the subtables are, by platform and encoding.
+    let place: u16 = if all { 20 } else { 12 }
+    for word in [0u16, if all { 2 } else { 1 }, 3, 1, 0, place] { table.push_u16_be(word) }
+    if all {
+        for word in [3u16, 10, 0, place + length] { table.push_u16_be(word) }
+    }
+    for word in [4u16, length, 0, 2 * count, 2 << power, power, 2 * count - (2 << power)] { table.push_u16_be(word) }
+    for run in low { table.push_u16_be(run.end.to_u16()) }
+    table.push_u16_be(0)
+    for run in low { table.push_u16_be(run.start.to_u16()) }
+    // What is added to a character to have the number of its glyph.
+    for run in low { table.push_u16_be(run.glyph.wrapping_sub(run.start.to_u16())) }
+    for _ in low { table.push_u16_be(0) }
+    if all {
+        for word in [12u16, 0] { table.push_u16_be(word) }
+        for number in [16 + 12 * runs.len(), 0, runs.len()] { table.push_u32_be(number.to_u32()) }
+        for run in runs {
+            for number in [run.start, run.end, run.glyph.to_u32()] { table.push_u32_be(number) }
+        }
+    }
+    .Some(table)
+}
+
+/// The `name` table without the records that say nothing of who made the
+/// font, what it is called and how it may be used.
+priv fn new_name(name: [u8]) -> Option<Vec<u8>> {
+    let texts = u16_at(name, 4)?.to_u64()
+    if texts > name.len() || name.len() < 6 { return .None }
+    let count = std.num.min(u16_at(name, 2)?.to_u64(), (name.len() - 6) / 12)
+    let records: Vec<u8> = []
+    let kept: Vec<u8> = []
+    for index in 0..count {
+        let at = 6 + 12 * index
+        let what = u16_at(name, at + 6)?
+        if !KEPT_NAMES.any({ kept => kept == what }) { continue }
+        let length = u16_at(name, at + 8)?.to_u64()
+        let start = texts + u16_at(name, at + 10)?.to_u64()
+        if start + length > name.len() || kept.len() > 0xFFFF { return .None }
+        records.push_bytes(name[at..at + 10])
+        records.push_u16_be(kept.len().to_u16())
+        kept.push_bytes(name[start..start + length])
+    }
+    let table: Vec<u8> = []
+    for value in [0u64, records.len() / 12, 6 + records.len()] { table.push_u16_be((value & 0xFFFF).to_u16()) }
+    table.push_bytes(records)
+    table.push_bytes(kept)
+    .Some(table)
+}
