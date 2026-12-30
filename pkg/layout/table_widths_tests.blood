@@ -1,0 +1,68 @@
+namespace pmd.layout
+
+/// The widths of the columns of a table that is not wider than `limit`.
+priv fn fitting_widths(min: [i64], max: [i64], limit: i64, fill: bool) -> Vec<i64> {
+    let found = column_widths(min, max, limit, fill)
+    assert !found.overfull
+    move found.widths
+}
+
+test "columns take what they want when there is room" {
+    assert fitting_widths([10, 20], [30, 60], 100, false) == [30i64, 60]
+    // A table with a width of its own shares the spare 10 as 3 and 6, and
+    // the first column takes the unit that is left.
+    assert fitting_widths([10, 20], [30, 60], 100, true) == [34i64, 66]
+}
+
+test "columns share the room between their least and greatest widths" {
+    // 40 to share. An equal share is 20, which covers the first column's
+    // room of 20, so it is settled at 30. The second takes the other 20.
+    assert fitting_widths([10, 20], [30, 80], 70, true) == [30i64, 40]
+    // 40 to share over rooms of 30 and 90: neither fits in an equal share
+    // of 20, so they take 10 and 30.
+    assert fitting_widths([10, 20], [40, 110], 70, true) == [20i64, 50]
+    // A short column next to a long one keeps its full width.
+    assert fitting_widths([20, 30, 25], [35, 600, 25], 300, true) == [35i64, 240, 25]
+    // One unit over three equal rooms: no column earns a whole unit, so the first takes it.
+    assert fitting_widths([5, 5, 5], [6, 6, 6], 16, false) == [6i64, 5, 5]
+    let wide = column_widths([10, 20], [30, 80], 29, false)
+    assert wide.widths == [10i64, 20]
+    assert wide.overfull
+}
+
+test "a cell of several columns widens them equally" {
+    let widths: Vec<i64> = [50, 10, 20, 30, 50]
+    widen_columns(mut widths, 1, 3, 71)
+    // 11 is missing: 4, 4 and 3.
+    assert widths == [50i64, 14, 24, 33, 50]
+    // They are wide enough already.
+    widen_columns(mut widths, 1, 3, 71)
+    widen_columns(mut widths, 0, 2, 10)
+    assert widths == [50i64, 14, 24, 33, 50]
+}
+
+test "shares of very wide columns are exact" {
+    // The product of a width and the space does not fit in 64 bits.
+    let part: fn(i64, i64, i64) -> i64 = { space, weight, total => part_of_space(space, weight, wide_sum([total])) }
+    assert part(3_000_000_000_000_000_000, 2_000_000_000, 3_000_000_000) == 2_000_000_000_000_000_000
+    assert part(-7, 1, 2) == -3
+    assert part(-7, -1, 2) == 3
+}
+
+test "very wide columns may be wider together than one length can be" {
+    let wide: [i64] = [5_000_000_000_000_000_007, 4_000_000_000_000_000_003, 3_000_000_000_000_000_001]
+    assert share_space([1, 2, 3], wide, 6_000_000_000_000_000_005)
+        == [2_500_000_000_000_000_005i64, 2_000_000_000_000_000_003, 1_500_000_000_000_000_003]
+    // The widths fit in 64 bits together, but not with a sign.
+    assert share_space([0, 0], [9_000_000_000_000_000_000, 9_000_000_000_000_000_001], -8_000_000_000_000_000_003)
+        == [-4_000_000_000_000_000_001i64, -4_000_000_000_000_000_001]
+    // They do not fit in 64 bits, and one of them has gone below zero.
+    let wider: [i64] = [
+        9_000_000_000_000_000_000, 9_100_000_000_000_000_000, 9_200_000_000_000_000_000, -1_000_000_000_000_000_000,
+    ]
+    assert share_space([0, 0, 0, 0], wider, 7_000_000_000_000_000_001) == [
+        2_395_437_262_357_414_450i64, 2_422_053_231_939_163_498, 2_448_669_201_520_912_547, -266_159_695_817_490_494,
+    ]
+    // Together they are below zero, so each gets the same.
+    assert share_space([0, 0], [5, -9_000_000_000_000_000_000], 11) == [6i64, 5]
+}

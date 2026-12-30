@@ -1,0 +1,132 @@
+/// The widths of a table's columns: section 7.2 of `LAYOUT.md`.
+namespace pmd.layout
+
+/// The width of each column of a table.
+priv struct TableWidths {
+    widths: Vec<i64>
+    /// Whether the table is wider than it may be.
+    overfull: bool
+}
+
+/// Makes the columns of a cell that takes several of them, `count` from
+/// `first` on, at least `needed` wide together. What is missing is shared
+/// equally.
+@overflow(wrap)
+priv fn widen_columns(mut widths: Vec<i64>, first: u64, count: u64, needed: i64) {
+    let missing = needed
+    for index in first..first + count { missing -= widths[index] }
+    if missing <= 0 || count == 0 { return }
+    let among = count.to_i64()
+    for index in 0..count {
+        widths[first + index] += missing / among
+        if index.to_i64() < missing % among { widths[first + index] += 1 }
+    }
+}
+
+/// The sum of the numbers in 128 bits, a negative one in two's complement.
+priv fn wide_sum(numbers: [i64]) -> std.u64.Wide {
+    let sum = std.u64.Wide { hi: 0, lo: 0 }
+    for number in numbers {
+        let sign: u64 = if number < 0 { std.u64.MAX } else { 0 }
+        let (lo, carry) = std.u64.add_carry(sum.lo, number.to_u64(), 0)
+        let (hi, _) = std.u64.add_carry(sum.hi, sign, carry)
+        sum = std.u64.Wide { hi, lo }
+    }
+    sum
+}
+
+/// The low 64 bits of `a / b`, where `b` is not zero.
+priv fn wide_quotient(a: std.u64.Wide, b: std.u64.Wide) -> u64 {
+    if b.hi == 0 {
+        let below = std.u64.Wide { hi: a.hi % b.lo, lo: a.lo }
+        let (quotient, _) = std.u64.div_rem_wide(below, b.lo) ?? (0, 0)
+        return quotient
+    }
+    // Only lengths that no page can show add up to a `b` like this, so
+    // this may be slow: it finds one bit after the other.
+    let quotient: u64 = 0
+    let rest = std.u64.Wide { hi: 0, lo: a.hi }
+    for bit in 0..64 {
+        rest = std.u64.Wide { hi: rest.hi << 1 | rest.lo >> 63, lo: rest.lo << 1 | a.lo << bit >> 63 }
+        quotient = quotient << 1
+        let (lo, borrow) = std.u64.sub_borrow(rest.lo, b.lo, 0)
+        let (hi, is_less) = std.u64.sub_borrow(rest.hi, b.hi, borrow)
+        if is_less == 0 {
+            rest = std.u64.Wide { hi, lo }
+            quotient |= 1
+        }
+    }
+    quotient
+}
+
+/// `space * weight / total`, without its fraction, for a `total` above zero.
+/// The product and the total may be larger than an `i64`.
+priv fn part_of_space(space: i64, weight: i64, total: std.u64.Wide) -> i64 {
+    let product = space.unsigned_abs().mul_wide(weight.unsigned_abs())
+    let part = wide_quotient(product, total).to_i64()
+    if (space < 0) == (weight < 0) { part } else { part.wrapping_neg() }
+}
+
+/// Adds `space` to `base`, in proportion to `weights`. Shares round down,
+/// and the first columns take one extra unit each until nothing is left.
+@overflow(wrap)
+priv fn share_space(base: [i64], weights: [i64], space: i64) -> Vec<i64> {
+    let total = wide_sum(weights)
+    let is_above_zero = total.hi >> 63 == 0 && (total.hi | total.lo) != 0
+    let count = std.num.max(base.len(), 1).to_i64()
+    let left = space
+    let widths: Vec<i64> = Vec.with_capacity(base.len())
+    for index in 0..base.len() {
+        let part = if is_above_zero { part_of_space(space, weights[index], total) } else { space / count }
+        left -= part
+        widths.push(base[index] + part)
+    }
+    for index in 0..widths.len() {
+        if index.to_i64() >= left { break }
+        widths[index] += 1
+    }
+    widths
+}
+
+/// The width of each column, from the least and the greatest width each
+/// wants. Also says whether the table is wider than `limit`. `fill` is set
+/// when the table has a width of its own to fill.
+@overflow(wrap)
+priv fn column_widths(min: [i64], max: [i64], limit: i64, fill: bool) -> TableWidths {
+    let min_sum: i64 = 0
+    for width in min { min_sum += width }
+    let max_sum: i64 = 0
+    for width in max { max_sum += width }
+    if max_sum <= limit {
+        let widths = if fill { share_space(max, max, limit - max_sum) } else { max.to_vec() }
+        return TableWidths { widths, overfull: false }
+    }
+    if min_sum > limit { return TableWidths { widths: min.to_vec(), overfull: true } }
+    // Columns that need little are settled first, at their greatest width:
+    // while a column's room is at most an equal share of the space that
+    // is left, it takes its room. The others then share what remains.
+    let room: Vec<i64> = Vec.with_capacity(min.len())
+    let open: Vec<u64> = Vec.with_capacity(min.len())
+    for column in 0..min.len() {
+        room.push(max[column] - min[column])
+        open.push(column)
+    }
+    let widths = min.to_vec()
+    let space = limit - min_sum
+    loop {
+        let equal_share = space / std.num.max(open.len(), 1).to_i64()
+        let rest: Vec<u64> = []
+        for column in open {
+            if room[column] <= equal_share {
+                widths[column] += room[column]
+                space -= room[column]
+                room[column] = 0
+            } else {
+                rest.push(column)
+            }
+        }
+        if rest.len() == open.len() { break }
+        open = move rest
+    }
+    TableWidths { widths: share_space(widths, room, space), overfull: false }
+}
