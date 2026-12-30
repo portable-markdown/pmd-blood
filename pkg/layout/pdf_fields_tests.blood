@@ -1,0 +1,98 @@
+namespace pmd.layout
+
+/// A field with one box for each option. Its boxes are the next objects.
+priv fn form_field(
+    mut objects: PdfObjects,
+    kind: str,
+    name: str,
+    typed: str,
+    options: [Option<str>],
+) -> FormField {
+    let marks: Option<BoxMarks> = .None
+    if kind != "field" { marks = .Some(BoxMarks { filled: 20, empty: 21 }) }
+    let widgets: Vec<Widget> = []
+    for option in options {
+        let object = pdf_reserve(mut objects)
+        widgets.push(Widget { object, entries: "/W", marks, option: option.clone() })
+    }
+    FormField { kind: kind.clone(), name: name.clone(), typed: typed.clone(), widgets }
+}
+
+test "a form field is one object or one with a child for each box" {
+    let form = "who: Ada (L)\nok: yes\nsize: extra large\nmode: Off"
+    let doc = pmd.parse("%PMD-0.1\n%PMD:meta\ntitle: T\n%PMD:body\nText.\n%PMD:form\n$form\n%PMD:end\n")?
+    let objects = PdfObjects {}
+    let text = "/Helv 9 Tf 0 0 0 rg"
+    let check = "/ZaDb 0 Tf 1 0 0 rg"
+    let choice = "/ZaDb 0 Tf 0 g"
+    let fields: Vec<FormField> = [
+        form_field(mut objects, "field", "who", text, [.None])
+        form_field(mut objects, "field", "notes", text, [.None, .None])
+        form_field(mut objects, "check", "ok", check, [.None])
+        form_field(mut objects, "check", "more", check, [.None])
+        form_field(mut objects, "choice", "size", choice, [.Some("s"), .Some("extra large")])
+        form_field(mut objects, "choice", "mode", choice, [.Some("On"), .Some("Off")])
+        form_field(mut objects, "choice", "none", choice, [.Some("a")])
+    ]
+    let roots = write_fields(mut objects, fields, doc)
+    // A field with boxes on two pages, and every choice, has children.
+    assert roots == "1 0 R 11 0 R 4 0 R 5 0 R 12 0 R 13 0 R 14 0 R "
+    let body: Vec<str> = [""]
+    for written in objects.bodies { body.push(written.to_str()?) }
+    let states = "/AP << /N << /Yes 20 0 R /Off 21 0 R >> >>"
+    assert body[1]
+        == "<< /W /FT /Tx /T (who) /TU (who) /DA (/Helv 9 Tf 0 0 0 rg) /V (Ada \\(L\\)) >>"
+    assert body[2] == "<< /W /Parent 11 0 R >>"
+    assert body[11]
+        == "<< /FT /Tx /T (notes) /TU (notes) /DA (/Helv 9 Tf 0 0 0 rg) /Kids [2 0 R 3 0 R] >>"
+    assert body[4]
+        == "<< /W $states /AS /Yes /FT /Btn /T (ok) /TU (ok) /DA (/ZaDb 0 Tf 1 0 0 rg) /V /Yes >>"
+    assert body[5]
+        == "<< /W $states /AS /Off /FT /Btn /T (more) /TU (more) /DA (/ZaDb 0 Tf 1 0 0 rg) /V /Off >>"
+
+    // The state of a choice has the name of its value.
+    assert body[12]
+        == "<< /FT /Btn /Ff 32768 /T (size) /TU (size) /DA (/ZaDb 0 Tf 0 g) /V /extra#20large /Kids [6 0 R 7 0 R] >>"
+    assert body[6]
+        == "<< /W /AP << /N << /s 20 0 R /Off 21 0 R >> >> /AS /Off /Parent 12 0 R >>"
+    assert body[7]
+        == "<< /W /AP << /N << /extra#20large 20 0 R /Off 21 0 R >> >> /AS /extra#20large /Parent 12 0 R >>"
+    // `Off` is the state of a box that is not filled in, so a value
+    // cannot have that name: the states are numbered.
+    assert body[13]
+        == "<< /FT /Btn /Ff 32768 /T (mode) /TU (mode) /DA (/ZaDb 0 Tf 0 g) /V /1 /Opt [(On) (Off)] /Kids [8 0 R 9 0 R] >>"
+    assert body[9]
+        == "<< /W /AP << /N << /1 20 0 R /Off 21 0 R >> >> /AS /1 /Parent 13 0 R >>"
+    // A choice that the form section says nothing of.
+    assert body[14]
+        == "<< /FT /Btn /Ff 32768 /T (none) /TU (none) /DA (/ZaDb 0 Tf 0 g) /V /Off /Kids [10 0 R] >>"
+}
+
+test "the words of a value are those that spell it" {
+    let word: fn(str) -> Item = { text => .Text(run_of(text, [])) }
+    let rect: fn() -> Item = { =>
+        .Rect { x: 0, y: 0, width: 1, height: 1, color: pmd.Rgb { r: 0, g: 0, b: 0 } }
+    }
+    let after: Vec<Item> = [rect(), word("Ada"), rect(), word("Lovelace"), word("Ada"), rect()]
+    // The words after the value are not its words, though they are
+    // where a value that is wider than its field would be.
+    assert value_words(after, "Ada  Lovelace") == [1, 3]
+    assert value_words(after, " Ada Lovelace Ada") == [1, 3, 4]
+    assert value_words(after, "Ada") == [1]
+    // A value that the words do not spell, and no value.
+    assert value_words(after, "Adam").is_empty()
+    assert value_words(after, "").is_empty()
+    // Only rectangles stand between the box and the words.
+    let after: Vec<Item> = [.Anchor { x: 0, y: 0, id: "a" }, word("Ada")]
+    assert value_words(after, "Ada").is_empty()
+}
+
+test "a square fills a check a quarter in from its edges" {
+    let objects = PdfObjects {}
+    assert write_mark(mut objects, 9000, 9000, .Some(pmd.Rgb { r: 255, g: 0, b: 0 })) == 1
+    assert write_mark(mut objects, 9000, 9000, .None) == 2
+    let start = "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << >>"
+    assert objects.bodies[0].to_str()?
+        == "$start /Length 31 >>\nstream\n1 0 0 rg 2.25 2.25 4.5 4.5 re f\nendstream"
+    assert objects.bodies[1].to_str()?.ends_with("/Length 0 >>\nstream\n\nendstream")
+}

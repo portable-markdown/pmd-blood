@@ -1,0 +1,158 @@
+/// The form fields of a document as the fields of a PDF file.
+namespace pmd.layout
+
+/// One box of a form field on a page.
+priv struct Widget {
+    object: u64
+    /// What the box says of itself as an annotation of its page.
+    entries: str
+    marks: Option<BoxMarks>
+    /// For a choice, the value it stands for.
+    option: Option<str>
+}
+
+/// The objects that paint a check or a choice when it is filled in, and when
+/// it is not.
+@derive(Copy)
+priv struct BoxMarks { filled: u64, empty: u64 }
+
+/// A form field of the PDF, with every box that has its name.
+priv struct FormField {
+    /// `field`, `check` or `choice`.
+    kind: str
+    name: str
+    /// How text that is typed into a `field` looks, or the square that a
+    /// reader draws in a check or a choice.
+    typed: str
+    widgets: Vec<Widget>
+}
+
+/// The items after the box of a `field` that are the words of its value,
+/// counted from the first item after the box. Section 5.1 of `LAYOUT.md`:
+/// the words spell the value without its spaces.
+priv fn value_words(after: [Item], value: str) -> Vec<u64> {
+    let unspaced = without_spaces(value)
+    let spelled: u64 = 0
+    let words: Vec<u64> = []
+    for at in 0..after.len() {
+        if after[at] is .Rect { .. } { continue }
+        let .Text(run) = after[at] else { break }
+        let word = without_spaces(run.text)
+        if word.is_empty() || !unspaced[spelled..].starts_with(word) { break }
+        spelled += word.len()
+        words.push(at)
+    }
+    // Words that spell only a part of the value are not the value.
+    if spelled == unspaced.len() { words } else { [] }
+}
+
+/// `s` without any white space.
+priv fn without_spaces(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    for ch in s.chars() {
+        if !std.text.is_whitespace(ch) { out.push_char(ch) }
+    }
+    out.finish()
+}
+
+/// What paints a check or a choice of this size: the square of section 5.1
+/// of `LAYOUT.md` in a colour, or nothing.
+priv fn write_mark(mut objects: PdfObjects, width: i64, height: i64, color: Option<pmd.Rgb>) -> u64 {
+    let content = ""
+    if color is .Some(rgb) {
+        let inset = pmd.style.mul_div_round(width, 1, 4)
+        let side = width - 2 * inset
+        let place = "${pt(inset)} ${pt(height - inset - side)} ${pt(side)} ${pt(side)}"
+        content = "${rgb_numbers(rgb)} rg $place re f"
+    }
+    let size = "${pt(width)} ${pt(height)}"
+    let dict = "/Type /XObject /Subtype /Form /BBox [0 0 $size] /Resources << >>"
+    pdf_stream(mut objects, dict, content)
+}
+
+/// Writes the fields with the values that the form section gives them. The
+/// result lists the fields that the form of the PDF starts from.
+///
+/// A field with one box is one object with that box. A choice, and a field
+/// with more boxes than one, is an object with a child for each box.
+priv fn write_fields(mut objects: PdfObjects, fields: [FormField], doc: pmd.Document) -> str {
+    let roots = ""
+    for field in fields {
+        let filled = doc.form_value(field.name)
+        // The state of each box in which it is filled in.
+        let states: Vec<str> = []
+        let entries = match field.kind {
+            "check" => {
+                states = Vec.filled(field.widgets.len(), "/Yes")
+                let state = if filled is .Some("yes") { "/Yes" } else { "/Off" }
+                field_entries(field, "/Btn", " /V $state")
+            }
+            "choice" => choice_entries(field, filled, mut states)
+            _ => {
+                let value = if filled is .Some(text) { " /V ${text_string(text)}" } else { "" }
+                field_entries(field, "/Tx", value)
+            }
+        }
+        let parent: Option<u64> = .None
+        if field.kind == "choice" || field.widgets.len() > 1 {
+            parent = .Some(pdf_reserve(mut objects))
+        }
+        let kids = ""
+        for index in 0..field.widgets.len() {
+            let widget = field.widgets[index]
+            let body = "<< ${widget.entries}"
+            if widget.marks is .Some(marks) && index < states.len() {
+                let is_on = match field.kind {
+                    "check" => filled is .Some("yes")
+                    _ => widget.option is .Some(option) && filled is .Some(value) && value == option
+                }
+                let state = states[index]
+                let looks = "$state ${marks.filled} 0 R /Off ${marks.empty} 0 R"
+                body.push(" /AP << /N << $looks >> >> /AS ${if is_on { state } else { "/Off" }}")
+            }
+            if parent is .Some(parent) {
+                body.push(" /Parent $parent 0 R >>")
+                kids.push(" ${widget.object} 0 R")
+            } else {
+                body.push(" $entries >>")
+                roots.push("${widget.object} 0 R ")
+            }
+            pdf_set(mut objects, widget.object, body)
+        }
+        if parent is .Some(parent) {
+            pdf_set(mut objects, parent, "<< $entries /Kids [${kids[1..]}] >>")
+            roots.push("$parent 0 R ")
+        }
+    }
+    roots
+}
+
+/// What a field says of itself. `kind` is what kind of field it is for PDF.
+priv fn field_entries(field: FormField, kind: str, value: str) -> str {
+    let title = text_string(field.name)
+    "/FT $kind /T $title /TU $title /DA (${field.typed})$value"
+}
+
+/// What a choice says of itself. The states of its boxes are put in `states`.
+///
+/// The state of a choice has its value as its name. If a name cannot say a
+/// value, the states are numbered, and the field lists the values.
+priv fn choice_entries(field: FormField, filled: Option<view str>, mut states: Vec<str>) -> str {
+    let options: Vec<str> = [widget.option.clone() ?? "" for widget in field.widgets]
+    let named = options.all({ option =>
+        !option.is_empty() && option != "Off" && option.len() <= 127
+    })
+    for index in 0..options.len() {
+        states.push(if named { pdf_name(options[index]) } else { "/$index" })
+    }
+    let value = " /V /Off"
+    if filled is .Some(text) && options.find_index({ option => option == text }) is .Some(index) {
+        value = " /V ${states[index]}"
+    }
+    if !named {
+        let values: Vec<str> = [text_string(option) for option in options]
+        value.push(" /Opt [${std.text.join(values, " ")}]")
+    }
+    // The choices of a name are radio buttons.
+    field_entries(field, "/Btn /Ff 32768", value)
+}
