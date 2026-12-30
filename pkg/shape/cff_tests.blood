@@ -386,6 +386,19 @@ test "a font has one of three tables with outlines" {
     assert (Font.read(made_font(old)).get()?).outline(0) == "M0,0 L5,0 L5,5 Z"
 }
 
+test "the first byte of a table says how it is read" {
+    let old = program_tables(MadePrograms { glyphs: ["5 hlineto 5 vlineto endchar"] })
+    old[0].name = "CFF2"
+    assert (Font.read(made_font(old)).get()?).outline(0) == "M0,0 L5,0 L5,5 Z"
+    // It has to start as its name says all the same. Here the header seems to
+    // say that the DICT is longer than the table.
+    old[0].bytes[3] = 255
+    assert (Font.read(made_font(old)).get()?).outline(0) == ""
+    let new = program_tables(made_for_cff2())
+    new[0].name = "CFF "
+    assert (Font.read(made_font(new)).get()?).outline(0) == ""
+}
+
 test "a table `CFF2` has to list its fonts" {
     let programs = made_list([made_program("5 hlineto 5 vlineto")], true)
     let place = "10 1000 Private 1000 CharStrings"
