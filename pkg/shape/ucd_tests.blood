@@ -1,0 +1,78 @@
+namespace pmd.shape
+
+test "characters have the kinds that shaping tells apart" {
+    assert char_kind('a') == .Other
+    assert char_kind('\n') == .Other
+    assert char_kind('7') == .Digit
+    // Arabic, fullwidth and mathematical digits, and a fraction, which is none.
+    assert char_kind(0x0665) == .Digit
+    assert char_kind(0xff19) == .Digit
+    assert char_kind(0x1d7ff) == .Digit
+    assert char_kind(0x1d800) == .Other
+    assert char_kind(0x00bd) == .Other
+    assert char_kind(' ') == .Space
+    assert char_kind(0x1680) == .Space
+    assert char_kind(0x3000) == .Space
+    assert char_kind(0x200b) == .Other
+    assert char_kind(0x200c) == .NonJoiner
+    assert char_kind(0x200d) == .Joiner
+    assert char_kind(0x0301) == .NonspacingMark
+    assert char_kind(0x0903) == .SpacingMark
+    assert char_kind(0x20dd) == .EnclosingMark
+    assert is_mark_kind(.EnclosingMark) && !is_mark_kind(.Joiner)
+}
+
+test "some characters show nothing" {
+    let nothing: Vec<u32> = [
+        0xad, 0x34f, 0x180b, 0x180f, 0x200b, 0x200f, 0x202e, 0x2060, 0x206f, 0xfe0f, 0xfeff,
+        0x1d17a, 0xe0001, 0xe0fff,
+    ]
+    for ch in nothing { assert is_ignorable_char(ch) }
+    // The fillers of Hangul are regular spaces to a font.
+    let something: Vec<u32> = [
+        ' ', 0xac, 0xae, 0x115f, 0x1160, 0x1810, 0x200a, 0x2010, 0x202f, 0x3164, 0xfe10, 0xffa0,
+        0xe1000,
+    ]
+    for ch in something { assert !is_ignorable_char(ch) }
+}
+
+test "variation selectors and pictographs are known" {
+    assert is_variation_selector(0xfe00) && is_variation_selector(0xe01ef)
+    assert !is_variation_selector(0xfdff) && !is_variation_selector(0xe01f0)
+    assert is_pictograph(0x2764) && is_pictograph(0x1f469) && is_pictograph(0xa9)
+    // Skin colours and the letters of flags are not joined.
+    assert !is_pictograph(0x1f3fb) && !is_pictograph(0x1f1e6) && !is_pictograph('a')
+}
+
+test "marks sort by changed combining classes" {
+    assert sorting_class(0x0301) == 230
+    assert sorting_class(0x0327) == 202
+    // The length marks of Telugu go before its virama.
+    assert sorting_class(0x0c55) == 4
+    assert sorting_class(0x0c56) == 5
+    assert sorting_class(0x0c4d) == 9
+    // An Arabic shadda goes before a fatha.
+    assert sorting_class(0x0651) == 27
+    assert sorting_class(0x064e) == 31
+    assert sorting_class(0x1a60) == 254
+    assert sorting_class(0x0f39) == 127
+}
+
+test "spaces have a width without the font" {
+    assert space_width_code(0x2003) == 1
+    assert space_width_code(0x200a) == 16
+    assert space_width_code(0xa0) == SPACE_PLAIN
+    assert space_width_code(0x205f) == SPACE_FOUR_EIGHTEENTHS
+    assert space_width_code('a') == NO_SPACE
+}
+
+test "characters compose and decompose one step at a time" {
+    assert composed_char('e', 0x0301) == .Some(0xe9)
+    assert composed_char(0x1100, 0x1161) == .Some(0xac00)
+    assert composed_char(0xac00, 0x11a8) == .Some(0xac01)
+    assert composed_char('q', 0x0301) == .None
+    assert char_parts(0x1ed9) == .Some(CharParts { a: 0x1ecd, b: .Some(0x0302) })
+    assert char_parts(0x212b) == .Some(CharParts { a: 0xc5 })
+    assert char_parts(0xac01) == .Some(CharParts { a: 0xac00, b: .Some(0x11a8) })
+    assert char_parts('e') == .None
+}

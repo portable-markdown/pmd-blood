@@ -1,0 +1,197 @@
+/// The properties of characters that shaping needs, as of Unicode 18.
+///
+/// Marks, their combining classes and canonical compositions come from the
+/// standard library.
+namespace pmd.shape
+
+/// What a character is, as far as shaping tells characters apart.
+@derive(Copy, Eq, Show)
+priv enum CharKind {
+    /// A letter, a sign, or anything else that is not below.
+    Other
+    /// A decimal digit.
+    Digit
+    /// A space, but not a line break or a tab.
+    Space
+    /// U+200D, which joins, and U+200C, which keeps apart.
+    Joiner
+    NonJoiner
+    SpacingMark
+    EnclosingMark
+    NonspacingMark
+}
+
+/// The zeros of all scripts. The nine characters after each are the other
+/// digits.
+priv const ZEROS: [u32; 77] = [
+    0x0030, 0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6,
+    0x0d66, 0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80,
+    0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0,
+    0xff10, 0x104a0, 0x10d30, 0x10d40, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450,
+    0x114d0, 0x11650, 0x116c0, 0x116d0, 0x116da, 0x11730, 0x118e0, 0x11950, 0x11bf0, 0x11c50,
+    0x11d50, 0x11da0, 0x11de0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50, 0x16d70, 0x1ccf0,
+    0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950,
+    0x1fbf0,
+]
+
+/// The pictographs that a joiner may join: the first of each group, then the
+/// character after the group.
+priv const PICTOGRAPH_BOUNDS: [u32; 312] = [
+    0x00a9, 0x00aa, 0x00ae, 0x00af, 0x203c, 0x203d, 0x2049, 0x204a, 0x2122, 0x2123, 0x2139, 0x213a,
+    0x2194, 0x219a, 0x21a9, 0x21ab, 0x231a, 0x231c, 0x2328, 0x2329, 0x23cf, 0x23d0, 0x23e9, 0x23f4,
+    0x23f8, 0x23fb, 0x24c2, 0x24c3, 0x25aa, 0x25ac, 0x25b6, 0x25b7, 0x25c0, 0x25c1, 0x25fb, 0x25ff,
+    0x2600, 0x2605, 0x260e, 0x260f, 0x2611, 0x2612, 0x2614, 0x2616, 0x2618, 0x2619, 0x261d, 0x261e,
+    0x2620, 0x2621, 0x2622, 0x2624, 0x2626, 0x2627, 0x262a, 0x262b, 0x262e, 0x2630, 0x2638, 0x263b,
+    0x2640, 0x2641, 0x2642, 0x2643, 0x2648, 0x2654, 0x265f, 0x2661, 0x2663, 0x2664, 0x2665, 0x2667,
+    0x2668, 0x2669, 0x267b, 0x267c, 0x267e, 0x2680, 0x2692, 0x2698, 0x2699, 0x269a, 0x269b, 0x269d,
+    0x26a0, 0x26a2, 0x26a7, 0x26a8, 0x26aa, 0x26ac, 0x26b0, 0x26b2, 0x26bd, 0x26bf, 0x26c4, 0x26c6,
+    0x26c8, 0x26c9, 0x26ce, 0x26d0, 0x26d1, 0x26d2, 0x26d3, 0x26d5, 0x26e9, 0x26eb, 0x26f0, 0x26f6,
+    0x26f7, 0x26fb, 0x26fd, 0x26fe, 0x2702, 0x2703, 0x2705, 0x2706, 0x2708, 0x270e, 0x270f, 0x2710,
+    0x2712, 0x2713, 0x2714, 0x2715, 0x2716, 0x2717, 0x271d, 0x271e, 0x2721, 0x2722, 0x2728, 0x2729,
+    0x2733, 0x2735, 0x2744, 0x2745, 0x2747, 0x2748, 0x274c, 0x274d, 0x274e, 0x274f, 0x2753, 0x2756,
+    0x2757, 0x2758, 0x2763, 0x2765, 0x2795, 0x2798, 0x27a1, 0x27a2, 0x27b0, 0x27b1, 0x27bf, 0x27c0,
+    0x2934, 0x2936, 0x2b05, 0x2b08, 0x2b1b, 0x2b1d, 0x2b50, 0x2b51, 0x2b55, 0x2b56, 0x3030, 0x3031,
+    0x303d, 0x303e, 0x3297, 0x3298, 0x3299, 0x329a, 0x1f004, 0x1f005, 0x1f02c, 0x1f030, 0x1f094,
+    0x1f0a0, 0x1f0af, 0x1f0b1, 0x1f0c0, 0x1f0c1, 0x1f0cf, 0x1f0d1, 0x1f0f6, 0x1f100, 0x1f170,
+    0x1f172, 0x1f17e, 0x1f180, 0x1f18e, 0x1f18f, 0x1f191, 0x1f19b, 0x1f1af, 0x1f1e6, 0x1f201,
+    0x1f210, 0x1f21a, 0x1f21b, 0x1f22f, 0x1f230, 0x1f232, 0x1f23b, 0x1f23c, 0x1f240, 0x1f249,
+    0x1f260, 0x1f266, 0x1f322, 0x1f324, 0x1f394, 0x1f396, 0x1f398, 0x1f399, 0x1f39c, 0x1f39e,
+    0x1f3f1, 0x1f3f3, 0x1f3f6, 0x1f3f7, 0x1f3fb, 0x1f400, 0x1f4fe, 0x1f4ff, 0x1f53e, 0x1f549,
+    0x1f54f, 0x1f550, 0x1f568, 0x1f56f, 0x1f571, 0x1f573, 0x1f57b, 0x1f587, 0x1f588, 0x1f58a,
+    0x1f58e, 0x1f590, 0x1f591, 0x1f595, 0x1f597, 0x1f5a4, 0x1f5a6, 0x1f5a8, 0x1f5a9, 0x1f5b1,
+    0x1f5b3, 0x1f5bc, 0x1f5bd, 0x1f5c2, 0x1f5c5, 0x1f5d1, 0x1f5d4, 0x1f5dc, 0x1f5df, 0x1f5e1,
+    0x1f5e2, 0x1f5e3, 0x1f5e4, 0x1f5e8, 0x1f5e9, 0x1f5ef, 0x1f5f0, 0x1f5f3, 0x1f5f4, 0x1f5fa,
+    0x1f650, 0x1f680, 0x1f6c6, 0x1f6cb, 0x1f6d3, 0x1f6d5, 0x1f6e6, 0x1f6e9, 0x1f6ea, 0x1f6eb,
+    0x1f6f1, 0x1f6f3, 0x1f700, 0x1f7dc, 0x1f7f1, 0x1f80c, 0x1f810, 0x1f848, 0x1f850, 0x1f85a,
+    0x1f860, 0x1f888, 0x1f890, 0x1f8ae, 0x1f8b0, 0x1f8bc, 0x1f8c0, 0x1f8c2, 0x1f8d0, 0x1f8d9,
+    0x1f900, 0x1f90c, 0x1f93b, 0x1f93c, 0x1f946, 0x1f947, 0x1fa00, 0x1fa58, 0x1fa60, 0x1fa6e,
+    0x1fb00, 0x1fc00, 0x1fffe,
+]
+
+/// The characters that show nothing where the font has no use for them, as
+/// groups like those of the pictographs. The fillers of Hangul are not among
+/// them, though Unicode says so: fonts give them a width.
+priv const IGNORABLE_BOUNDS: [u32; 26] = [
+    0x00ad, 0x00ae, 0x034f, 0x0350, 0x061c, 0x061d, 0x17b4, 0x17b6, 0x180b, 0x1810, 0x200b, 0x2010,
+    0x202a, 0x202f, 0x2060, 0x2070, 0xfe00, 0xfe10, 0xfeff, 0xff00, 0xfff0, 0xfff9, 0x1d173,
+    0x1d17b, 0xe0000, 0xe1000,
+]
+
+/// The kind of a character of text.
+priv fn char_kind(ch: u32) -> CharKind {
+    if ch < 0x300 {
+        if ch == ' ' || ch == 0xa0 { return .Space }
+        return if ch >= '0' && ch <= '9' { .Digit } else { .Other }
+    }
+    match std.text.mark_kind(std.text.Char(ch)) {
+        .Some(.Nonspacing) => .NonspacingMark
+        .Some(.SpacingCombining) => .SpacingMark
+        .Some(.Enclosing) => .EnclosingMark
+        .None => if ch == 0x200d {
+            .Joiner
+        } else if ch == 0x200c {
+            .NonJoiner
+        } else if ch == 0x1680 || space_width_code(ch) != NO_SPACE {
+            .Space
+        } else if is_digit_of_script(ch) {
+            .Digit
+        } else {
+            .Other
+        }
+    }
+}
+
+priv fn is_mark_kind(kind: CharKind) -> bool {
+    kind is .SpacingMark | .EnclosingMark | .NonspacingMark
+}
+
+priv fn is_digit_of_script(ch: u32) -> bool {
+    let after = ZEROS.partition_point { zero => zero <= ch }
+    after > 0 && ch - ZEROS[after - 1] < 10
+}
+
+priv fn is_pictograph(ch: u32) -> bool { is_within_bounds(PICTOGRAPH_BOUNDS, ch) }
+
+/// Whether the character shows nothing where the font has no use for it.
+priv fn is_ignorable_char(ch: u32) -> bool { is_within_bounds(IGNORABLE_BOUNDS, ch) }
+
+/// Whether a group of characters has `ch` in it. `bounds` has the first
+/// character of each group and the character after the group, in order.
+priv fn is_within_bounds(bounds: [u32], ch: u32) -> bool {
+    bounds.partition_point({ bound => bound <= ch }) % 2 == 1
+}
+
+priv fn is_variation_selector(ch: u32) -> bool {
+    ch >= 0xfe00 && ch <= 0xfe0f || ch >= 0xe0100 && ch <= 0xe01ef
+}
+
+/// The combining class of a mark, with the classes of some scripts changed so
+/// that sorting by them gives an order that fonts expect.
+priv fn sorting_class(mark: u32) -> u8 {
+    match mark {
+        // Tibetan and Tai Tham marks that go after the vowels and the tones,
+        // and one that goes before them.
+        0x1a60 | 0x0fc6 => 254
+        0x0f39 => 127
+        _ => match std.text.combining_class(std.text.Char(mark)) {
+            // Hebrew: the order of the manual for the SBL font.
+            10 => 22, 11 => 15, 12 => 16, 13 => 17, 14 => 23, 15 => 18, 16 => 19, 17 => 20,
+            18 => 21, 19 => 14, 20 => 24, 21 => 12, 22 => 25, 23 => 13, 24 => 10, 25 => 11,
+            // Arabic: the shadda goes first.
+            27 => 28, 28 => 29, 29 => 30, 30 => 31, 31 => 32, 32 => 33, 33 => 27,
+            // Telugu length marks go before the virama, and so do Thai vowels.
+            84 => 4, 91 => 5, 103 => 3,
+            // Tibetan: the vowel u goes first.
+            130 => 132, 132 => 131,
+            class => class
+        }
+    }
+}
+
+/// How wide a space is that the font does not have. Up to 16 it is that part
+/// of an em.
+priv const NO_SPACE: u8 = 0
+priv const SPACE_FOUR_EIGHTEENTHS: u8 = 17
+priv const SPACE_PLAIN: u8 = 18
+priv const SPACE_OF_DIGIT: u8 = 19
+priv const SPACE_OF_POINT: u8 = 20
+priv const SPACE_NARROW: u8 = 21
+
+priv fn space_width_code(ch: u32) -> u8 {
+    match ch {
+        0x20 | 0xa0 => SPACE_PLAIN
+        0x2001 | 0x2003 | 0x3000 => 1
+        0x2000 | 0x2002 => 2
+        0x2004 => 3
+        0x2005 => 4
+        0x2009 => 5
+        0x2006 => 6
+        0x200a => 16
+        0x2007 => SPACE_OF_DIGIT
+        0x2008 => SPACE_OF_POINT
+        0x202f => SPACE_NARROW
+        0x205f => SPACE_FOUR_EIGHTEENTHS
+        _ => NO_SPACE
+    }
+}
+
+/// The character that two characters compose to, if there is one.
+priv fn composed_char(a: u32, b: u32) -> Option<u32> {
+    let ch: u32 = std.text.compose(std.text.Char(a), std.text.Char(b))?
+    .Some(ch)
+}
+
+/// The one or two characters that a character is made of.
+@derive(Copy, Eq, Show)
+priv struct CharParts {
+    a: u32
+    b: Option<u32> = .None
+}
+
+/// What a character decomposes to in one step, if it does.
+priv fn char_parts(ch: u32) -> Option<CharParts> {
+    match std.text.decompose(std.text.Char(ch))? {
+        .Single(a) => .Some(CharParts { a })
+        .Pair(a, b) => .Some(CharParts { a, b: .Some(b) })
+    }
+}

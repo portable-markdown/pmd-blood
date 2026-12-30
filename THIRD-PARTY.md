@@ -18,6 +18,7 @@ The tables of characters in the files below come from the [Unicode Character Dat
 - [`pkg/markdown/punctuation.blood`](pkg/markdown/punctuation.blood): which characters are punctuation in Markdown.
 - [`pkg/markdown/casefold.blood`](pkg/markdown/casefold.blood): the characters that are compared as two or three others where case does not count.
 - [`pkg/compile/case.blood`](pkg/compile/case.blood): the characters around which a sigma ends a word.
+- [`pkg/shape/ucd.blood`](pkg/shape/ucd.blood): what shaping needs to know of characters.
 
 They are under this licence:
 
@@ -94,6 +95,35 @@ THE SOFTWARE.
 ## The examples of CommonMark
 
 [`pkg/compile/commonmark/examples.txt`](pkg/compile/commonmark/examples.txt) holds the Markdown of the examples of the [CommonMark specification](https://spec.commonmark.org/) by John MacFarlane, which is under the [Creative Commons Attribution-ShareAlike 4.0 International License](https://creativecommons.org/licenses/by-sa/4.0/), and so is that file.
+
+## harfrust
+
+`pkg/shape` is a port of [`harfrust`](https://github.com/harfbuzz/harfrust) 0.16.2, which is a port of [HarfBuzz](https://github.com/harfbuzz/harfbuzz), under this licence:
+
+```
+The MIT License (MIT)
+
+Copyright (c) HarfBuzz developers
+Copyright (c) 2020 Yevhenii Reizner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## read-fonts
 
