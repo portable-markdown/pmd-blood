@@ -1,0 +1,323 @@
+namespace pmd.compile
+
+/// Numbers to pick from, one after another, the same on every run.
+@derive(Copy)
+priv struct NoteDice { state: u64 = 0x9e37_79b9_7f4a_7c15 }
+
+priv fn NoteDice.roll(mut dice: NoteDice, sides: u64) -> u64 {
+    dice.state ^= dice.state << 13
+    dice.state ^= dice.state >> 7
+    dice.state ^= dice.state << 17
+    dice.state % sides
+}
+
+/// Adds one of `parts` to `text`.
+priv fn NoteDice.add(mut dice: NoteDice, parts: [str], mut text: str) { text.push(parts[dice.roll(parts.len())]) }
+
+/// A PMD file with `body` on its fifth line and after.
+priv fn file_with_body(body: str) -> str { "%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n$body\n%PMD:end\n" }
+
+/// What a line starts with: the marks of quotes and of list items, and spaces.
+priv const MARKS_BEFORE: [str; 12] = ["", "", "", "", "> ", ">", "- ", "1. ", "  ", "   ", "    ", "> > "]
+
+/// What follows the start of a line: lines that open a code block, or close
+/// one, or do neither.
+priv const LINES_WITH_FENCES: [str; 18] = [
+    "```\t", "``` \t ", "~~~\t\t", "code\t\t", "```", "```", "````", "~~~", "~~~~~", "``` rust", "~~~ a `b`", "~~~ ~~", "``` ",
+    "text", "code", "", "", "# heading",
+]
+
+/// Adds the text of each code block to `out`, but for the blank lines that end
+/// it: the file of the test has one after the body.
+priv fn add_codes(blocks: [pmd.Block], mut out: Vec<str>) {
+    for block in blocks {
+        match block.kind {
+            .Code { text, .. } => {
+                let end = text.len()
+                while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+                out.push(text[..end].clone())
+            }
+            .Quote(children) => add_codes(children, mut out)
+            .List { items, .. } => { for item in items { add_codes(item, mut out) } }
+            _ => {}
+        }
+    }
+}
+
+// The note on a code block with no closing line is on the blocks that a reader
+// of PMD finds open in the same text, and on no other: the lines of the notes
+// on made-up Markdown are the lines of its errors. The two find the same text
+// in every code block.
+test "a code block with no closing line has a note" {
+    let dice = NoteDice {}
+    let read_both: u64 = 0
+    let open: u64 = 0
+    let wrong: Vec<str> = []
+    for _ in 0..20_000 {
+        let body = ""
+        for _ in 0..1 + dice.roll(8) {
+            for _ in 0..dice.roll(3) { dice.add(MARKS_BEFORE, mut body) }
+            dice.add(LINES_WITH_FENCES, mut body)
+            body.push("\n")
+        }
+        let doc = pmd.parse(file_with_body(body)) ?? continue
+        read_both += 1
+        // The body starts on the fifth line of the file.
+        let errors: Vec<u64> = [error.line - 4 for error in pmd.check(doc) if error.code == "unclosed-fence"]
+        let read = read_markdown(body)
+        let notes: Vec<u64> = [note.line for note in read.notes if note.text.contains("no closing line")]
+        if !errors.is_empty() { open += 1 }
+        let expected: Vec<str> = []
+        add_codes(doc.body, mut expected)
+        let codes: Vec<str> = []
+        add_codes(read.blocks, mut codes)
+        if notes != errors || codes != expected { wrong.push(body) }
+    }
+    assert wrong == []
+    // Enough of the bodies have a block left open for this to say something.
+    assert read_both > 19_000 && open > 10_000
+}
+
+/// What a line with definitions and names is made of.
+priv const PARTS_WITH_NAMES: [str; 40] = [
+    "[a]: x:a", "[b]: <x:b> 'title'", "[A]: x:other", "[c d]: x:c \"t\"", "[a]:", "[b]: x:b \"t\" no", "[e]: x:e (t", "x:y", "'t'",
+    "text", "more", "", "", "", "===", "# [a]", "[a]", "[b]", "[c  D]", "[e]", "[a][b]", "[a][]", "[b][x]", "[x][a]", "[x]", "![a]",
+    "![x][b]", "*[a*]", "[a](x:q)", "[*a*][b]", "`[a]`", "[a", "]", "[", "[]", "(x:r)", "[a [b] c]", "[a [x] c][b]", "\\[a]", "[x]: x:x",
+]
+
+priv const MARKS_BEFORE_NAMES: [str; 9] = ["", "", "", "", "> ", "- ", "1. ", "  ", "    "]
+
+/// The line of an error or of a note, and which of two kinds it is.
+@derive(Copy, Eq, Show)
+priv struct Told { line: u64, second: bool }
+
+// The notes on the definitions that are left out are on the definitions that a
+// reader of PMD reports in the same text, and on no other: the lines of the
+// two notes on made-up Markdown are the lines of the two errors. Left out, as
+// in the test of links by reference beside a CommonMark reader: a backslash
+// and a bracket straight after a bracket, and a definition in a quote or a
+// list item with its target on a line of its own.
+test "a definition that is left out has a note" {
+    let dice = NoteDice {}
+    let read_both: u64 = 0
+    let unused: u64 = 0
+    let again: u64 = 0
+    let wrong: Vec<str> = []
+    for _ in 0..30_000 {
+        let body = ""
+        for _ in 0..1 + dice.roll(8) {
+            let start = body.len()
+            for _ in 0..dice.roll(3) { dice.add(MARKS_BEFORE_NAMES, mut body) }
+            for nth in 0..dice.roll(4) {
+                let at_start = body.is_empty() || body.ends_with("\n")
+                let name = PARTS_WITH_NAMES[dice.roll(PARTS_WITH_NAMES.len())]
+                let space = nth > 0 && dice.roll(2) == 0 && !at_start
+                let escaped = name.starts_with("\\[") && body.ends_with("]")
+                let directive = !name.is_empty() && std.text.is_ascii_alpha(name.byte(0)) && body.ends_with(":")
+                if space || escaped || directive { body.push(" ") }
+                body.push(name)
+            }
+            let line: view str = body[start..]
+            let held = line.starts_with(">") || line.starts_with("-") || line.starts_with("1")
+            if held && trim_space_end(line).ends_with("]:") { body.push(" x:y") }
+            body.push("\n")
+        }
+        if dice.roll(2) == 0 { body.push("\n[a]: x:last\n[b]: x:b\n") }
+        let doc = pmd.parse(file_with_body(body)) ?? continue
+        read_both += 1
+        // The body starts on the fifth line of the file.
+        let errors: Vec<Told> = [
+            Told { line: error.line - 4, second: error.code == "duplicate-definition" }
+            for error in pmd.check(doc) if error.code.ends_with("-definition")
+        ]
+        let notes: Vec<Told> = [
+            Told { line: note.line, second: note.text.contains("second") }
+            for note in read_markdown(body).notes if note.text.contains("definition")
+        ]
+        if errors.any({ error => !error.second }) { unused += 1 }
+        if errors.any({ error => error.second }) { again += 1 }
+        if notes != errors { wrong.push(body) }
+    }
+    assert wrong == []
+    // Enough of the bodies have a definition of each kind for this to say
+    // something.
+    assert read_both > 29_000 && unused > 8_000 && again > 1_000
+}
+
+/// What a line of Markdown with tables is: rows of one to four cells, rows
+/// that can be delimiter rows, and lines that end a table.
+priv const LINES_WITH_CELLS: [str; 20] = [
+    "| a |", "| a | b |", "| 1 | 2 | 3 |", "| x | y | z | w |", "| *a* | `b` |", "| a \\| b | c |", "| `a \\| b` | [x](x:y) |", "| |",
+    "| a | |", "| a | b ||", "|| b |", "|---|", "|---|---|", "|:--|--:|", "| :-: | - | --- |", "|-|-|-|-|", "", "", "# heading", "***",
+]
+
+/// A header row and a delimiter row of as many cells, which start a table.
+priv const STARTS_OF_TABLES: [(str, str); 4] = [
+    ("| a |", "|---|"), ("| a | b |", "|---|:-:|"), ("| a | b | c |", "|:--|--:|---|"), ("|a|b|c|d|", "|-|-|-|-|"),
+]
+
+/// What every line of it starts with: the start of the first line, and of the
+/// lines after it.
+priv const MARKS_BEFORE_CELLS: [(str, str); 6] = [("", ""), ("", ""), ("", ""), ("> ", "> "), ("- ", "  "), ("  ", "  ")]
+
+// The notes on the rows of a table that are filled or cut are on the rows that
+// a reader of PMD reports in the same text, and on no other: the lines and the
+// kinds of the notes on made-up Markdown are those of its errors.
+test "a table row that is filled or cut has a note" {
+    let dice = NoteDice {}
+    let filled: u64 = 0
+    let cut: u64 = 0
+    let wrong: Vec<str> = []
+    for _ in 0..30_000 {
+        let (first, after) = MARKS_BEFORE_CELLS[dice.roll(MARKS_BEFORE_CELLS.len())]
+        let lines: Vec<str> = []
+        for _ in 0..2 + dice.roll(8) {
+            if dice.roll(4) == 0 {
+                let (header, delimiter) = STARTS_OF_TABLES[dice.roll(STARTS_OF_TABLES.len())]
+                lines.push(header.clone())
+                lines.push(delimiter.clone())
+            } else {
+                lines.push(LINES_WITH_CELLS[dice.roll(LINES_WITH_CELLS.len())].clone())
+            }
+        }
+        let body = "$first${std.text.join(lines, "\n$after")}\n"
+        let doc = pmd.parse(file_with_body(body))?
+        // The body starts on the fifth line of the file. A row with too many
+        // cells is told how a pipe is written that is text.
+        let errors: Vec<Told> = [
+            Told { line: error.line - 4, second: error.message.contains("pipe") }
+            for error in pmd.check(doc) if error.code == "bad-table"
+        ]
+        let notes: Vec<Told> = [
+            Told { line: note.line, second: note.text.contains("cut") }
+            for note in read_markdown(body).notes if note.text.contains("table row")
+        ]
+        if errors.any({ error => !error.second }) { filled += 1 }
+        if errors.any({ error => error.second }) { cut += 1 }
+        if notes != errors { wrong.push(body) }
+    }
+    assert wrong == []
+    // Enough of the texts have a row of each kind for this to say something.
+    assert filled > 8_000 && cut > 8_000
+}
+
+test "a fence with a tab after it is one with spaces" {
+    for (source, expected) in [
+        ("```\t\na\n", "``` \na\n"), ("> ~~~ \t \t\n", "> ~~~    \n"), (">\t````\t", ">\t```` "), ("```\n```\t\n~~~\t\n", "```\n``` \n~~~ \n"),
+        // What closes no code block.
+        ("``\t\n", "``\t\n"), ("``` a\t\n", "``` a\t\n"), ("``~\t\n", "``~\t\n"), ("- ```\t\n", "- ```\t\n"), ("```\t\r\n", "```\t\r\n"),
+        ("\t\n", "\t\n"), ("", ""),
+    ] {
+        assert with_plain_fences(source) == expected
+    }
+}
+
+test "a definition can have another name" {
+    let cases: Vec<(str, u64, str)> = [
+        ("[a]: b", 0, "[%]: b"), ("x [é]: b", 2, "x [%%]: b"), ("[a\nb]: b", 0, "[%\n%]: b"), ("[a\\]b]: b", 0, "[%%%%]: b"),
+        ("[a\\\nb]: b", 0, "[%%\n%]: b"), ("[a\\é]: b", 0, "[%%%%]: b"), ("[a", 0, "[%"), ("[\\", 0, "[%"),
+    ]
+    for (source, start, expected) in cases {
+        let renamed = std.bytes.of_str(source)
+        rename_definition(mut renamed, start, '%')
+        assert std.bytes.to_str(renamed)? == expected
+    }
+}
+
+test "a byte is on the line that starts at it or before it" {
+    let starts: Vec<u64> = [0, 1, 5]
+    let lines: Vec<u64> = [line_at(starts, at) for at in 0..7]
+    assert lines == [1, 2, 2, 2, 2, 3, 3]
+}
+
+test "a footnote has one id for all that name it" {
+    let footnotes = Footnotes {}
+    assert referred_footnote(mut footnotes, "A b") == "fn-A-b"
+    assert referred_footnote(mut footnotes, "a B") == "fn-A-b"
+    assert defined_footnote(mut footnotes, "a b") == ("fn-A-b", false)
+    // A second text of that name has an id that nothing refers to.
+    assert defined_footnote(mut footnotes, "A b") == ("fn-A-b-2", true)
+    assert referred_footnote(mut footnotes, "a b") == "fn-A-b"
+    assert defined_footnote(mut footnotes, "ü") == ("fn-note", false)
+    assert referred_footnote(mut footnotes, "é") == "fn-note-2"
+    assert referred_footnote(mut footnotes, "Ü") == "fn-note"
+}
+
+/// What the start of an `<a>` says, as its names and then its target.
+priv fn shown_anchor(html: str) -> str {
+    let .Some(Anchor { names, target }) = read_anchor(html) else { return "none" }
+    "${std.text.join(names, "|")} ${target ?? "-"}"
+}
+
+test "the start of an a has names and a target" {
+    for (html, expected) in [
+        ("<a>", " -"), ("<A/>", " -"), ("<a name=x>", "x -"), ("<a  ID = \"x y\" >", "x y -"), ("<a name='x' id=y/>", "x|y/ -"),
+        ("<a name=x id=x>", "x -"), ("<a name=\"\" id=' '>", " -"), ("<a name>", " -"), ("<a name id=x>", "x -"), ("<a name=\"x>", "x -"),
+        ("<a =name=x>", "x -"), ("<a/name=\"x\"/id=\"y\">", "x|y -"), ("<a\nname=x\u{a0}href=y>", "x y"), ("<a title=\"name=x\">", " -"),
+        ("<a é=\"x\" name=é>", "é -"), ("<a href=x:y>", " x:y"), ("<a href=x:y href=x:z>", " x:z"), ("<a href='#x' name=y>", "y #x"),
+        // The place itself is no target.
+        ("<a href='#x' name=x>", "x -"), ("<a id=x href=\"#x\">", "x -"),
+        ("<a", "none"), ("</a>", "none"), ("<abbr id=x>", "none"), ("<b id=x>", "none"), ("a", "none"), ("", "none"),
+    ] {
+        assert shown_anchor(html) == expected
+    }
+}
+
+test "html can be nothing but names" {
+    for (html, expected) in [
+        ("<a name=x></a>", "x"), ("\n <A name=x> </A>\n<a id=y id=z/>", "x|y|z/"), ("<a name=x></a><a name=x>", "x|x"),
+        ("<a name=x>text</a>", "none"), ("<a name=x></a> text", "none"), ("<a name=x href=y></a>", "none"), ("<a></a>", "none"),
+        ("</a>", "none"), ("<a name=x></a", "none"), ("", "none"),
+    ] {
+        let shown = if only_names(html) is .Some(names) { std.text.join(names, "|") } else { "none" }
+        assert shown == expected
+    }
+}
+
+test "html loses its comments" {
+    for (html, expected) in [
+        ("a<!-- b -->c", "ac"), ("<!--a--><!--b-->", ""), ("a<!-- b", "a"), ("<!-->a-->", "a-->"), ("a --> b", "a --> b"), ("<!- a -->", "<!- a -->"),
+        ("é<!--\né\n-->\n", "é\n"), ("", ""),
+    ] {
+        assert without_comments(html) == expected
+    }
+}
+
+test "html can be nothing but line breaks" {
+    for html in ["<br>", "<BR />", " <br/>\n<br>\n", "<b r>"] { assert is_only_line_breaks(html) }
+    for html in ["", " ", "<br>a", "a<br>", "<br><p>", "<br", "<br/ />", "<br class=a>"] { assert !is_only_line_breaks(html) }
+}
+
+test "the attributes that end a heading are taken out of it" {
+    let id = pmd.Attrs { id: .Some("b") }
+    let class = pmd.Attrs { classes: ["c"] }
+    let cases: Vec<(str, str, str, pmd.Attrs)> = [
+        ("# A {#b}", "A {#b}", "A ", id.clone()), ("# A { #b }  ", "A { #b }", "A ", id.clone()), ("A\nd {#b}\n===", "d {#b}", "d ", id.clone()),
+        ("# {#b}", "{#b}", "", id.clone()), ("# A {.b} d {.c}", "A {.b} d {.c}", "A {.b} d ", class.clone()),
+        ("# A {#b} {.c}", "A {#b} {.c}", "A {#b} ", class.clone()), ("# A { {.c}", "A { {.c}", "A { ", class.clone()),
+        ("# A {d=\"{.c}\"}", "A {d=\"{.c}\"}", "A ", pmd.Attrs { pairs: [pmd.Pair { key: "d", value: "{.c}" }] }),
+        ("# A {d=\" {.c}\"}", "A {d=\" {.c}\"}", "A ", pmd.Attrs { pairs: [pmd.Pair { key: "d", value: " {.c}" }] }),
+        // Text, in the Markdown or in PMD.
+        ("# A \\{#b}", "A {#b}", "A {#b}", pmd.Attrs {}), ("# A &lbrace;#b}", "A {#b}", "A {#b}", pmd.Attrs {}),
+        ("# A{#b}", "A{#b}", "A{#b}", pmd.Attrs {}), ("# A {#b} #", "A {#b}", "A {#b}", pmd.Attrs {}), ("# A {}", "A {}", "A {}", pmd.Attrs {}),
+        ("# A {{#b}", "A {{#b}", "A {{#b}", pmd.Attrs {}), ("# A {#b #d}", "A {#b #d}", "A {#b #d}", pmd.Attrs {}),
+        ("# A {d=\"{.c}", "A {d=\"{.c}", "A {d=\"{.c}", pmd.Attrs {}),
+    ]
+    for (source, text, left, attrs) in cases {
+        let content: Vec<pmd.Inline> = [.Code("a"), .Text(text.clone())]
+        assert trailing_attrs(mut content, source) == attrs
+        assert content == [.Code("a"), .Text(left.clone())]
+    }
+    let content: Vec<pmd.Inline> = [.Text("A {#b}"), .Code("a")]
+    assert trailing_attrs(mut content, "# A {#b}`a`").is_empty()
+    assert trailing_attrs(mut [], "#").is_empty()
+}
+
+test "the text of inlines has none of their markup" {
+    let content: Vec<pmd.Inline> = [
+        .Text("a"), .SoftBreak, .Code("b"), .HardBreak, .Emph([.Strong([.Text("c")]), .Strike([.Html("<d>")])]),
+        .Link { target: "x:y", title: "t", content: [.Text(" e")] }, .Image { target: "x.png", title: "t", alt: " f" },
+        .Directive { name: "g", attrs: pmd.Attrs {}, content: [.Text(" h")] },
+    ]
+    assert plain_text(content) == "a b c<d> e f h"
+}

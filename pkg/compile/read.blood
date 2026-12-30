@@ -1,4 +1,10 @@
 /// The compiler from Markdown to Portable Markdown (PMD).
+///
+/// [[pmd.compile.compile]] reads a Markdown file and gives a PMD file that
+/// says the same: the body in the stricter syntax of PMD, the front matter as
+/// meta entries, the images embedded, and a style section with its fonts.
+///
+/// This file reads Markdown as the blocks of a body.
 namespace pmd.compile
 
 /// Something the compiler did that the author may want to know of.
@@ -9,8 +15,933 @@ pub struct Note {
     pub text: str
 }
 
+/// What a Markdown file holds.
+priv struct Markdown {
+    /// The text between two `---` lines at the top of the file, with the line
+    /// of the first.
+    front: Option<Front>
+    /// The `line` of each block is its line in the Markdown file.
+    blocks: Vec<pmd.Block>
+    /// The lines of the links and images with each target, in their order.
+    lines: Map<str, Vec<u64>>
+    notes: Vec<Note>
+}
+
+priv struct Front { line: u64, text: str }
+
+/// Reads CommonMark with pipe tables, text that is struck through, list
+/// items with a box, front matter and the quotes that GitHub shows as
+/// notes. An attribute block that ends a heading is read as PMD reads it.
+///
+/// A footnote is a `footnote` directive where the Markdown has its text,
+/// and a link to it where the Markdown refers to it.
+///
+/// What PMD has no syntax for is read as PMD reads it, as plain text: math.
+/// So is raw HTML, apart from a comment, which is left out, and `<br>`,
+/// which is a hard break.
+///
+/// Every line of `whole` ends with a line feed alone.
+priv fn read_markdown(whole: str) -> Markdown {
+    // The lines of the front matter are blank to what reads the rest, which
+    // so has the lines of the file.
+    let front: Option<Front> = .None
+    let source = ""
+    if split_front(whole) is .Some(found) {
+        front = .Some(Front { line: found.line, text: whole[found.start..found.end].clone() })
+        source = std.text.repeat("\n", std.bytes.count_byte(whole[..found.after], '\n'))
+        source.push(whole[found.after..])
+    } else {
+        source = whole.clone()
+    }
+    // A box that ends the Markdown is a box only before the end of a line.
+    if !source.ends_with("\n") { source.push("\n") }
+    let options = pmd.markdown.Options { tables: true, footnotes: true, strikethrough: true, tasklists: true, gfm: true }
+    let fenced = with_plain_fences(source)
+    let starts: Vec<u64> = [0]
+    for at in 0..source.len() {
+        if source.byte(at) == '\n' { starts.push(at + 1) }
+    }
+    let parsed = pmd.markdown.parse(fenced, options)
+    let left_out = left_out_definitions(fenced, options, parsed)
+    let reader = MarkdownReader {}
+    let blocks = reader.blocks(MarkdownEvents { source, events: parsed.events, starts })
+    let MarkdownReader { lines, notes, .. } = move reader
+    for left in left_out { notes.push(Note { line: line_at(starts, left.at), text: left.text.clone() }) }
+    notes.sort_by_key({ note => note.line })
+    Markdown { front, blocks, lines, notes }
+}
+
+/// The source with a space for each tab that ends a line of nothing but
+/// backticks or tildes, which is not taken for the end of a code block with a
+/// tab after them. Every line and every byte stays where it is, so that what
+/// is read can be looked up in the source.
+priv fn with_plain_fences(source: str) -> str {
+    let b: [u8] = source
+    let out = std.text.Builder.new()
+    // How much of the source is written.
+    let from: u64 = 0
+    let start: u64 = 0
+    while start < b.len() {
+        let end = source.find_byte_in(start, b.len(), '\n')
+        let marks = end
+        while marks > start && (b[marks - 1] == ' ' || b[marks - 1] == '\t') { marks -= 1 }
+        if b[marks..end].any({ c => c == '\t' }) {
+            let at = start
+            while at < marks && (b[at] == ' ' || b[at] == '\t' || b[at] == '>') { at += 1 }
+            if marks - at >= 3 && (b[at] == '`' || b[at] == '~') && b[at..marks].all({ c => c == b[at] }) {
+                out.push_str(source[from..marks])
+                for _ in marks..end { out.push_byte(' ') }
+                from = end
+            }
+        }
+        start = end + 1
+    }
+    out.push_str(source[from..])
+    out.finish()
+}
+
+/// How many definitions of one name are looked for after its first.
+priv const MAX_AGAIN: u64 = 32
+
+/// A definition that is not in what is written: where it starts in the source,
+/// and the note on it.
+priv struct LeftOut { at: u64, text: str }
+
+/// The definitions that are not in what is written: one that no link and no
+/// image names, and a later one of a name that has one already. A link is
+/// written with its target beside it, so the others leave nothing.
+///
+/// `parsed` has the first definition of each name, which is all that the
+/// reader keeps. A later one is found by reading the source again with
+/// another name given to the ones that are known, which leaves every line
+/// what it was: as often as that turns up one more, up to `MAX_AGAIN` times.
+priv fn left_out_definitions(source: str, options: pmd.markdown.Options, parsed: pmd.markdown.Parsed) -> Vec<LeftOut> {
+    let found: Vec<LeftOut> = []
+    let first = parsed.definitions
+    if first.items().is_empty() { return found }
+    let named: Set<u64> = []
+    for spanned in parsed.events {
+        if spanned.event is .Start(.Link { kind, id, .. } | .Image { kind, id, .. })
+            && kind is .Reference | .Collapsed | .Shortcut
+            && first.get(id) is .Some(definition) { named.insert(definition.start) }
+    }
+    // A character that the source does not hold, to make names of.
+    let other: u8 = 1
+    while other <= 8 && std.bytes.count_byte(source, other) > 0 { other += 1 }
+    if other > 8 { return found }
+    let renamed = std.bytes.of_str(source)
+    for definition in first.items() {
+        if !named.contains(definition.start) {
+            found.push(LeftOut { at: definition.start, text: "a definition that no link and no image names is left out" })
+        }
+        rename_definition(mut renamed, definition.start, other)
+    }
+    for _ in 0..MAX_AGAIN {
+        let text = std.bytes.to_str(renamed) ?? break
+        let later = pmd.markdown.parse(text, options).definitions
+        let again: Vec<u64> = [definition.start for definition in later.items() if first.get(definition.label).is_some()]
+        if again.is_empty() { break }
+        for start in again {
+            found.push(LeftOut { at: start, text: "a second definition of a name is left out" })
+            rename_definition(mut renamed, start, other)
+        }
+    }
+    found
+}
+
+/// Gives the definition that starts at `start` with its `[` a name made of
+/// `other`, of the length that its name has. Its lines stay as they are.
+priv fn rename_definition(mut text: Vec<u8>, start: u64, other: u8) {
+    let at = start + 1
+    while at < text.len() && text[at] != ']' {
+        // A bracket after a backslash is of the name.
+        let end = std.num.min(if text[at] == '\\' { at + 2 } else { at + 1 }, text.len())
+        for i in at..end {
+            if text[i] != '\n' { text[i] = other }
+        }
+        at = end
+    }
+}
+
+/// The line that holds the byte at `at`. `starts` has where each line starts.
+priv fn line_at(starts: [u64], at: u64) -> u64 {
+    // The number of lines that start at `at` or before it.
+    let low: u64 = 0
+    let high = starts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if starts[middle] <= at { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// What is read: the events of a Markdown text, and that text.
+@derive(Copy)
+priv struct MarkdownEvents {
+    source: view str
+    events: [pmd.markdown.Spanned]
+    /// Where each line of the source starts.
+    starts: [u64]
+}
+
+/// Where the reading of the events is, and what it finds beside the blocks.
+priv struct MarkdownReader {
+    /// The index of the next event.
+    at: u64 = 0
+    /// The lines of the links and images with each target.
+    lines: Map<str, Vec<u64>> = []
+    footnotes: Footnotes = Footnotes {}
+    notes: Vec<Note> = []
+    /// The box that the list item being read starts with, once it is met:
+    /// whether it is ticked.
+    ticked: Option<bool> = .None
+}
+
+/// The ids of the footnotes.
+priv struct Footnotes {
+    /// By what the Markdown calls the footnote, in lower case.
+    ids: Map<str, FootnoteId> = []
+    taken: Set<str> = []
+    counts: Map<str, u64> = []
+}
+
+/// The id of a footnote, and whether its text was read.
+priv struct FootnoteId { id: str, is_read: bool }
+
+priv fn new_footnote_id(mut footnotes: Footnotes, label: str) -> str {
+    let name = ascii_name(label)
+    if name.is_empty() { name = "note" }
+    unique_id("fn-$name", mut footnotes.taken, mut footnotes.counts)
+}
+
+/// The id of the footnote that a reference calls `label`.
+priv fn referred_footnote(mut footnotes: Footnotes, label: str) -> str {
+    let key = lower_case(label)
+    if footnotes.ids.get_view(key) is .Some(known) { return known.id.clone() }
+    let id = new_footnote_id(mut footnotes, label)
+    footnotes.ids.insert(key, FootnoteId { id: id.clone(), is_read: false })
+    id
+}
+
+/// The id of the footnote whose text is under `label`, and whether that
+/// name has a text already.
+priv fn defined_footnote(mut footnotes: Footnotes, label: str) -> (str, bool) {
+    let id = referred_footnote(mut footnotes, label)
+    let key = lower_case(label)
+    if footnotes.ids.get_view(key) is .Some(known) && known.is_read { return (new_footnote_id(mut footnotes, label), true) }
+    footnotes.ids.insert(key, FootnoteId { id: id.clone(), is_read: true })
+    (id, false)
+}
+
+/// The `<a>` with a name that is open. If it is a link as well, `link` is
+/// where that stands in the inlines, with nothing in it: what it holds comes
+/// after it.
+@derive(Copy)
+priv struct OpenAnchor { link: Option<u64> }
+
+/// The line of the next event.
+priv fn MarkdownReader.line(reader: MarkdownReader, given: MarkdownEvents) -> u64 {
+    if reader.at < given.events.len() { line_at(given.starts, given.events[reader.at].start) } else { 1 }
+}
+
+priv fn MarkdownReader.note(mut reader: MarkdownReader, line: u64, text: str) {
+    reader.notes.push(Note { line, text: text.clone() })
+}
+
+/// Keeps the line of a link or an image.
+priv fn MarkdownReader.target(mut reader: MarkdownReader, target: str, line: u64) {
+    reader.lines.push_entry(target.clone(), line)
+}
+
+/// Steps over the event that ends what was being read.
+priv fn MarkdownReader.end(mut reader: MarkdownReader) { reader.at += 1 }
+
+/// The text of the events up to the end of what was being read.
+priv fn MarkdownReader.raw(mut reader: MarkdownReader, given: MarkdownEvents) -> str {
+    let events = given.events
+    let text = std.text.Builder.new()
+    while reader.at < events.len() {
+        let start = events[reader.at].start
+        let end = events[reader.at].end
+        match events[reader.at].event {
+            .End(_) => break
+            // As the source has it, with its tabs, where the text is what the
+            // source has.
+            .Text(part) | .Html(part) | .InlineHtml(part) => {
+                text.push_str(if end - start == part.len() { given.source[start..end] } else { part })
+            }
+            _ => {}
+        }
+        reader.at += 1
+    }
+    reader.end()
+    text.finish()
+}
+
+/// The last line of the code block that is being read, between lines of
+/// backticks or tildes, if it has no closing line: it ends where what holds
+/// it ends. `start` and `end` are where the block is in the source. A closing
+/// line is what the block has after its text, or after its first line where
+/// it has no text.
+priv fn MarkdownReader.left_open(reader: MarkdownReader, given: MarkdownEvents, start: u64, end: u64) -> Option<u64> {
+    let events = given.events
+    let text_end: Option<u64> = .None
+    let at = reader.at
+    while at < events.len() && !(events[at].event is .End(_)) {
+        if events[at].event is .Text(_) { text_end = .Some(std.num.max(text_end ?? 0, events[at].end)) }
+        at += 1
+    }
+    let first = std.num.min(given.source.find_byte_in(start, end, '\n') + 1, end)
+    let after = std.num.min(std.num.max(text_end ?? first, start), end)
+    let rest: [u8] = given.source[after..end]
+    if rest.any({ c => c == '`' || c == '~' }) { return .None }
+    .Some(line_at(given.starts, std.num.max(if end > 0 { end - 1 } else { 0 }, start)))
+}
+
+/// The note on a row of a table that is written with fewer cells than the
+/// table has columns, or with more: it is read as GitHub Flavored Markdown
+/// reads it, and written with a cell for each column. `row_end` is where the
+/// row ends in the source, and `last` is the last of the cells that were read
+/// from it. A cell that the row does not have is read as nothing at the end
+/// of the row, and a cell that has no column is not read: the row then has
+/// more than a pipe after the last one that is.
+priv fn MarkdownEvents.uneven(given: MarkdownEvents, row_end: u64, last: pmd.markdown.Spanned) -> Option<str> {
+    if last.start >= row_end {
+        return .Some("a table row with fewer cells than the table has columns is filled with empty cells")
+    }
+    let rest = trim_space(given.source[last.end..row_end])
+    if trim_space(if rest.starts_with("|") { rest[1..] } else { rest }).is_empty() { return .None }
+    .Some("a table row with more cells than the table has columns is cut: the cells that have no column are left out")
+}
+
+/// The blocks up to the end of what holds them.
+priv fn MarkdownReader.blocks(mut reader: MarkdownReader, given: MarkdownEvents) -> Vec<pmd.Block> {
+    let events = given.events
+    let out: Vec<pmd.Block> = []
+    while reader.at < events.len() {
+        let line = reader.line(given)
+        let kind: pmd.BlockKind = match events[reader.at].event {
+            .End(_) => break
+            .Rule => {
+                reader.at += 1
+                .Rule
+            }
+            .Start(tag) if is_block_tag(tag) => {
+                let at = reader.at
+                reader.at += 1
+                match move reader.block(given, tag, line, events[at].start, events[at].end) {
+                    .Some(kind) => kind
+                    .None => continue
+                }
+            }
+            // The box of an item that has nothing on the line of the box.
+            .TaskListMarker(ticked) => {
+                reader.at += 1
+                reader.ticked = .Some(ticked)
+                continue
+            }
+            // In a list with no blank lines, the text of an item is not in a
+            // paragraph.
+            _ => .Paragraph(reader.inlines(given))
+        }
+        out.push(pmd.Block { line, kind })
+    }
+    out
+}
+
+/// The block that `tag` starts, if it is one that the body holds. `start` and
+/// `end` are where it is in the source.
+///
+/// A block that holds others is read by a call for each level. What any level
+/// can do without is in functions that are never inlined, which leaves more
+/// levels on the stack.
+priv fn MarkdownReader.block(
+    mut reader: MarkdownReader,
+    given: MarkdownEvents,
+    tag: pmd.markdown.Tag,
+    line: u64,
+    start: u64,
+    end: u64,
+) -> Option<pmd.BlockKind> {
+    match tag {
+        .Paragraph => reader.paragraph(given, line)
+        .Heading { level } => .Some(reader.heading(given, level, start, end))
+        .BlockQuote(kind) => {
+            let children = reader.blocks(given)
+            reader.end()
+            .Some(quote_block(kind, children))
+        }
+        .CodeBlock(kind) => .Some(reader.code_block(given, kind, line, start, end))
+        .HtmlBlock => reader.html_block(given, line)
+        .List(first) => {
+            let items: Vec<Vec<pmd.Block>> = []
+            let ticked: Vec<Option<bool>> = []
+            let events = given.events
+            while reader.at < events.len() && events[reader.at].event is .Start(.Item) {
+                reader.at += 1
+                // The box of an item comes with the first of its text, before
+                // any list that the item holds.
+                let outer = reader.ticked
+                reader.ticked = .None
+                items.push(reader.blocks(given))
+                ticked.push(reader.ticked)
+                reader.ticked = outer
+                reader.end()
+            }
+            reader.end()
+            // As the parser gives them: no entries for a list with no box.
+            if ticked.all({ box => box.is_none() }) { ticked.clear() }
+            .Some(pmd.BlockKind.List { start: first, items, ticked })
+        }
+        .Table(alignment) => .Some(reader.table(given, alignment))
+        .FootnoteDefinition(label) => {
+            let id = reader.footnote_id(label, line)
+            let children = reader.blocks(given)
+            reader.end()
+            .Some(footnote_block(label, id, line, children))
+        }
+        // Not there on its own. If it is, its content is kept.
+        _ => {
+            let children = reader.blocks(given)
+            reader.end()
+            .Some(.Quote(children))
+        }
+    }
+}
+
+@inline(never)
+priv fn MarkdownReader.paragraph(
+    mut reader: MarkdownReader,
+    given: MarkdownEvents,
+    line: u64,
+) -> Option<pmd.BlockKind> {
+    let content = reader.inlines(given)
+    reader.end()
+    if !content.is_empty() && content.all(is_space_or_break) {
+        reader.note(line, LONE_BREAK)
+        return .None
+    }
+    .Some(.Paragraph(content))
+}
+
+@inline(never)
+priv fn MarkdownReader.heading(
+    mut reader: MarkdownReader,
+    given: MarkdownEvents,
+    level: u8,
+    start: u64,
+    end: u64,
+) -> pmd.BlockKind {
+    let content = reader.inlines(given)
+    reader.end()
+    let attrs = trailing_attrs(mut content, given.source[start..end])
+    pmd.BlockKind.Heading { level, attrs, content }
+}
+
+/// A quote, or the directive that a quote with a mark such as `[!TIP]` is.
+@inline(never)
+priv fn quote_block(kind: Option<pmd.markdown.QuoteKind>, move children: Vec<pmd.Block>) -> pmd.BlockKind {
+    let classes: Vec<str> = match kind {
+        .None => return .Quote(children)
+        .Some(.Note) => []
+        .Some(.Tip) => ["tip"]
+        .Some(.Important) => ["important"]
+        .Some(.Warning) => ["warning"]
+        .Some(.Caution) => ["caution"]
+    }
+    pmd.BlockKind.Directive { name: "note", attrs: pmd.Attrs { classes }, children }
+}
+
+@inline(never)
+priv fn MarkdownReader.code_block(
+    mut reader: MarkdownReader,
+    given: MarkdownEvents,
+    kind: pmd.markdown.CodeBlockKind,
+    line: u64,
+    start: u64,
+    end: u64,
+) -> pmd.BlockKind {
+    let info = ""
+    if kind is .Fenced(written) {
+        if reader.left_open(given, start, end) is .Some(last) {
+            reader.note(line, "a code block with no closing line is closed after line $last")
+        }
+        info = written.clone()
+    }
+    let text = reader.raw(given)
+    if text.ends_with("\n") { text = text[..text.len() - 1].clone() }
+    pmd.BlockKind.Code { info, text, open: false }
+}
+
+/// The id of the footnote whose text is under `label`.
+@inline(never)
+priv fn MarkdownReader.footnote_id(mut reader: MarkdownReader, label: str, line: u64) -> str {
+    let (id, again) = defined_footnote(mut reader.footnotes, label)
+    if again {
+        reader.note(line, "a second footnote `$label` is kept, and what refers to it leads to the first")
+    }
+    id
+}
+
+/// A footnote, which starts with what the text calls it by.
+@inline(never)
+priv fn footnote_block(label: str, move id: str, line: u64, move children: Vec<pmd.Block>) -> pmd.BlockKind {
+    let marked: Vec<pmd.Block> = []
+    let mark: pmd.Inline = .Text("[$label] ")
+    if !children.is_empty() && children[0].kind is .Paragraph(_) {
+        match move std.mem.replace(mut children[0].kind, .Rule) {
+            .Paragraph(content) => { children[0].kind = .Paragraph(with_mark(.Some(mark), content)) }
+            _ => {}
+        }
+    } else {
+        marked.push(pmd.Block { line, kind: .Paragraph([mark]) })
+    }
+    marked.append_move(children)
+    pmd.BlockKind.Directive { name: "footnote", attrs: pmd.Attrs { id: .Some(id) }, children: marked }
+}
+
+/// The paragraph that a block of HTML is read as, if anything of it is.
+@inline(never)
+priv fn MarkdownReader.html_block(
+    mut reader: MarkdownReader,
+    given: MarkdownEvents,
+    line: u64,
+) -> Option<pmd.BlockKind> {
+    let raw = reader.raw(given)
+    let html = without_comments(raw)
+    if html.len() < raw.len() { reader.note(line, COMMENT_LEFT_OUT) }
+    if only_names(html) is .Some(names) {
+        return .Some(.Paragraph([named_place(name.clone(), line) for name in names]))
+    }
+    if is_only_line_breaks(html) {
+        reader.note(line, LONE_BREAK)
+        return .None
+    }
+    let content: Vec<pmd.Inline> = []
+    for text in std.text.lines_views(html) {
+        if trim_space(text).is_empty() { continue }
+        if !content.is_empty() { content.push(.SoftBreak) }
+        content.push(.Text(text.to_owned()))
+    }
+    if content.is_empty() { return .None }
+    // The lines of a paragraph have no spaces before them, and between the
+    // tags of `<pre>` those are of the text.
+    let inner = trim_space(html)
+    let is_pre = inner.len() >= 4 && inner.is_char_boundary(4) && inner[..4].eq_ignore_ascii_case("<pre")
+    let is_spaced = inner.contains("\n\n") || inner.contains("\n ") || inner.contains("\n\t")
+    let text = if is_pre && is_spaced {
+        "HTML is kept as the text it is, but `<pre>` loses its blank lines and the spaces before its lines"
+    } else {
+        "HTML is kept as the text it is"
+    }
+    reader.note(line, text)
+    .Some(.Paragraph(content))
+}
+
+/// A table whose columns are aligned as `alignment` says.
+@inline(never)
+priv fn MarkdownReader.table(
+    mut reader: MarkdownReader,
+    given: MarkdownEvents,
+    alignment: [pmd.markdown.Alignment],
+) -> pmd.BlockKind {
+    let events = given.events
+    let align: Vec<pmd.Align> = []
+    for column in alignment {
+        align.push(match column {
+            .None => .None
+            .Left => .Left
+            .Center => .Center
+            .Right => .Right
+        })
+    }
+    let head: Vec<pmd.TableRow> = []
+    let rows: Vec<pmd.TableRow> = []
+    while reader.at < events.len() {
+        let line = reader.line(given)
+        let is_header = match events[reader.at].event {
+            .Start(.TableHead) => true
+            .Start(.TableRow) => false
+            _ => break
+        }
+        let row_end = events[reader.at].end
+        reader.at += 1
+        let cells: Vec<pmd.Cell> = []
+        let last: Option<u64> = .None
+        while reader.at < events.len() && events[reader.at].event is .Start(.TableCell) {
+            last = .Some(reader.at)
+            reader.at += 1
+            cells.push(pmd.Cell { content: reader.inlines(given), plain: false, join: .None })
+            reader.end()
+        }
+        reader.end()
+        if last is .Some(last) && given.uneven(row_end, events[last]) is .Some(text) { reader.note(line, text) }
+        let row = pmd.TableRow { line, attrs: pmd.Attrs {}, cells, written: .None, bare: false }
+        if is_header { head.push(row) } else { rows.push(row) }
+    }
+    reader.end()
+    pmd.BlockKind.Table { align, head, rows, bare: false }
+}
+
+/// The inlines up to the end of what holds them, or up to a block.
+priv fn MarkdownReader.inlines(mut reader: MarkdownReader, given: MarkdownEvents) -> Vec<pmd.Inline> {
+    let events = given.events
+    let out: Vec<pmd.Inline> = []
+    let open: Option<OpenAnchor> = .None
+    while reader.at < events.len() {
+        let line = reader.line(given)
+        let at = reader.at
+        match events[at].event {
+            .End(_) | .Rule => break
+            .Start(tag) if is_block_tag(tag) => break
+            _ => {}
+        }
+        reader.at += 1
+        match events[at].event {
+            .Text(text) => out.push(.Text(text.clone()))
+            .Code(text) => out.push(.Code(text.clone()))
+            .SoftBreak => out.push(.SoftBreak)
+            // Tabs break no line, though the reader had spaces for them.
+            .HardBreak => {
+                let written: view str = given.source[events[at].start..events[at].end]
+                out.push(if written.contains("\t") { .SoftBreak } else { .HardBreak })
+            }
+            .TaskListMarker(ticked) => { reader.ticked = .Some(ticked) }
+            .Html(html) | .InlineHtml(html) => { open = reader.html(html, line, open, mut out) }
+            .FootnoteReference(label) => {
+                let target = "#${referred_footnote(mut reader.footnotes, label)}"
+                reader.target(target, line)
+                out.push(.Link { target, title: "", content: [.Text("[$label]")] })
+            }
+            .Start(tag) => {
+                if target_of(tag) is .Some(target) { reader.target(target, line) }
+                let content = reader.inlines(given)
+                reader.end()
+                out.push(inline_of(tag, content))
+            }
+            _ => {}
+        }
+    }
+    close_anchor(mut out, open)
+    out
+}
+
+/// The target of a link or an image.
+@inline(never)
+priv fn target_of(tag: pmd.markdown.Tag) -> Option<str> {
+    match tag {
+        .Link { kind: .Email, target, .. } if !target.contains(":") => .Some("mailto:$target")
+        .Link { target, .. } | .Image { target, .. } => .Some(target.clone())
+        _ => .None
+    }
+}
+
+/// The inline that `tag` starts, which holds `content`.
+@inline(never)
+priv fn inline_of(tag: pmd.markdown.Tag, move content: Vec<pmd.Inline>) -> pmd.Inline {
+    match tag {
+        .Strong => .Strong(content)
+        .Strikethrough => .Strike(content)
+        .Link { title, .. } => .Link { target: target_of(tag) ?? "", title: title.clone(), content }
+        .Image { target, title, .. } => .Image { target: target.clone(), title: title.clone(), alt: plain_text(content) }
+        _ => .Emph(content)
+    }
+}
+
+/// Adds what HTML in a line is read as. `before` is the `<a>` that is open
+/// before it, and the result the one that is open after it.
+@inline(never)
+priv fn MarkdownReader.html(
+    mut reader: MarkdownReader,
+    written: str,
+    line: u64,
+    before: Option<OpenAnchor>,
+    mut out: Vec<pmd.Inline>,
+) -> Option<OpenAnchor> {
+    let tag = tag_without_space(written)
+    let html = without_comments(written)
+    if html.len() < written.len() { reader.note(line, COMMENT_LEFT_OUT) }
+    let open = before
+    // An `<a>` ends the one before it too.
+    if open.is_some() && tag.eq_ignore_ascii_case("</a>") {
+        close_anchor(mut out, open)
+        return .None
+    }
+    if read_anchor(html) is .Some(anchor) {
+        close_anchor(mut out, open)
+        if !anchor.names.is_empty() { return reader.anchor(anchor, tag.ends_with("/>"), line, mut out) }
+        open = .None
+    }
+    if is_line_break(html) {
+        out.push(.HardBreak)
+    } else if !html.is_empty() {
+        reader.note(line, "HTML is kept as the text it is")
+        out.push(.Html(html))
+    }
+    open
+}
+
+/// Adds the names of an `<a>`, and its link if it has one. Gives it as the one
+/// that is open, unless it ends itself.
+priv fn MarkdownReader.anchor(
+    mut reader: MarkdownReader,
+    anchor: Anchor,
+    is_ended: bool,
+    line: u64,
+    mut out: Vec<pmd.Inline>,
+) -> Option<OpenAnchor> {
+    for name in anchor.names { out.push(named_place(name.clone(), line)) }
+    if anchor.target is .Some(target) { reader.target(target, line) }
+    if is_ended { return .None }
+    let .Some(target) = anchor.target else { return .Some(OpenAnchor { link: .None }) }
+    out.push(.Link { target: target.clone(), title: "", content: [] })
+    .Some(OpenAnchor { link: .Some(out.len() - 1) })
+}
+
+/// Puts what comes after the link that an `<a>` with a name is, if it is one,
+/// into it.
+priv fn close_anchor(mut out: Vec<pmd.Inline>, open: Option<OpenAnchor>) {
+    let .Some(OpenAnchor { link: .Some(link) }) = open else { return }
+    let content: Vec<pmd.Inline> = []
+    while out.len() > link + 1 { content.push(out.pop() ?? break) }
+    content.reverse()
+    match move (out.pop() ?? return) {
+        .Link { target, title, .. } => out.push(.Link { target, title, content })
+        other => out.push(other)
+    }
+}
+
+/// What the start of an `<a>` says.
+priv struct Anchor {
+    /// Its `name` and its `id`, which name the place it is at.
+    names: Vec<str>
+    /// Its `href`, unless that is the place itself.
+    target: Option<str>
+}
+
+/// Reads the start of an `<a>`, which `html` is if it is one.
+priv fn read_anchor(html: str) -> Option<Anchor> {
+    if !html.starts_with("<a") && !html.starts_with("<A") || !html.ends_with(">") { return .None }
+    let tag: view str = html[..html.len() - 1]
+    let at = after_tag_space(tag, 2)
+    if at == 2 && tag.len() > 2 { return .None }
+    let names: Vec<str> = []
+    let seen: Set<str> = []
+    let target: Option<str> = .None
+    while at < tag.len() {
+        let from = at
+        // An equals sign with no key before it is a key.
+        if tag.byte(at) == '=' { at += 1 }
+        while at < tag.len() && tag.byte(from) != '=' {
+            let next = std.text.decode_char(tag, at)
+            if next.c == '=' || next.c == '/' || std.text.is_whitespace(next.c) { break }
+            at += next.len
+        }
+        let key: view str = tag[from..at]
+        let equals = after_space(tag, at)
+        if equals == tag.len() || tag.byte(equals) != '=' {
+            at = after_tag_space(tag, at)
+            continue
+        }
+        let start = after_space(tag, equals + 1)
+        let quote: u8 = if start < tag.len() { tag.byte(start) } else { 0 }
+        let end = start
+        if quote == '"' || quote == '\'' {
+            start += 1
+            end = tag.find_byte_in(start, tag.len(), quote)
+            at = std.num.min(end + 1, tag.len())
+        } else {
+            while end < tag.len() && !std.text.is_whitespace(std.text.decode_char(tag, end).c) {
+                end += std.text.decode_char(tag, end).len
+            }
+            at = end
+        }
+        let value = trim_space(tag[start..end])
+        at = after_tag_space(tag, at)
+        if value.is_empty() { continue }
+        if key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("id") {
+            if seen.insert(value.to_owned()) { names.push(value.to_owned()) }
+        } else if key.eq_ignore_ascii_case("href") {
+            target = .Some(value.to_owned())
+        }
+    }
+    let target = target.filter { to => !(to.starts_with("#") && seen.contains(to[1..])) }
+    .Some(Anchor { names, target })
+}
+
+/// Where the white space of `text` from `at` on ends.
+priv fn after_space(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() {
+        let next = std.text.decode_char(text, end)
+        if !std.text.is_whitespace(next.c) { break }
+        end += next.len
+    }
+    end
+}
+
+/// Where the white space and the slashes of a tag from `at` on end.
+priv fn after_tag_space(tag: str, at: u64) -> u64 {
+    let end = after_space(tag, at)
+    while end < tag.len() && tag.byte(end) == '/' { end = after_space(tag, end + 1) }
+    end
+}
+
+/// The names that a block of HTML gives, if it holds nothing but an `<a>`
+/// or several with a name and no text.
+priv fn only_names(html: str) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    let whole = trim_space(html)
+    let at: u64 = 0
+    while at < whole.len() {
+        let end = whole.find_byte_in(at, whole.len(), '>') + 1
+        if end > whole.len() { return .None }
+        let tag: view str = whole[at..end]
+        if !tag.eq_ignore_ascii_case("</a>") {
+            let anchor = read_anchor(tag)?
+            if anchor.names.is_empty() || anchor.target.is_some() { return .None }
+            for name in anchor.names { names.push(name.clone()) }
+        }
+        at = after_space(whole, end)
+    }
+    if names.is_empty() { .None } else { .Some(names) }
+}
+
+/// Takes the attribute block that ends a heading out of its content, by the
+/// rule of PMD: after a space, in the syntax of section 3.2 of `SPEC.md`.
+/// `source` is the heading as the Markdown has it, where a brace after a
+/// backslash starts no block.
+priv fn trailing_attrs(mut content: Vec<pmd.Inline>, source: str) -> pmd.Attrs {
+    if content.is_empty() { return pmd.Attrs {} }
+    let last = content.len() - 1
+    let text = if content[last] is .Text(text) { text.clone() } else { return pmd.Attrs {} }
+    let braces = trailing_braces(text, source)
+    // No more than one brace starts a block that reads to the end. The parser
+    // finds that block from each brace before it too, and from none after it.
+    let at: u64 = 0
+    let low: u64 = 0
+    let high = braces.len()
+    while low < high {
+        let open = braces[at]
+        match read_trailing_attrs(text[open..]) {
+            .Some((attrs, true)) => {
+                content[last] = .Text(text[..open].clone())
+                return attrs.clone()
+            }
+            .Some((_, false)) => { low = at + 1 }
+            .None => { high = at }
+        }
+        at = (low + high) / 2
+    }
+    pmd.Attrs {}
+}
+
+/// Where in `text` a brace is from which on a line of `source` has it too, at
+/// its end and after a space.
+priv fn trailing_braces(text: str, source: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if !text.ends_with("}") { return found }
+    for line in std.text.lines_views(source) {
+        let written = trim_space_end(line)
+        // How much of the end the line and the text have in common.
+        let same: u64 = 0
+        while same < text.len() && same < written.len()
+            && text.byte(text.len() - 1 - same) == written.byte(written.len() - 1 - same) { same += 1 }
+        for open in text.len() - same..text.len() {
+            let before = written.len() - (text.len() - open)
+            if text.byte(open) == '{' && before > 0 && written.byte(before - 1) == ' ' { found.push(open) }
+        }
+    }
+    found.sort_unstable()
+    found.dedup()
+    found
+}
+
+/// The attributes that the parser finds at the end of a heading that ends with
+/// `block`, if it finds any, and whether they are the whole of `block`.
+priv fn read_trailing_attrs(block: str) -> Option<(pmd.Attrs, bool)> {
+    let doc = (try pmd.parse("%PMD-0.1\n%PMD:meta\n%PMD:body\n# - $block\n%PMD:end\n")).ok()?
+    if doc.body.is_empty() { return .None }
+    let .Heading { attrs, content, .. } = doc.body[0].kind else { return .None }
+    if attrs.is_empty() { return .None }
+    .Some((attrs.clone(), content.len() == 1 && content[0] is .Text(text) && text == "-"))
+}
+
+/// Whether the tag starts a block.
+priv fn is_block_tag(tag: pmd.markdown.Tag) -> bool {
+    !(tag is .Emphasis | .Strong | .Strikethrough | .Link { .. } | .Image { .. })
+}
+
 /// Whether `name` can be an id or a class, as an attribute block writes it.
 priv fn is_md_name(name: str) -> bool {
     let b: [u8] = name
     !b.is_empty() && b.all { c => std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == ':' }
+}
+
+/// The note on a comment: it is no text of the document, and PMD has no
+/// place for it.
+priv const COMMENT_LEFT_OUT: str = "a comment in HTML is left out"
+
+/// The note on `<br>` with no text before it or after it.
+priv const LONE_BREAK: str = "a line break with no text beside it is left out"
+
+/// Whether a tag of HTML is `<br>`.
+priv fn is_line_break(html: str) -> bool {
+    let tag = tag_without_space(html)
+    tag.eq_ignore_ascii_case("<br>") || tag.eq_ignore_ascii_case("<br/>")
+}
+
+/// Whether HTML is nothing but `<br>`, once or more often.
+priv fn is_only_line_breaks(html: str) -> bool {
+    let whole = trim_space(html)
+    let at: u64 = 0
+    while at < whole.len() {
+        let end = std.num.min(whole.find_byte_in(at, whole.len(), '>') + 1, whole.len())
+        if !is_line_break(whole[at..end]) { return false }
+        at = end
+    }
+    !whole.is_empty()
+}
+
+/// HTML with the white space in it left out.
+priv fn tag_without_space(html: str) -> str {
+    let out = std.text.Builder.new()
+    for c in std.text.chars(html) {
+        if !std.text.is_whitespace(c) { let _ = out.push_scalar(c) }
+    }
+    out.finish()
+}
+
+/// HTML without its comments.
+priv fn without_comments(html: str) -> str {
+    let out = std.text.Builder.new()
+    let from: u64 = 0
+    while (try html.find_from("<!--", from)).ok() is .Some(open) {
+        out.push_str(html[from..open])
+        let close = (try html.find_from("-->", open)).ok()
+        from = if close is .Some(close) { close + 3 } else { html.len() }
+    }
+    out.push_str(html[from..])
+    out.finish()
+}
+
+/// The text of inlines, without their markup: what an image has for its
+/// alternative text.
+priv fn plain_text(inlines: [pmd.Inline]) -> str {
+    let out = std.text.Builder.new()
+    add_plain_text(inlines, mut out)
+    out.finish()
+}
+
+priv fn add_plain_text(inlines: [pmd.Inline], mut out: std.text.Builder) {
+    for inline in inlines {
+        match inline {
+            .Text(text) | .Code(text) | .Html(text) => out.push_str(text)
+            .Emph(content) | .Strong(content) | .Strike(content) | .Link { content, .. } | .Directive { content, .. } => {
+                add_plain_text(content, mut out)
+            }
+            .Image { alt, .. } => out.push_str(alt)
+            .SoftBreak | .HardBreak => out.push_byte(' ')
+        }
+    }
 }
