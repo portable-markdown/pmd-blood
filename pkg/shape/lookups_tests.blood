@@ -1,0 +1,95 @@
+namespace pmd.shape
+
+/// The table `GSUB` or `GPOS` of a font with this list of lookups, which starts
+/// after 14 bytes.
+priv fn layout_of_lookups(tag: str, list: str) -> LayoutTable fails { std.NotFound } {
+    let bytes = made_layout(["", "", list.clone()])
+    let tables: Vec<MadeTable> = [MadeTable { name: tag.clone(), bytes }]
+    let font = Font.read(made_font(tables)).get()?
+    let work: u64 = 999
+    layout_table(font, tag, mut work)
+}
+
+/// What the subtables of a lookup do, and where they are in the list.
+priv fn parts_of_lookup(layout: LayoutTable, lookup: u64) -> Vec<(SubtableKind, u32)> {
+    let found = layout.lookups[lookup]
+    [(part.kind, part.at - 14) for part in layout.subtables[found.first.to_u64()..found.end.to_u64()]]
+}
+
+/// A coverage of the glyph 5.
+priv const COVERS_FIVE: str = "1 1 5"
+
+test "a lookup has its flags and its subtables" {
+    // The second subtable of the first lookup has an unknown format.
+    let first = "1 16 2 12 24 3 | 1 6 1 $COVERS_FIVE | 9 0 0"
+    let layout = layout_of_lookups("GSUB", "2 6 36 | $first | 4 8 1 8 | 1 6 0 $COVERS_FIVE")?
+    assert layout.lookups.len() == 2
+    assert layout.lookups[0].flags == 0x3_0010 && layout.lookups[1].flags == 8
+    assert parts_of_lookup(layout, 0) == [(.SingleDelta, 18)]
+    assert parts_of_lookup(layout, 1) == [(.Ligature, 44)]
+    assert may_have_glyph(layout.lookups[1].note, 5) && !may_have_glyph(layout.lookups[1].note, 6)
+    // The same numbers mean other things in the other table.
+    layout = layout_of_lookups("GPOS", "2 6 36 | $first | 4 8 1 8 | 1 6 0 $COVERS_FIVE")?
+    assert parts_of_lookup(layout, 0) == [(.AdjustAll, 18)]
+    assert parts_of_lookup(layout, 1) == [(.MarkToBase, 44)]
+}
+
+test "a subtable can be elsewhere" {
+    // The second one is elsewhere twice, which is not allowed.
+    let list = "1 4 | 7 0 2 10 18 | 1 1 0 16 | 1 7 0 8 | 1 6 1 $COVERS_FIVE"
+    assert parts_of_lookup(layout_of_lookups("GSUB", list)?, 0) == [(.SingleDelta, 30)]
+    // The first subtable tells the direction, and others are left out.
+    let reverse = "1 12 0 0 1 9 $COVERS_FIVE"
+    let layout = layout_of_lookups("GSUB", "1 4 | 7 0 2 10 18 | 1 8 0 16 | 1 1 0 8 | $reverse")?
+    assert layout.lookups[0].is_reversed && parts_of_lookup(layout, 0) == [(.ReverseChain, 30)]
+    layout = layout_of_lookups("GSUB", "1 4 | 7 0 2 10 18 | 1 1 0 16 | 1 8 0 8 | $reverse")?
+    assert !layout.lookups[0].is_reversed && parts_of_lookup(layout, 0) == [(.SingleDelta, 30)]
+}
+
+test "subtables that are not whole are left out" {
+    // One class by two classes, or by four, each with two values.
+    let start = "1 4 | 2 0 1 8 | 2 24 4 4 0 0 1"
+    let pairs = layout_of_lookups("GPOS", "$start 2 | 1 2 3 4 $COVERS_FIVE")?
+    assert parts_of_lookup(pairs, 0) == [(.PairClasses, 12)]
+    pairs = layout_of_lookups("GPOS", "$start 4 | 1 2 3 4 $COVERS_FIVE")?
+    assert parts_of_lookup(pairs, 0) == []
+    // A list with one glyph, and one with more than there are.
+    let list = layout_of_lookups("GSUB", "1 4 | 1 0 1 8 | 2 8 1 7 $COVERS_FIVE")?
+    assert parts_of_lookup(list, 0) == [(.SingleList, 12)]
+    list = layout_of_lookups("GSUB", "1 4 | 1 0 1 8 | 2 8 5 7 $COVERS_FIVE")?
+    assert parts_of_lookup(list, 0) == []
+    // Contexts with a coverage for each glyph need one.
+    let context = layout_of_lookups("GSUB", "1 4 | 5 0 1 8 | 3 1 0 8 $COVERS_FIVE")?
+    assert parts_of_lookup(context, 0) == [(.ContextCoverages, 12)]
+    context = layout_of_lookups("GSUB", "1 4 | 5 0 1 8 | 3 0 0 8 $COVERS_FIVE")?
+    assert parts_of_lookup(context, 0) == []
+    let chain = layout_of_lookups("GSUB", "1 4 | 6 0 1 8 | 3 1 0 1 14 0 0 $COVERS_FIVE")?
+    assert parts_of_lookup(chain, 0) == [(.ChainCoverages, 12)]
+}
+
+test "lookups that are too much work do nothing" {
+    let list = "2 6 6 | 1 0 1 8 | 1 6 1 $COVERS_FIVE"
+    let table = made_layout(["", "", list])
+    let layout = LayoutTable.default()
+    let work: u64 = 3
+    read_lookups(mut layout, table, number_list(table, 14), true, mut work)
+    assert [found.end - found.first for found in layout.lookups] == [1, 0]
+    assert layout.subtables.len() == 1 && work == 1
+}
+
+test "the lookups of a real font are there" {
+    provide { std.sys.SystemFs } {
+        let font = Font.read(pmd.testing.read("pkg/compile/fonts/whole/NotoSerif-Regular.ttf")?).get()?
+        let gsub: view LayoutTable = font.shaping.gsub
+        assert gsub.lookups.len() == 46 && gsub.lookups[40].flags == 8
+        let table = layout_bytes(font, gsub)
+        let script = script_at(table, gsub, .Some(tag_number(b"cyrl"))).get()?
+        let features = features_of_language(table, language_at(table, script).get()?)
+        let numbers = listed_numbers(table, features)
+        let ligatures = [n for n in numbers if feature_tag(table, gsub, n.to_u64()) == tag_number(b"liga")]
+        assert ligatures == [6]
+        assert listed_numbers(table, lookups_of_feature(table, gsub, 6)) == [40]
+        let gpos: view LayoutTable = font.shaping.gpos
+        assert [part.kind for part in gpos.subtables[0..2]] == [.PairList, .PairClasses]
+    }
+}

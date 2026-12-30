@@ -1,0 +1,215 @@
+/// The lookups of the tables `GSUB` and `GPOS`, and the subtables that they
+/// are made of.
+///
+/// A lookup is one step of shaping: it goes through the text once, and each
+/// glyph is changed by the first of its subtables that is about it. What a
+/// subtable is about is worked out once, and the rest is read from the font
+/// when the subtable is used.
+namespace pmd.shape
+
+/// What a subtable does: its type together with its format.
+@derive(Copy, Eq, Show)
+priv enum SubtableKind {
+    /// A glyph for a glyph, by a difference or by a list.
+    SingleDelta
+    SingleList
+    /// Several glyphs for one.
+    Multiple
+    /// One of several glyphs for one.
+    Alternate
+    /// One glyph for several.
+    Ligature
+    /// A glyph for a glyph between others, from the end of the text.
+    ReverseChain
+    /// Moves glyphs, all in the same way or each in its own.
+    AdjustAll
+    AdjustEach
+    /// Moves two glyphs, by their numbers or by their classes.
+    PairList
+    PairClasses
+    /// Joins the end of a glyph with the start of the next.
+    Cursive
+    MarkToBase
+    MarkToLigature
+    MarkToMark
+    /// Uses other lookups on a row of glyphs, which are told by their numbers,
+    /// their classes or a coverage for each.
+    ContextGlyphs
+    ContextClasses
+    ContextCoverages
+    /// The same between other glyphs.
+    ChainGlyphs
+    ChainClasses
+    ChainCoverages
+}
+
+@derive(Copy)
+priv struct Subtable {
+    kind: SubtableKind
+    /// Where it starts in the table.
+    at: u32
+    /// The glyphs that it is about.
+    coverage: Coverage
+    note: GlyphNote
+}
+
+@derive(Copy, Default)
+priv struct Lookup {
+    /// Which glyphs are passed over. The upper half is the number of the set of
+    /// marks that are not.
+    flags: u32 = 0
+    /// Whether it goes through the text from the end.
+    is_reversed: bool = false
+    /// Its subtables, from `first` to before `end`.
+    first: u32 = 0
+    end: u32 = 0
+    /// The glyphs of all its subtables.
+    note: GlyphNote = GlyphNote {}
+}
+
+/// The flag for a lookup that names a set of marks.
+priv const USES_MARK_SET: u32 = 0x10
+
+/// Reads the lookups that the offsets of a list lead to. One that cannot be
+/// read, or that is too much work, does nothing.
+priv fn read_lookups(
+    mut layout: LayoutTable,
+    table: [u8],
+    offsets: NumberList,
+    is_gsub: bool,
+    mut work: u64,
+) {
+    // They count from their count, which is right before them.
+    let list = offsets.at - 2
+    for i in 0..offsets.count {
+        let at = list + number_in_list(table, offsets, i).to_u64()
+        layout.lookups.push(read_lookup(mut layout.subtables, table, at, is_gsub, mut work))
+    }
+}
+
+priv fn read_lookup(mut subtables: Vec<Subtable>, table: [u8], at: u64, is_gsub: bool, mut work: u64) -> Lookup {
+    let lookup = Lookup.default()
+    if at + 6 > table.len() { return lookup }
+    let lookup_type = std.bytes.load_u16_be(table, at).to_u64()
+    let stated_count = std.bytes.load_u16_be(table, at + 4).to_u64()
+    lookup.flags = std.bytes.load_u16_be(table, at + 2).to_u32()
+    if lookup.flags & USES_MARK_SET != 0 {
+        lookup.flags |= (number_at(table, at + 6 + 2 * stated_count) ?? 0).to_u32() << 16
+    }
+    let first = subtables.len()
+    let offsets = number_list(table, at + 4)
+    for i in 0..offsets.count {
+        let place = at + std.bytes.load_u16_be(table, offsets.at + 2 * i).to_u64()
+        let found = lookup_type
+        if lookup_type == if is_gsub { 7 } else { 9 } {
+            // The subtable says where the real one is, which may be far away.
+            if place + 8 > table.len() { continue }
+            found = std.bytes.load_u16_be(table, place + 2).to_u64()
+            place += std.bytes.load_u32_be(table, place + 4).to_u64()
+            if found == lookup_type { continue }
+        }
+        // The first subtable tells the direction, also if it is no good.
+        let is_reversed = is_gsub && found == 8
+        if i == 0 { lookup.is_reversed = is_reversed }
+        if is_reversed != lookup.is_reversed { continue }
+        let .Some(subtable) = read_subtable(table, place, found, is_gsub) else { continue }
+        let needed = subtable.coverage.count.to_u64() + 1
+        if work < needed {
+            subtables.truncate(first)
+            return Lookup.default()
+        }
+        work -= needed
+        subtable.note = note_of_coverage(table, subtable.coverage)
+        lookup.note = joined_notes(lookup.note, subtable.note)
+        subtables.push(subtable)
+    }
+    lookup.first = first.to_u32()
+    lookup.end = subtables.len().to_u32()
+    lookup
+}
+
+/// The subtable at `at` of a lookup of this type, or `None` if it cannot be
+/// used.
+priv fn read_subtable(table: [u8], at: u64, lookup_type: u64, is_gsub: bool) -> Option<Subtable> {
+    let kind = subtable_kind(number_at(table, at)?, lookup_type, is_gsub)?
+    if at + least_len(kind) > table.len() { return .None }
+    let coverage_offset = at + 2
+    let is_whole = match kind {
+        .SingleList => is_whole_list(table, at + 4)
+        .ReverseChain => is_whole_list(table, list_end(table, list_end(table, at + 4)))
+        .PairClasses => {
+            let first_len = value_len(std.bytes.load_u16_be(table, at + 4).to_u64())
+            let second_len = value_len(std.bytes.load_u16_be(table, at + 6).to_u64())
+            let count = std.bytes.load_u16_be(table, at + 12).to_u64()
+            count *= std.bytes.load_u16_be(table, at + 14).to_u64()
+            at + 16 + count * (first_len + second_len) <= table.len()
+        }
+        .ContextCoverages => {
+            coverage_offset = at + 6
+            let count = std.bytes.load_u16_be(table, at + 2).to_u64()
+            count != 0 && coverage_offset + 2 * count <= table.len()
+        }
+        .ChainCoverages => {
+            let input = list_end(table, at + 2)
+            coverage_offset = input + 2
+            number_list(table, input).count != 0
+        }
+        _ => true
+    }
+    if !is_whole { return .None }
+    let coverage = coverage_of_offset(table, at, coverage_offset, 2)
+    if coverage.kind is .Missing { return .None }
+    .Some(Subtable { kind, at: at.to_u32(), coverage, note: GlyphNote.default() })
+}
+
+/// Where a list ends that has its count at `at`, also if the table ends before.
+/// What follows in a subtable is found from it.
+priv fn list_end(table: [u8], at: u64) -> u64 {
+    at + 2 + 2 * (number_at(table, at) ?? 0)
+}
+
+priv fn is_whole_list(table: [u8], at: u64) -> bool {
+    at + 2 <= table.len() && list_end(table, at) <= table.len()
+}
+
+/// How many bytes a value of this format has: two for each of its bits. Those
+/// of the upper half have no meaning.
+@inline
+priv fn value_len(format: u64) -> u64 { 2 * (format & 0xff).popcount() }
+
+priv fn subtable_kind(format: u64, lookup_type: u64, is_gsub: bool) -> Option<SubtableKind> {
+    match (is_gsub, lookup_type, format) {
+        (true, 1, 1) => .Some(.SingleDelta)
+        (true, 1, 2) => .Some(.SingleList)
+        (true, 2, 1) => .Some(.Multiple)
+        (true, 3, 1) => .Some(.Alternate)
+        (true, 4, 1) => .Some(.Ligature)
+        (true, 8, 1) => .Some(.ReverseChain)
+        (false, 1, 1) => .Some(.AdjustAll)
+        (false, 1, 2) => .Some(.AdjustEach)
+        (false, 2, 1) => .Some(.PairList)
+        (false, 2, 2) => .Some(.PairClasses)
+        (false, 3, 1) => .Some(.Cursive)
+        (false, 4, 1) => .Some(.MarkToBase)
+        (false, 5, 1) => .Some(.MarkToLigature)
+        (false, 6, 1) => .Some(.MarkToMark)
+        (true, 5, 1) | (false, 7, 1) => .Some(.ContextGlyphs)
+        (true, 5, 2) | (false, 7, 2) => .Some(.ContextClasses)
+        (true, 5, 3) | (false, 7, 3) => .Some(.ContextCoverages)
+        (true, 6, 1) | (false, 8, 1) => .Some(.ChainGlyphs)
+        (true, 6, 2) | (false, 8, 2) => .Some(.ChainClasses)
+        (true, 6, 3) | (false, 8, 3) => .Some(.ChainCoverages)
+        _ => .None
+    }
+}
+
+/// How many bytes a subtable has at least.
+priv fn least_len(kind: SubtableKind) -> u64 {
+    match kind {
+        .AdjustEach | .ContextClasses => 8
+        .ReverseChain | .PairList | .ChainCoverages => 10
+        .MarkToBase | .MarkToLigature | .MarkToMark | .ChainClasses => 12
+        .PairClasses => 16
+        _ => 6
+    }
+}

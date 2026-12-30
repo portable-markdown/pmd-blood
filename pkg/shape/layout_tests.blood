@@ -1,0 +1,151 @@
+namespace pmd.shape
+
+/// A layout table with these lists: scripts, features, lookups and feature
+/// variations. An empty text stands for no list.
+priv fn made_layout(lists: [str]) -> Vec<u8> {
+    let words: Vec<u32> = [1, 1, 0, 0, 0, 0, 0]
+    let slots: [u64; 4] = [2, 3, 4, 6]
+    for i in 0..lists.len() {
+        if lists[i] == "" { continue }
+        words[slots[i]] = 2 * words.len().to_u32()
+        for n in words_of(lists[i]) { words.push(n) }
+    }
+    table_words(words)
+}
+
+priv fn font_with_layout(lists: [str]) -> Font fails { std.NotFound } {
+    let tables: Vec<MadeTable> = [MadeTable { name: "GSUB", bytes: made_layout(lists) }]
+    Font.read(made_font(tables)).get()?
+}
+
+/// The scripts Greek, whose one language is the default by its name only, and
+/// Latin.
+priv const MADE_SCRIPTS: str = "2 grek 14 latn 42 | 10 1 dflt 18 | 0 65535 1 5 | 0 1 2 0 1 | 4 0 | 0 65535 1 0"
+
+/// Two features, with one lookup and with two.
+priv const MADE_FEATURES: str = "2 kern 14 liga 20 | 0 1 7 | 0 2 9 3"
+
+priv fn listed_numbers(table: [u8], list: NumberList) -> Vec<u32> {
+    [std.bytes.load_u16_be(table, list.at + 2 * i).to_u32() for i in 0..list.count]
+}
+
+test "a script has the features of its default language" {
+    let font = font_with_layout([MADE_SCRIPTS, MADE_FEATURES])?
+    let layout: view LayoutTable = font.shaping.gsub
+    let table = layout_bytes(font, layout)
+    let greek = script_at(table, layout, .Some(tag_number(b"grek"))).get()?
+    assert greek == 14 + 14
+    let language = language_at(table, greek).get()?
+    assert required_feature(table, layout, language) == .Some(1)
+    assert listed_numbers(table, features_of_language(table, language)) == [0, 1]
+    assert feature_tag(table, layout, 0) == tag_number(b"kern")
+    assert listed_numbers(table, lookups_of_feature(table, layout, 0)) == [7]
+    assert listed_numbers(table, lookups_of_feature(table, layout, 1)) == [9, 3]
+    assert lookups_of_feature(table, layout, 2) == NumberList.default()
+    // Latin is there for a script that is not listed, and for none.
+    let latin = script_at(table, layout, .Some(tag_number(b"cyrl"))).get()?
+    assert latin == 14 + 42 && script_at(table, layout, .None) == .Some(latin)
+    language = language_at(table, latin).get()?
+    assert required_feature(table, layout, language) == .None
+    assert listed_numbers(table, features_of_language(table, language)) == [0]
+}
+
+test "a script for all comes before Latin" {
+    let font = font_with_layout(["3 DFLT 20 cyrl 0 latn 20 | 0 0", MADE_FEATURES])?
+    let layout: view LayoutTable = font.shaping.gsub
+    let table = layout_bytes(font, layout)
+    assert script_at(table, layout, .Some(tag_number(b"grek"))) == .Some(14 + 20)
+    // A script that is listed but not there does not lead to another one.
+    assert script_at(table, layout, .Some(tag_number(b"cyrl"))) == .None
+    assert language_at(table, 14 + 20) == .None
+}
+
+test "lists that are not whole are empty" {
+    let font = font_with_layout(["9 latn 8", "9 kern 8"])?
+    let layout: view LayoutTable = font.shaping.gsub
+    let table = layout_bytes(font, layout)
+    assert script_at(table, layout, .None) == .None
+    assert feature_count(table, layout) == 0
+    assert usual_feature_at(table, layout, 0) == .None
+    font = font_with_layout([])?
+    assert script_at([], font.shaping.gpos, .None) == .None
+    assert script_at(layout_bytes(font, font.shaping.gsub), font.shaping.gsub, .None) == .None
+}
+
+/// What is read of a table `GSUB` with a header of up to version 1.2. It has
+/// three offsets of two bytes, one of four for other features, and three more
+/// of four.
+priv fn layout_of_header(header: str, parts: [str]) -> LayoutTable fails { std.NotFound } {
+    let bytes = table_words(words_of(with_parts(header, parts)))
+    let tables: Vec<MadeTable> = [MadeTable { name: "GSUB", bytes }]
+    let work: u64 = 999
+    layout_table(Font.read(made_font(tables)).get()?, "GSUB", mut work)
+}
+
+test "a large table has longer offsets to its lists" {
+    // The last part is a list of lookups with longer offsets of its own.
+    let parts = ["1 latn 8 | 0 0", MADE_FEATURES.clone(), "1 4 | 4 8 0", "1 8:4 | 0 | 4 2 0"]
+    let layout = layout_of_header("1 2 @0 @0 @2 0:4 0:4 @1:4 @3:4", parts)?
+    assert layout.scripts == 26 && layout.features == 26 + 12
+    assert [lookup.flags for lookup in layout.lookups] == [2]
+    layout = layout_of_header("1 1 @0 @0 @2 0:4 0:4 @1:4 @3:4", parts)?
+    assert layout.scripts == 26 && layout.features == 26
+    assert [lookup.flags for lookup in layout.lookups] == [8]
+    // A long offset that leads nowhere counts too.
+    layout = layout_of_header("1 2 @0 @1 @2 0:4 0:4 999:4 999:4", parts)?
+    assert layout.scripts == 26 && layout.features == 0 && layout.lookups.len() == 0
+    // And in a table without room for them no offset counts.
+    layout = layout_of_header("1 2 12 12 12 0", ["0 0"])?
+    assert layout.scripts == 0 && layout.features == 0
+}
+
+/// The lookups of the second feature of a font with these feature variations.
+priv fn varied_lookups(variations: str) -> Vec<u32> fails { std.NotFound } {
+    let font = font_with_layout(["", MADE_FEATURES, "", variations.clone()])?
+    let table = layout_bytes(font, font.shaping.gsub)
+    listed_numbers(table, lookups_of_feature(table, font.shaping.gsub, 1))
+}
+
+test "a font with axes can have other features at the defaults" {
+    // The list of other features, which has the lookup 8 for the feature 1.
+    let others = "1 0 1 1 0 12 | 0 1 8"
+    assert varied_lookups("1 0 0 1 0 0 0 16 | $others")? == [8]
+    // The first set of conditions that holds counts. Here one axis must be
+    // from 1 to 2, or from -1 to 0.
+    let above = "1 0 6 1 0 16384 32767"
+    let below = "1 0 6 1 0 49152 0"
+    let sets = "0 24 0 0 0 38 0 52"
+    assert varied_lookups("1 0 0 2 $sets | $above | $below | $others")? == [8]
+    assert varied_lookups("1 0 0 2 $sets | $below | $above | $others")? == [9, 3]
+    assert varied_lookups("1 0 0 2 $sets | $above | $above | $others")? == [9, 3]
+    // An unknown version, and a list that is not whole.
+    assert varied_lookups("2 0 0 1 0 0 0 16 | $others")? == [9, 3]
+    assert varied_lookups("1 0 0 9 0 0 0 16 | $others")? == [9, 3]
+}
+
+priv fn holds(condition: str) -> Option<bool> {
+    let steps: u64 = 9
+    holds_at_defaults(table_words(words_of("0 $condition")), 0, 2, 5, mut steps)
+}
+
+test "conditions can be made of others" {
+    // A number above 0, and another that is not.
+    let yes = "2 1 0 0"
+    let no = "2 0 0 0"
+    assert holds(yes) == .Some(true) && holds(no) == .Some(false)
+    assert holds("9 1") == .Some(false)
+    // A count of 2 in one byte, and the offsets 10 and 18 in three bytes each.
+    let two = "512 10 0 4608"
+    assert holds("3 $two $yes $yes") == .Some(true)
+    assert holds("3 $two $yes $no") == .Some(false)
+    assert holds("4 $two $yes $no") == .Some(true)
+    assert holds("4 $two $no $no") == .Some(false)
+    let not = "5 0 1536"
+    assert holds("$not $no") == .Some(true) && holds("$not $yes") == .Some(false)
+    // An offset of 0 stands for a condition that always holds.
+    assert holds("5 0 0") == .Some(false)
+    // One that ends too soon, one that is not there, and too many of them.
+    assert holds("2 1") == .None && holds("3 256 255") == .None
+    assert holds("$not $not $not $not $yes") == .Some(true)
+    assert holds("$not $not $not $not $not $yes") == .None
+}

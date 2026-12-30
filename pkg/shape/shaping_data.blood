@@ -11,6 +11,8 @@ priv struct ShapingData {
     selectors: SelectorMap = SelectorMap {}
     other_selectors: SelectorMap = SelectorMap {}
     definitions: GlyphDefinitions = GlyphDefinitions {}
+    gsub: LayoutTable = LayoutTable {}
+    gpos: LayoutTable = LayoutTable {}
 }
 
 priv fn shaping_data(font: Font) -> ShapingData {
@@ -23,6 +25,8 @@ priv fn shaping_data(font: Font) -> ShapingData {
     }
     let work = work_to_prepare(font)
     shaping.definitions = glyph_definitions(font, mut work)
+    shaping.gsub = layout_table(font, b"GSUB", mut work)
+    shaping.gpos = layout_table(font, b"GPOS", mut work)
     shaping
 }
 

@@ -1,0 +1,255 @@
+/// The lists at the start of the tables `GSUB` and `GPOS`: the scripts, the
+/// languages of a script, the features of a language and the lookups of a
+/// feature.
+///
+/// All places count from the start of the table. A list that the table ends
+/// before counts as empty.
+namespace pmd.shape
+
+/// What is worked out once of a table `GSUB` or `GPOS`.
+@derive(Default)
+priv struct LayoutTable {
+    /// Where the table is in the file. Both are 0 if the font has none.
+    start: u64 = 0
+    end: u64 = 0
+    /// Where the scripts and the features are listed, or 0 for no list.
+    scripts: u64 = 0
+    features: u64 = 0
+    /// Where the features are listed that are other ones when all axes of the
+    /// font are at their defaults, or 0 if there are none.
+    other_features: u64 = 0
+    lookups: Vec<Lookup> = []
+    subtables: Vec<Subtable> = []
+}
+
+/// Reads the lists of `GSUB` or `GPOS`. `work` is how much may still be done to
+/// prepare the tables of the font.
+priv fn layout_table(font: Font, tag: [u8], mut work: u64) -> LayoutTable {
+    let layout = LayoutTable.default()
+    if usable_table_len(font, tag, LAYOUT_HEADER_LEN) == 0 { return layout }
+    let .Some(range) = table_range(font, tag) else { return layout }
+    layout.start = range.start
+    layout.end = range.end
+    let table: [u8] = font.data[range.start..range.end]
+    let is_large = has_version(table, 2)
+    layout.scripts = list_in_header(table, 4, 14, is_large)
+    layout.features = list_in_header(table, 6, 18, is_large)
+    layout.other_features = features_at_defaults(table)
+    if part_in_header(table, 8, 22, is_large) is .Some(list) {
+        // A list that is far away has longer offsets to its lookups too.
+        let offsets = list_of_size(table, list.at, 2, if list.is_far { 4 } else { 2 })
+        read_lookups(mut layout, table, offsets, tag == b"GSUB", mut work)
+    }
+    layout
+}
+
+/// The place of a list that the header names if the table has its count, or 0.
+priv fn list_in_header(table: [u8], at: u64, far_at: u64, is_large: bool) -> u64 {
+    let .Some(list) = part_in_header(table, at, far_at, is_large) else { return 0 }
+    if list.at + 2 > table.len() { 0 } else { list.at }
+}
+
+/// The bytes of the table, of which `layout` was read.
+@inline
+priv fn layout_bytes(font: Font, layout: view LayoutTable) -> [u8] from { font } {
+    font.data[layout.start..layout.end]
+}
+
+priv fn tag_number(tag: [u8]) -> u32 { std.bytes.load_u32_be(tag, 0) }
+
+/// How long a part is in a list of tags or numbers with an offset each.
+priv const KEYED_LEN: u64 = 6
+
+/// The part that starts with `key`, of the `count` parts at `at`, which are
+/// sorted by their keys. A key has `key_len` bytes: 4 for a tag, 2 for a number.
+priv fn part_with_key(table: [u8], at: u64, count: u64, key: u32, key_len: u64) -> Option<u64> {
+    if count == 0 { return .None }
+    let low = at
+    let size = count
+    while size > 1 {
+        let half = size / 2
+        let middle = low + KEYED_LEN * half
+        if key_at(table, middle, key_len) <= key { low = middle }
+        size -= half
+    }
+    if key_at(table, low, key_len) == key { .Some(low) } else { .None }
+}
+
+@inline
+priv fn key_at(table: [u8], at: u64, key_len: u64) -> u32 {
+    if key_len == 4 { return std.bytes.load_u32_be(table, at) }
+    std.bytes.load_u16_be(table, at).to_u32()
+}
+
+/// The place of the script with this tag. A table without it may have rules for
+/// all scripts, or, in older fonts, under Latin.
+priv fn script_at(table: [u8], layout: view LayoutTable, tag: Option<u32>) -> Option<u64> {
+    if layout.scripts == 0 { return .None }
+    let at = layout.scripts + 2
+    let count = std.bytes.load_u16_be(table, layout.scripts).to_u64()
+    count = whole_list(table, at, count, KEYED_LEN).to_u64()
+    let for_all = tag_number(b"DFLT")
+    let names: [u32; 4] = [tag ?? for_all, for_all, tag_number(b"dflt"), tag_number(b"latn")]
+    for name in names {
+        if part_with_key(table, at, count, name, 4) is .Some(part) {
+            return place_at(table, layout.scripts, part + 4)
+        }
+    }
+    .None
+}
+
+/// The place of what a script says of texts whose language is not known.
+priv fn language_at(table: [u8], script: u64) -> Option<u64> {
+    if script + 4 > table.len() { return .None }
+    let count = std.bytes.load_u16_be(table, script + 2).to_u64()
+    count = whole_list(table, script + 4, count, KEYED_LEN).to_u64()
+    // Some fonts have a language with the name of the default.
+    let part = part_with_key(table, script + 4, count, tag_number(b"dflt"), 4)
+    let at = place_at(table, script, if part is .Some(part) { part + 4 } else { script })?
+    if at + 6 > table.len() { .None } else { .Some(at) }
+}
+
+/// A list of numbers in a table.
+@derive(Copy, Eq, Show, Default)
+priv struct NumberList {
+    at: u64 = 0
+    count: u64 = 0
+    /// How many bytes each number has.
+    size: u64 = 2
+}
+
+/// The list whose count is at `at`, with its numbers right after it.
+@inline
+priv fn number_list(table: [u8], at: u64) -> NumberList { list_of_size(table, at, 2, 2) }
+
+/// Does the same for a count of `count_size` bytes and numbers of `size` bytes.
+@inline
+priv fn list_of_size(table: [u8], at: u64, count_size: u64, size: u64) -> NumberList {
+    let start = at + count_size
+    if start > table.len() { return NumberList { at: start, size } }
+    let count = number_of_size(table, at, count_size).to_u64()
+    NumberList { at: start, count: whole_list(table, start, count, size).to_u64(), size }
+}
+
+/// A number of a list, which must have one with this index.
+@inline
+priv fn number_in_list(table: [u8], list: NumberList, index: u64) -> u32 {
+    number_of_size(table, list.at + list.size * index, list.size)
+}
+
+/// The features of a language, by their numbers.
+priv fn features_of_language(table: [u8], language: u64) -> NumberList {
+    number_list(table, language + 4)
+}
+
+priv fn feature_count(table: [u8], layout: view LayoutTable) -> u64 {
+    if layout.features == 0 { return 0 }
+    let count = std.bytes.load_u16_be(table, layout.features).to_u64()
+    whole_list(table, layout.features + 2, count, KEYED_LEN).to_u64()
+}
+
+/// The tag of a feature, which must be one of those in the list.
+@inline
+priv fn feature_tag(table: [u8], layout: view LayoutTable, feature: u64) -> u32 {
+    std.bytes.load_u32_be(table, layout.features + 2 + KEYED_LEN * feature)
+}
+
+/// The place of a feature in the usual list.
+priv fn usual_feature_at(table: [u8], layout: view LayoutTable, feature: u64) -> Option<u64> {
+    if feature >= feature_count(table, layout) { return .None }
+    let at = place_at(table, layout.features, layout.features + 2 + KEYED_LEN * feature + 4)?
+    if at + 4 > table.len() { .None } else { .Some(at) }
+}
+
+/// The feature that a language always needs, or `None`.
+priv fn required_feature(table: [u8], layout: view LayoutTable, language: u64) -> Option<u64> {
+    let feature = number_at(table, language + 2)?
+    // 0xffff stands for none, and is past the end of every list.
+    let _ = usual_feature_at(table, layout, feature)?
+    .Some(feature)
+}
+
+/// The lookups of a feature, by their numbers.
+priv fn lookups_of_feature(table: [u8], layout: view LayoutTable, feature: u64) -> NumberList {
+    let at = other_feature_at(table, layout, feature)
+    if at is .None { at = usual_feature_at(table, layout, feature) }
+    if at is .Some(at) { number_list(table, at + 2) } else { NumberList.default() }
+}
+
+/// The place of the feature that takes the place of this one in a font whose
+/// axes are all at their defaults.
+priv fn other_feature_at(table: [u8], layout: view LayoutTable, feature: u64) -> Option<u64> {
+    let list = layout.other_features
+    if list == 0 { return .None }
+    let count = std.bytes.load_u16_be(table, list + 4).to_u64()
+    count = whole_list(table, list + 6, count, KEYED_LEN).to_u64()
+    let part = part_with_key(table, list + 6, count, feature.to_u32(), 2)?
+    let offset = std.bytes.load_u32_be(table, part + 2).to_u64()
+    if offset == 0 || list + offset + 4 > table.len() { .None } else { .Some(list + offset) }
+}
+
+/// Where the features are listed that a font with axes has instead of the usual
+/// ones while all axes are at their defaults. 0 if there are none.
+priv fn features_at_defaults(table: [u8]) -> u64 {
+    if table.len() < 14 || !has_version(table, 1) { return 0 }
+    let list = std.bytes.load_u32_be(table, 10).to_u64()
+    if list == 0 || list + 8 > table.len() || std.bytes.load_u16_be(table, list) != 1 { return 0 }
+    let count = std.bytes.load_u32_be(table, list + 4).to_u64()
+    if list + 8 + 8 * count > table.len() { return 0 }
+    for i in 0..count {
+        let conditions = std.bytes.load_u32_be(table, list + 8 + 8 * i).to_u64()
+        if conditions != 0 && !do_all_hold(table, list + conditions) { continue }
+        let offset = std.bytes.load_u32_be(table, list + 12 + 8 * i).to_u64()
+        return if offset == 0 || list + offset + 6 > table.len() { 0 } else { list + offset }
+    }
+    0
+}
+
+/// Whether all conditions of the set at `at` hold at the defaults.
+priv fn do_all_hold(table: [u8], at: u64) -> bool {
+    let .Some(count) = number_at(table, at) else { return false }
+    if at + 2 + 4 * count > table.len() { return false }
+    let steps: u64 = 0x1_0000
+    for i in 0..count {
+        let offset = std.bytes.load_u32_be(table, at + 2 + 4 * i).to_u64()
+        if !(holds_at_defaults(table, at, offset, 64, mut steps) ?? false) { return false }
+    }
+    true
+}
+
+/// Whether the condition at `offset` from `from` holds at the defaults, or
+/// `None` if it cannot be read. Without an offset it always holds. Conditions
+/// can be made of others: `depth` and `steps` limit how far this is followed.
+priv fn holds_at_defaults(table: [u8], from: u64, offset: u64, depth: u64, mut steps: u64) -> Option<bool> {
+    if offset == 0 { return .Some(true) }
+    let at = from + offset
+    let format = number_at(table, at)?
+    let len: u64 = match format { 1 | 2 => 8, 3 | 4 => 3, 5 => 5, _ => return .Some(false) }
+    if at + len > table.len() || depth == 0 || steps == 0 { return .None }
+    steps -= 1
+    match format {
+        // The value of an axis is between two others.
+        1 => {
+            let is_past_low = std.bytes.load_i16_be(table, at + 4) <= 0
+            .Some(is_past_low && std.bytes.load_i16_be(table, at + 6) >= 0)
+        }
+        // A number that changes with the axes is above 0.
+        2 => .Some(std.bytes.load_i16_be(table, at + 2) > 0)
+        5 => {
+            let other = std.bytes.load_u24_be(table, at + 2).to_u64()
+            .Some(!holds_at_defaults(table, at, other, depth - 1, mut steps)?)
+        }
+        // All of some conditions hold, or any of them.
+        _ => {
+            let is_any = format == 4
+            let count = table[at + 2].to_u64()
+            if at + 3 + 3 * count > table.len() { return .None }
+            for i in 0..count {
+                let other = std.bytes.load_u24_be(table, at + 3 + 3 * i).to_u64()
+                let is_met = holds_at_defaults(table, at, other, depth - 1, mut steps)?
+                if is_met == is_any { return .Some(is_any) }
+            }
+            .Some(!is_any)
+        }
+    }
+}
