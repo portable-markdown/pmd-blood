@@ -1,0 +1,301 @@
+/// A tidy tree is one that the writer can write.
+namespace pmd.compile
+
+test "every sample is written as it is read" {
+    provide { std.sys.SystemFs } {
+        let names: [str; 5] = ["minimal", "article", "report", "invoice", "form"]
+        for name in names {
+            let blocks = pmd.parse(pmd.testing.read_text("spec/samples/$name.pmd")?)?.body
+            let bare = bare_blocks(blocks)
+            assert blocks_read(write_body(blocks)?)? == bare
+            // The samples are tidy already.
+            assert bare_blocks(tidy(blocks)) == bare
+        }
+    }
+}
+
+test "HTML is tidied into text" {
+    let blocks: Vec<pmd.Block> = [
+        tree_paragraph([tree_text("a "), .Html("<b c=\"d\">"), tree_text("e"), .Html("</b>")]),
+        tree_block(.Html("<div>\n  f\n</div>")),
+        tree_block(.Html("<!-- g\n\nh -->")),
+    ]
+    // Tidied, it is the text it is, which is written with backslashes.
+    let tidied = tidy(blocks)
+    assert write_body(tidied)?
+        == "a \\<b c=\"d\">e\\</b>\n\n\\<div>\nf\n\\</div>\n\n\\<!-- g\nh -->"
+    assert tidied.all({ block => !(block.kind is .Html(_)) })
+}
+
+test "tidying makes a tree that can be written" {
+    let a = tree_text("a")
+    let cases: Vec<(Vec<pmd.Inline>, str)> = [
+        // A space at the end of emphasis is outside it.
+        ([.Emph([tree_text("a ")]), tree_text("b")], "*a* b"),
+        // Emphasis inside emphasis is emphasis, and two that touch are one.
+        ([.Emph([tree_text("a "), .Emph([tree_text("b")])]), .Emph([tree_text("c")])], "*a bc*"),
+        ([.Strong([.Emph([a.clone()])])], "***a***"),
+        // Strong text that touches both ends of emphasis stays inside it.
+        (
+            [
+                .Emph([
+                    .Strong([a.clone()]),
+                    tree_text("b "),
+                    .Strong([tree_text("c")]),
+                    tree_text("d"),
+                    .Strong([tree_text("e")]),
+                ]),
+            ],
+            "_**a**b **c**d**e**_",
+        ),
+        // Underscores where asterisks would not do, in a line that has both.
+        (
+            [
+                .Emph([a.clone(), .Strong([tree_text("b")])]),
+                tree_text(" "),
+                .Emph([.Strong([tree_text("c")]), tree_text("d"), .Strong([tree_text("e")])]),
+            ],
+            "_a**b**_ _**c**d**e**_",
+        ),
+        // Two code spans that touch are one.
+        ([.Code("a"), .Code("b")], "`ab`"),
+        // No space starts or ends a line, and no line break ends a paragraph.
+        ([tree_text(" a "), .SoftBreak, tree_text(" b "), .HardBreak], "a\nb"),
+        // A link with no target is its text.
+        ([tree_link(" ", "", [a.clone()]), tree_text(" b")], "a b"),
+        ([tree_link("https://x.test/a b", "", [a.clone()])], "[a](https://x.test/a%20b)"),
+    ]
+    for case in cases {
+        assert write_body(tidy([tree_paragraph(case.0.clone())]))? == case.1
+    }
+    // A link in a link is the text it holds.
+    let inner: pmd.Inline = .Emph([tree_link("x:1", "", [tree_text("b")])])
+    let outer = tree_link("x:2", "", [tree_text("a "), inner, tree_text(" c")])
+    assert write_body(tidy([tree_paragraph([outer])]))? == "[a *b* c](x:2)"
+    // Nothing is left of a paragraph of spaces.
+    assert tidy([tree_paragraph([tree_text("  "), .SoftBreak])]).is_empty()
+    // Two lists that follow each other stay two, each with a mark of its own.
+    let numbered: Vec<pmd.Block> = [
+        tree_list(.Some(1), [[tree_word("a")]]),
+        tree_list(.Some(1), [[tree_word("b")]]),
+        tree_list(.Some(4), [[tree_word("c")]]),
+    ]
+    assert tidy(numbered.clone()) == numbered
+    assert write_body(numbered)? == "1. a\n\n1) b\n\n4. c"
+    let bulleted: Vec<pmd.Block> = [
+        tree_list(.None, [[tree_word("a")]]),
+        tree_list(.None, [[tree_word("b")]]),
+        tree_list(.None, [[tree_word("c")]]),
+    ]
+    assert tidy(bulleted.clone()) == bulleted
+    assert write_body(bulleted)? == "- a\n\n* b\n\n- c"
+}
+
+/// A source of numbers that is the same on every run.
+@derive(Copy)
+priv struct TreeDice { state: u64 }
+
+priv fn TreeDice.roll(mut dice: TreeDice, sides: u64) -> u64 {
+    dice.state ^= dice.state << 13
+    dice.state ^= dice.state >> 7
+    dice.state ^= dice.state << 17
+    dice.state % sides
+}
+
+/// The pieces that mean something to the parser.
+priv const TREE_PIECES: [str; 52] = [
+    "a", "b", "word", " ", " ", " ", "*", "**", "`", "```", "[", "]", "(", ")", "!", ":",
+    "::", ":::", "note", "{", "}", "{#a}", "|", "\\", "#", "# ", "> ", "- ", "+ ", "1. ",
+    "12.", "-", "---", "%PMD:", "<", "^", "_", "~~", "~", "é", "\u{a0}", "\t", "=", "\"",
+    ".", "&", "&amp;", "&#", "1;", ";", "[ ]", "[x]",
+]
+
+/// Text made of the pieces that mean something to the parser.
+priv fn TreeDice.text(mut dice: TreeDice) -> str {
+    let out = ""
+    for _ in 0..1 + dice.roll(6) { out.push(TREE_PIECES[dice.roll(TREE_PIECES.len())]) }
+    out
+}
+
+/// A title, for one link or image in three.
+priv fn TreeDice.title(mut dice: TreeDice) -> str { if dice.roll(3) == 0 { dice.text() } else { "" } }
+
+priv fn TreeDice.attrs(mut dice: TreeDice) -> pmd.Attrs {
+    let attrs = pmd.Attrs {}
+    if dice.roll(3) == 0 { attrs.id = .Some("id-${dice.roll(1000)}") }
+    if dice.roll(4) == 0 { attrs.classes.push("wide") }
+    if dice.roll(4) == 0 { attrs.pairs.push(pmd.Pair { key: "key", value: dice.text() }) }
+    attrs
+}
+
+/// Inlines, nested at most `depth` deep.
+priv fn TreeDice.inlines(mut dice: TreeDice, depth: u64) -> Vec<pmd.Inline> {
+    let out: Vec<pmd.Inline> = []
+    for _ in 0..dice.roll(5) {
+        let kind = dice.roll(if depth == 0 { 4 } else { 13 })
+        if kind <= 1 {
+            out.push(.Text(dice.text()))
+        } else if kind == 2 {
+            out.push(.Code(dice.text()))
+        } else if kind == 3 {
+            out.push(.SoftBreak)
+        } else if kind == 4 {
+            out.push(.HardBreak)
+        } else if kind <= 8 {
+            let content = dice.inlines(depth - 1)
+            out.push(if dice.roll(2) == 0 { .Emph(content) } else { .Strong(content) })
+        } else if kind <= 10 {
+            out.push(.Strike(dice.inlines(depth - 1)))
+        } else if kind == 11 {
+            let target = "https://x.test/${dice.text()}"
+            let title = dice.title()
+            out.push(pmd.Inline.Link { target, title, content: dice.inlines(depth - 1) })
+        } else {
+            let title = dice.title()
+            out.push(pmd.Inline.Image { target: "asset:logo", title, alt: dice.text() })
+        }
+    }
+    out
+}
+
+priv fn TreeDice.blocks(mut dice: TreeDice, depth: u64) -> Vec<pmd.Block> {
+    let out: Vec<pmd.Block> = []
+    for _ in 0..1 + dice.roll(4) { out.push(tree_block(dice.kind(depth))) }
+    out
+}
+
+priv fn TreeDice.kind(mut dice: TreeDice, depth: u64) -> pmd.BlockKind {
+    let kind = dice.roll(if depth == 0 { 5 } else { 9 })
+    if kind <= 1 { return .Paragraph(dice.inlines(3)) }
+    if kind == 2 {
+        let level = 1 + dice.roll(6)
+        let attrs = dice.attrs()
+        return pmd.BlockKind.Heading { level: level.to_u8(), attrs, content: dice.inlines(2) }
+    }
+    if kind == 3 {
+        let infos: [str; 4] = ["", "rust", "a b", r"a\+b &amp; c\\"]
+        let info = infos[dice.roll(4)].clone()
+        let lines: Vec<str> = []
+        for _ in 0..dice.roll(4) { lines.push(dice.text()) }
+        return pmd.BlockKind.Code { info, text: std.text.join(lines, "\n"), open: false }
+    }
+    if kind == 4 {
+        let columns = 1 + dice.roll(3)
+        let head = dice.row(columns)
+        let rows: Vec<pmd.TableRow> = []
+        for _ in 0..dice.roll(3) { rows.push(dice.row(columns)) }
+        return pmd.BlockKind.Table { align: Vec.filled(columns, .None), head: [head], rows, bare: false }
+    }
+    if kind == 5 { return .Quote(dice.blocks(depth - 1)) }
+    if kind <= 7 {
+        let starts: [Option<u64>; 3] = [.None, .Some(1), .Some(7)]
+        let start = starts[dice.roll(3)]
+        let items: Vec<Vec<pmd.Block>> = []
+        for _ in 0..1 + dice.roll(3) { items.push(dice.blocks(depth - 1)) }
+        // One list in three has boxes: an entry for each item, unless none
+        // of them has one.
+        let ticked: Vec<Option<bool>> = []
+        if dice.roll(3) == 0 {
+            let states: [Option<bool>; 3] = [.None, .Some(false), .Some(true)]
+            for _ in 0..items.len() { ticked.push(states[dice.roll(3)]) }
+        }
+        if ticked.all({ box => box.is_none() }) { ticked.clear() }
+        return pmd.BlockKind.List { start, items, ticked }
+    }
+    let name = if dice.roll(2) == 0 { "note" } else { "figure" }
+    let attrs = dice.attrs()
+    pmd.BlockKind.Directive { name, attrs, children: dice.blocks(depth - 1) }
+}
+
+priv fn TreeDice.row(mut dice: TreeDice, columns: u64) -> pmd.TableRow {
+    let cells: Vec<pmd.Cell> = []
+    for _ in 0..columns { cells.push(tree_cell(dice.inlines(2))) }
+    tree_row(cells)
+}
+
+/// Whether the tree holds what the text of a body cannot say: in a table
+/// cell, a code span with a backslash and then a pipe. The pipe is written
+/// with a backslash of its own, and the ones before it are read in pairs.
+priv fn beyond_words(blocks: [pmd.Block]) -> bool {
+    blocks.any({ block =>
+        match block.kind {
+            .Table { head, rows, .. } => {
+                head.any({ row => row.cells.any({ cell => any_inline(cell.content, is_piped) }) })
+                    || rows.any({ row => row.cells.any({ cell => any_inline(cell.content, is_piped) }) })
+            }
+            .Quote(children) | .Directive { children, .. } => beyond_words(children)
+            .List { items, .. } => items.any({ item => beyond_words(item) })
+            _ => false
+        }
+    })
+}
+
+/// Whether a list among the blocks has an item with a box.
+priv fn has_box(blocks: [pmd.Block]) -> bool {
+    blocks.any({ block =>
+        match block.kind {
+            .List { items, ticked, .. } => {
+                ticked.any({ box => box.is_some() }) || items.any({ item => has_box(item) })
+            }
+            .Quote(children) | .Directive { children, .. } => has_box(children)
+            _ => false
+        }
+    })
+}
+
+/// Whether a line is that of an item whose text starts as a box does and is
+/// none.
+priv fn has_brackets(line: str) -> bool {
+    let start = line.skip_bytes(0, { c => c == '>' || c == ' ' })
+    let text = line.skip_bytes(start, std.text.is_ascii_digit)
+    text = line.skip_bytes(text, { c => c == '-' || c == '*' || c == '+' || c == '.' || c == ')' || c == ' ' })
+    text > start && (std.text.matches_at(line, text, r"\[ ]") || std.text.matches_at(line, text, r"\[x]"))
+}
+
+test "any tidy tree is written as it is read" {
+    let dice = TreeDice { state: 0x9e37_79b9_7f4a_7c15 }
+    let written: u64 = 0
+    let nested: u64 = 0
+    let beside: u64 = 0
+    let struck: u64 = 0
+    // The bodies with a list item that has a box, and those with an item
+    // whose text starts as a box does and is none.
+    let boxed: u64 = 0
+    let bracketed: u64 = 0
+    for _ in 0..4000 {
+        let blocks = tidy(dice.blocks(2))
+        if beyond_words(blocks) {
+            assert (try write_body(blocks)).is_err()
+            continue
+        }
+        match (try write_body(blocks)) {
+            .Ok(text) => {
+                assert blocks_read(text)? == bare_blocks(blocks)
+                written += 1
+                if has_box(blocks) { boxed += 1 }
+                if text.split_views("\n").any({ line => has_brackets(line) }) { bracketed += 1 }
+            }
+            .Err(refused) => {
+                if refused.reason.starts_with("emphasis is nested") {
+                    // Stretches of different emphasis that touch each other
+                    // and a word: asterisks pair in another way, and
+                    // underscores open and close nothing beside a word.
+                    nested += 1
+                } else if refused.reason.starts_with("emphasis starts or ends") {
+                    // Emphasis that starts or ends with punctuation and
+                    // touches a word there. The made-up text is mostly
+                    // punctuation, so this is far more common here than in
+                    // a document.
+                    beside += 1
+                } else {
+                    // The same of struck text and its tildes.
+                    assert refused.reason.starts_with("struck text starts or ends")
+                    struck += 1
+                }
+            }
+        }
+    }
+    assert written > 2900
+    assert nested < 10 && beside < 700 && struck < 350
+    assert boxed > 500 && bracketed > 0
+}

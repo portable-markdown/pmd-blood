@@ -1,0 +1,512 @@
+/// Makes a tree one that a body can hold.
+///
+/// A tree built by hand, or from another format, can say things that the
+/// text of a body cannot: emphasis that starts with a space, two code spans
+/// with nothing between them, a line break in a heading.
+/// [[pmd.compile.tidy]] gives the nearest tree that the text can say.
+namespace pmd.compile
+
+/// The greatest number that starts an item of an ordered list.
+priv const LAST_NUMBER: u64 = 999_999_999
+
+/// The blocks, as the text of a body can say them:
+///
+/// - **Emphasis:** emphasis inside emphasis of its own kind is that
+///   emphasis, two stretches of one kind that touch are one stretch, and a
+///   space or a line break at either end of a stretch is outside it.
+///   Where neither asterisks nor underscores can say that one kind is
+///   inside the other, as they cannot between two words, each part is a
+///   stretch of its own: emphasis that holds `a` and strong `b` is `a`
+///   in emphasis, next to `b` in both kinds.
+/// - **Lines:** no space stands at the start or the end of a line, and a
+///   heading or a cell is on one line: a line break in it is a space.
+/// - **Code:** a code span is on one line, and two that touch are one.
+/// - **Links:** a link inside a link is the text that it holds, and the outer
+///   one is the link.
+/// - **HTML:** HTML is the text it is: a tag in a line is text, and a block
+///   of HTML is a paragraph of its lines.
+/// - **Tables:** every row has as many cells as the table has columns.
+/// - **Nothing:** what holds nothing is left out: a paragraph, a list, a
+///   code span, a stretch of emphasis, and a link or an image with no
+///   target, which leaves its text.
+pub fn tidy(move blocks: Vec<pmd.Block>) -> Vec<pmd.Block> {
+    let out: Vec<pmd.Block> = Vec.with_capacity(blocks.len())
+    for block in move blocks {
+        let line = block.line
+        match move tidy_kind(move block.kind) {
+            .Some(kind) => out.push(pmd.Block { line, kind })
+            .None => {}
+        }
+    }
+    out
+}
+
+/// What a block is tidied to, or nothing if it holds nothing.
+priv fn tidy_kind(move kind: pmd.BlockKind) -> Option<pmd.BlockKind> {
+    match move kind {
+        .Heading { level, attrs, content } => .Some(pmd.BlockKind.Heading {
+            level: std.num.max(1, std.num.min(level, 6))
+            attrs
+            content: tidy_inlines(content, true)
+        })
+        .Paragraph(content) => tidy_paragraph(content)
+        .Code { info, text, .. } => {
+            let info = info.replace("\n", " ").replace("\r", " ")
+            .Some(pmd.BlockKind.Code { info: trimmed(info).to_owned(), text: text.replace("\r", ""), open: false })
+        }
+        .Html(text) => {
+            let content: Vec<pmd.Inline> = []
+            for line in text.split_views("\n") {
+                if trimmed(line).is_empty() { continue }
+                if !content.is_empty() { content.push(.SoftBreak) }
+                content.push(.Text(line.to_owned()))
+            }
+            tidy_paragraph(content)
+        }
+        .Quote(children) => .Some(.Quote(tidy(children)))
+        .List { start, items, ticked } => {
+            if items.is_empty() { return .None }
+            let tidied: Vec<Vec<pmd.Block>> = Vec.with_capacity(items.len())
+            for item in move items { tidied.push(tidy(item)) }
+            // As the parser gives them: an entry for each item of a list
+            // that has a box, and none for a list with no box.
+            if ticked.any({ box => box.is_some() }) {
+                ticked.truncate(tidied.len())
+                while ticked.len() < tidied.len() { ticked.push(.None) }
+            } else {
+                ticked.clear()
+            }
+            if start is .Some(first) {
+                let before = tidied.len() - 1
+                let room = if before < LAST_NUMBER { LAST_NUMBER - before } else { 0 }
+                start = .Some(std.num.min(first, room))
+            }
+            .Some(pmd.BlockKind.List { start, items: tidied, ticked })
+        }
+        .Table { align, head, rows, bare } => {
+            if head.is_empty() { return .None }
+            let columns = align.len()
+            .Some(pmd.BlockKind.Table { align, head: tidy_rows(head, columns), rows: tidy_rows(rows, columns), bare })
+        }
+        .Rule => .Some(.Rule)
+        .Directive { name, attrs, children } => {
+            .Some(pmd.BlockKind.Directive { name, attrs, children: tidy(children) })
+        }
+    }
+}
+
+priv fn tidy_paragraph(move inlines: Vec<pmd.Inline>) -> Option<pmd.BlockKind> {
+    let content = tidy_inlines(inlines, false)
+    if content.is_empty() { .None } else { .Some(.Paragraph(content)) }
+}
+
+priv fn tidy_rows(move rows: Vec<pmd.TableRow>, columns: u64) -> Vec<pmd.TableRow> {
+    let out: Vec<pmd.TableRow> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let cells: Vec<pmd.Cell> = Vec.with_capacity(columns)
+        for cell in move row.cells {
+            if cells.len() == columns { break }
+            let plain = cell.plain
+            let join = cell.join
+            // A cell is on one line, as a heading is.
+            cells.push(pmd.Cell { content: tidy_inlines(move cell.content, true), plain, join })
+        }
+        for _ in cells.len()..columns { cells.push(pmd.Cell { content: [], plain: true, join: .None }) }
+        out.push(pmd.TableRow { cells, ..row })
+    }
+    out
+}
+
+/// The inlines of a paragraph, or those of a heading or of a cell, which
+/// are on one line.
+priv fn tidy_inlines(move content: Vec<pmd.Inline>, one_line: bool) -> Vec<pmd.Inline> {
+    let settled = settled(content, one_line)
+    if !has_nested(settled) || is_written(settled) { return settled }
+    // Only the stretches that are not read back on their own, if that is
+    // enough, and all of them if it is not.
+    let some: Vec<pmd.Inline> = []
+    for at in 0..settled.len() {
+        if has_nested(settled[at..at + 1]) && !is_written(settled[at..at + 1]) {
+            for inline in move apart(settled[at..at + 1].to_vec()) { join_inline(mut some, inline) }
+        } else {
+            join_inline(mut some, settled[at].clone())
+        }
+    }
+    if is_written(some) { return some }
+    let all = apart(settled.clone())
+    if is_written(all) { all } else { settled }
+}
+
+/// Adds an inline, as [[pmd.compile.push_inline]] does but for emphasis: two
+/// stretches that touch stay two.
+priv fn join_inline(mut out: Vec<pmd.Inline>, move inline: pmd.Inline) {
+    if inline is .Text(_) { push_inline(mut out, inline) } else { out.push(inline) }
+}
+
+/// Whether the inlines hold emphasis inside emphasis.
+priv fn has_nested(content: [pmd.Inline]) -> bool { any_inline(content, is_nested) }
+
+/// Whether a paragraph of the inlines is read back as it is written.
+priv fn is_written(content: [pmd.Inline]) -> bool {
+    (try write_body([pmd.Block { line: 0, kind: .Paragraph(content.to_vec()) }])) is .Ok(_)
+}
+
+/// Inlines that are in the same emphasis.
+priv struct Stretch { within: Within, held: Vec<pmd.Inline> }
+
+/// The inlines with no emphasis inside emphasis: what was inside both kinds
+/// is strong text in emphasis of its own, next to what was inside one.
+priv fn apart(move content: Vec<pmd.Inline>) -> Vec<pmd.Inline> {
+    let found: Vec<Stretch> = []
+    add_stretches(content, Within {}, mut found)
+    let out: Vec<pmd.Inline> = []
+    for stretch in move found {
+        let within = stretch.within
+        let wrapped: Vec<pmd.Inline> = []
+        if within.emph {
+            wrap(mut wrapped, move stretch.held, if within.strong { .Both } else { .Emph })
+        } else if within.strong {
+            wrap(mut wrapped, move stretch.held, .Strong)
+        } else {
+            wrapped = move stretch.held
+        }
+        for inline in move wrapped { join_inline(mut out, inline) }
+    }
+    out
+}
+
+/// Adds what the inlines hold to the stretches, each with the emphasis it is
+/// in.
+priv fn add_stretches(move inlines: Vec<pmd.Inline>, within: Within, mut out: Vec<Stretch>) {
+    for inline in move inlines {
+        let own = within
+        let kept: pmd.Inline = match move inline {
+            .Emph(content) => {
+                add_stretches(content, Within { emph: true, ..within }, mut out)
+                continue
+            }
+            .Strong(content) => {
+                add_stretches(content, Within { strong: true, ..within }, mut out)
+                continue
+            }
+            .Strike(content) => .Strike(apart(content))
+            .Link { target, title, content } => pmd.Inline.Link { target, title, content: apart(content) }
+            .Directive { name, attrs, content } => pmd.Inline.Directive { name, attrs, content: apart(content) }
+            // A line break is in no emphasis.
+            .SoftBreak => {
+                own = Within {}
+                .SoftBreak
+            }
+            .HardBreak => {
+                own = Within {}
+                .HardBreak
+            }
+            other => other
+        }
+        if out.is_empty() || out[out.len() - 1].within != own { out.push(Stretch { within: own, held: [] }) }
+        push_inline(mut out[out.len() - 1].held, kept)
+    }
+}
+
+priv fn settled(move content: Vec<pmd.Inline>, one_line: bool) -> Vec<pmd.Inline> {
+    let start = true
+    let end = true
+    let trimmed = trim_lines(settle(content, one_line, Within {}), false, mut start)
+    let settled = settle(trim_lines(trimmed, true, mut end), one_line, Within {})
+    // A line break before the first line or after the last one breaks nothing.
+    let kept = settled.len()
+    while kept > 0 && is_break(settled[kept - 1]) { kept -= 1 }
+    settled.truncate(kept)
+    let lead: u64 = 0
+    while lead < settled.len() && is_break(settled[lead]) { lead += 1 }
+    settled.drop_front(lead)
+    settled
+}
+
+priv fn is_break(inline: pmd.Inline) -> bool { inline is .SoftBreak | .HardBreak }
+
+/// The kinds of emphasis that the inlines being settled are inside.
+@derive(Copy, Eq)
+priv struct Within {
+    emph: bool = false
+    strong: bool = false
+    strike: bool = false
+    link: bool = false
+}
+
+/// The inlines with nothing empty, nothing that touches another of its
+/// kind, and no space at the ends of a stretch of emphasis.
+priv fn settle(move inlines: Vec<pmd.Inline>, one_line: bool, within: Within) -> Vec<pmd.Inline> {
+    let out: Vec<pmd.Inline> = Vec.with_capacity(inlines.len())
+    for inline in move inlines {
+        match move inline {
+            .Text(text) | .Html(text) => push_inline(mut out, .Text(on_one_line(text)))
+            .Code(text) => push_inline(mut out, .Code(on_one_line(text)))
+            .SoftBreak => push_inline(mut out, if one_line { .Text(" ") } else { .SoftBreak })
+            .HardBreak => push_inline(mut out, if one_line { .Text(" ") } else { .HardBreak })
+            .Emph(content) => {
+                let held = settle(content, one_line, Within { emph: true, ..within })
+                if within.emph { push_inlines(mut out, held) } else { wrap(mut out, held, .Emph) }
+            }
+            .Strong(content) => {
+                let held = settle(content, one_line, Within { strong: true, ..within })
+                if within.strong { push_inlines(mut out, held) } else { wrap(mut out, held, .Strong) }
+            }
+            .Strike(content) => {
+                let held = settle(content, one_line, Within { strike: true, ..within })
+                if within.strike { push_inlines(mut out, held) } else { wrap(mut out, held, .Strike) }
+            }
+            .Link { target, title, content } => {
+                let held = settle(content, one_line, Within { link: true, ..within })
+                let target = without_white(target)
+                if target.is_empty() || within.link {
+                    push_inlines(mut out, held)
+                } else {
+                    push_inline(mut out, pmd.Inline.Link { target, title, content: held })
+                }
+            }
+            .Image { target, title, alt } => {
+                let alt = on_one_line(alt)
+                let target = without_white(target)
+                push_inline(mut out, if target.is_empty() { .Text(alt) } else { pmd.Inline.Image { target, title, alt } })
+            }
+            .Directive { name, attrs, content } => {
+                push_inline(mut out, pmd.Inline.Directive { name, attrs, content: settle(content, one_line, within) })
+            }
+        }
+    }
+    out
+}
+
+/// Text with each line end as a space.
+priv fn on_one_line(text: str) -> str { text.replace("\r", "").replace("\n", " ") }
+
+/// A target with no white space in it.
+priv fn without_white(target: str) -> str {
+    let kept = trimmed(target)
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    let b: [u8] = kept
+    while at < b.len() {
+        let next = at + std.text.scalar_len(b[at])
+        if is_white(std.text.scalar_at(kept, at)) {
+            out.push(kept[from..at])
+            if b[at] == ' ' { out.push("%20") }
+            from = next
+        }
+        at = next
+    }
+    out.push(kept[from..])
+    out
+}
+
+/// A text without the white space at its start and at its end.
+priv fn trimmed(text: str) -> view str {
+    let start = white_start(text)
+    text[start..std.num.max(start, white_end(text))]
+}
+
+/// Where the white space that a text starts with ends.
+priv fn white_start(text: str) -> u64 {
+    let at: u64 = 0
+    while char_at(text, at) is .Some(ch) && is_white(ch) { at += std.text.scalar_len(text.byte(at)) }
+    at
+}
+
+/// Where the white space that a text ends with starts.
+priv fn white_end(text: str) -> u64 {
+    let at = text.len()
+    while char_before(text, at) is .Some(ch) && is_white(ch) { at = std.text.char_start_before(text, at) }
+    at
+}
+
+/// A kind of emphasis, or struck text. `Both` is strong text in emphasis.
+@derive(Copy, Eq)
+priv enum StretchKind { Emph, Strong, Strike, Both }
+
+/// Adds a stretch of emphasis, with the spaces and line breaks at its ends
+/// outside it.
+priv fn wrap(mut out: Vec<pmd.Inline>, move content: Vec<pmd.Inline>, kind: StretchKind) {
+    // The inlines before this one are outside, and so may be the start of
+    // this one.
+    let first: u64 = 0
+    while first < content.len() {
+        let kept = ""
+        if content[first] is .Text(text) {
+            let start = white_start(text)
+            if start == 0 { break }
+            push_inline(mut out, .Text(text[..start].clone()))
+            kept = text[start..].clone()
+        } else if is_break(content[first]) {
+            push_inline(mut out, content[first].clone())
+        } else {
+            break
+        }
+        if !kept.is_empty() {
+            content[first] = .Text(kept)
+            break
+        }
+        first += 1
+    }
+    // What follows the last one that is inside, from the last to the first.
+    let after: Vec<pmd.Inline> = []
+    let end = content.len()
+    while end > first {
+        let kept = ""
+        if content[end - 1] is .Text(text) {
+            let stop = white_end(text)
+            if stop == text.len() { break }
+            after.push(.Text(text[stop..].clone()))
+            kept = text[..stop].clone()
+        } else if is_break(content[end - 1]) {
+            after.push(content[end - 1].clone())
+        } else {
+            break
+        }
+        if !kept.is_empty() {
+            content[end - 1] = .Text(kept)
+            break
+        }
+        end -= 1
+    }
+    content.truncate(end)
+    content.drop_front(first)
+    if !content.is_empty() {
+        push_inline(mut out, match kind {
+            .Emph => .Emph(content)
+            // Three asterisks on each side are read as strong text inside
+            // emphasis, so that is how the two together are written.
+            .Strong => if content.len() == 1 && content[0] is .Emph(_) {
+                .Emph([.Strong(stretch_content(content.try_pop() ?? .SoftBreak))])
+            } else {
+                .Strong(content)
+            }
+            .Strike => .Strike(content)
+            .Both => .Emph([.Strong(content)])
+        })
+    }
+    after.reverse()
+    push_inlines(mut out, after)
+}
+
+/// What a stretch of emphasis or of struck text holds.
+priv fn stretch_content(move inline: pmd.Inline) -> Vec<pmd.Inline> {
+    match move inline {
+        .Emph(content) | .Strong(content) | .Strike(content) => content
+        _ => []
+    }
+}
+
+priv fn push_inlines(mut out: Vec<pmd.Inline>, move inlines: Vec<pmd.Inline>) {
+    for inline in move inlines { push_inline(mut out, inline) }
+}
+
+/// Adds an inline, as part of the one before it if the two are of a kind
+/// that cannot touch.
+priv fn push_inline(mut out: Vec<pmd.Inline>, move inline: pmd.Inline) {
+    if inline is .Text(text) | .Code(text) && text.is_empty() { return }
+    if out.is_empty() || !is_one_with(out[out.len() - 1], inline) {
+        out.push(inline)
+        return
+    }
+    let last = out.len() - 1
+    let held = std.mem.replace(mut out[last], .SoftBreak)
+    out[last] = made_one(held, inline)
+}
+
+/// Whether two inlines are of a kind that cannot touch.
+priv fn is_one_with(held: pmd.Inline, next: pmd.Inline) -> bool {
+    match held {
+        .Text(_) => next is .Text(_)
+        .Code(_) => next is .Code(_)
+        .Emph(_) => next is .Emph(_)
+        .Strong(_) => next is .Strong(_)
+        .Strike(_) => next is .Strike(_)
+        .SoftBreak | .HardBreak => is_break(next)
+        _ => false
+    }
+}
+
+/// Two inlines of a kind that cannot touch, as one.
+priv fn made_one(move held: pmd.Inline, move next: pmd.Inline) -> pmd.Inline {
+    match move held {
+        .Text(text) => {
+            if next is .Text(more) { text.push(more) }
+            .Text(text)
+        }
+        .Code(text) => {
+            if next is .Code(more) { text.push(more) }
+            .Code(text)
+        }
+        .Emph(content) => {
+            push_inlines(mut content, stretch_content(next))
+            .Emph(content)
+        }
+        .Strong(content) => {
+            push_inlines(mut content, stretch_content(next))
+            .Strong(content)
+        }
+        .Strike(content) => {
+            push_inlines(mut content, stretch_content(next))
+            .Strike(content)
+        }
+        // Of two line breaks, the hard one is kept.
+        .SoftBreak => next
+        other => other
+    }
+}
+
+/// Drops the spaces and the tabs that start a line, or with `ends` those
+/// that end one. Any other white space, as the space of `&nbsp;`, is a
+/// character of the text. `edge` says whether the inlines begin at the start
+/// of a line, and is left saying whether what follows them does. The ends of
+/// the lines are looked for from the last inline to the first.
+priv fn trim_lines(move inlines: Vec<pmd.Inline>, ends: bool, mut edge: bool) -> Vec<pmd.Inline> {
+    let out: Vec<pmd.Inline> = Vec.with_capacity(inlines.len())
+    if ends { inlines.reverse() }
+    for inline in move inlines {
+        let trimmed: pmd.Inline = match move inline {
+            .Text(text) => {
+                if edge {
+                    let from = if ends { 0 } else { text.skip_bytes(0, is_blank) }
+                    let to = if ends { text.rskip_bytes(text.len(), is_blank) } else { text.len() }
+                    text = text[from..to].clone()
+                }
+                if !text.is_empty() { edge = false }
+                .Text(text)
+            }
+            .SoftBreak => {
+                edge = true
+                .SoftBreak
+            }
+            .HardBreak => {
+                edge = true
+                .HardBreak
+            }
+            .Emph(content) => .Emph(trim_lines(content, ends, mut edge))
+            .Strong(content) => .Strong(trim_lines(content, ends, mut edge))
+            .Strike(content) => .Strike(trim_lines(content, ends, mut edge))
+            // The line starts and ends with its brackets.
+            .Link { target, title, content } => {
+                edge = false
+                let content = trim_lines(content, ends, mut edge)
+                edge = false
+                pmd.Inline.Link { target, title, content }
+            }
+            .Directive { name, attrs, content } => {
+                edge = false
+                let content = trim_lines(content, ends, mut edge)
+                edge = false
+                pmd.Inline.Directive { name, attrs, content }
+            }
+            other => {
+                edge = false
+                other
+            }
+        }
+        out.push(trimmed)
+    }
+    if ends { out.reverse() }
+    out
+}
