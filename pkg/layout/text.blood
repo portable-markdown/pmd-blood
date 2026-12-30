@@ -1,0 +1,315 @@
+/// Text layout: sections 6.1 to 6.8 of `LAYOUT.md`, for left-to-right text.
+namespace pmd.layout
+
+priv const SOFT_HYPHEN: str = "\u{ad}"
+/// Stands for an inline box in the prepared text, as section 6.3 says.
+priv const OBJECT: str = "\u{fffc}"
+/// The features that join letters, or change them after others.
+priv const LIGATURES: [[u8; 4]; 3] = [b"liga", b"clig", b"calt"]
+
+/// How far something reaches above the baseline and below it.
+@derive(Copy, Eq, Show)
+priv struct Extent { above: i64, below: i64 }
+
+/// A background behind text on a line: its colour, and how far it reaches
+/// above the baseline and below it.
+@derive(Copy, Eq, Show)
+priv struct Highlight { color: pmd.Rgb, above: i64, below: i64 }
+
+/// A link, and how far its text reaches above the baseline and below it.
+priv struct TextLink { target: str, above: i64, below: i64 }
+
+/// A stretch of text inside one element.
+priv struct TextSpan {
+    style: pmd.style.Style
+    /// The font features the text is shaped with, in the order they apply:
+    /// section 6.4.
+    features: Vec<pmd.Feature>
+    /// The faces that match the style, in order of preference.
+    candidates: Vec<u64>
+    /// The background of the inline element the text is in, if it has one.
+    highlight: Option<Highlight>
+    /// The link the text is in, if it is in one: its place among the links
+    /// of the block.
+    link: Option<u64>
+    /// The language that an inline element around the text states.
+    lang: Option<str>
+}
+
+/// An inline box that is never broken, with the room it takes on its line:
+/// an image or a form field.
+priv struct Placed {
+    width: i64
+    /// How far the box reaches above the baseline, and below it.
+    above: i64
+    below: i64
+    paint: Paint
+}
+
+/// What an inline box shows.
+priv enum Paint {
+    /// The image with this index, stretched over the box.
+    Image(u64)
+    /// Items placed from the box's left end on the baseline.
+    Items(Vec<Item>)
+}
+
+/// Where the text of a block goes on in another span.
+@derive(Copy, Eq, Show)
+priv struct SpanChange { at: u64, span: u64 }
+
+/// An inline box and the offset of its placeholder.
+priv struct InlineObject { at: u64, placed: Placed }
+
+/// The id of an inline element, and the offset where the element starts.
+priv struct InlineAnchor { at: u64, id: str }
+
+/// A part of a block's text.
+@derive(Copy, Eq, Show)
+priv struct TextRange { start: u64, end: u64 }
+
+/// A passage of the block's text that a comment is about.
+@derive(Copy)
+priv struct TextMark {
+    text: TextRange
+    /// The index of the comment.
+    comment: u64
+    /// The background of the passage, if it has one.
+    color: Option<pmd.Rgb>
+    extent: Extent
+}
+
+/// The prepared text of one block. Offsets are in bytes of `text`, and the
+/// things that have one are in its order.
+priv struct Para {
+    text: str
+    spans: Vec<TextSpan>
+    changes: Vec<SpanChange>
+    objects: Vec<InlineObject>
+    anchors: Vec<InlineAnchor>
+    /// Text that layout made, such as the label of a page reference. A
+    /// comment's quote never matches inside it.
+    generated: Vec<TextRange>
+    marks: Vec<TextMark>
+    links: Vec<TextLink>
+}
+
+/// Builds a [[pmd.layout.Para]], applying the space rules of section 6.1.
+priv struct ParaBuilder {
+    para: Para
+    /// The text so far. The paragraph takes it at the end.
+    text: std.text.Builder
+    preformatted: bool
+    /// The background that the next spans take.
+    highlight: Option<Highlight>
+    /// The link that the next spans are in.
+    link: Option<u64>
+    /// The language that an inline element gives the next spans.
+    lang: Option<str>
+}
+
+/// The primary face of a style: the first face of its `font-family` that
+/// the document has.
+priv fn primary_face(style: pmd.style.Style, fonts: Fonts) -> u64 fails { Problem } {
+    let candidates = face_candidates(fonts, style)
+    if candidates.is_empty() { fail no_face(style) }
+    candidates[0]
+}
+
+/// How far the text of an inline element with this style reaches above the
+/// baseline and below it. Section 6.8: the ascent and the descent of the
+/// element's primary face.
+priv fn text_extent(style: pmd.style.Style, fonts: Fonts) -> Extent fails { Problem } {
+    let primary = primary_face(style, fonts)?
+    let units_per_em = fonts.faces[primary].units_per_em
+    Extent {
+        above: font_length(fonts.faces[primary].ascent, style.font_size, units_per_em)
+        below: font_length(fonts.faces[primary].descent, style.font_size, units_per_em)
+    }
+}
+
+/// The background an inline element with this style paints behind its text.
+priv fn text_highlight(style: pmd.style.Style, fonts: Fonts) -> Option<Highlight> fails { Problem } {
+    let .Some(color) = style.background else { return .None }
+    let extent = text_extent(style, fonts)?
+    .Some(Highlight { color, above: extent.above, below: extent.below })
+}
+
+/// A length in font units as a length on the page.
+priv fn font_length(font_units: i64, size: i64, units_per_em: i64) -> i64 {
+    pmd.style.mul_div_round(font_units, size, units_per_em)
+}
+
+priv fn new_para(preformatted: bool) -> ParaBuilder {
+    let para = Para {
+        text: "", spans: [], changes: [], objects: [], anchors: [], generated: [], marks: [], links: []
+    }
+    ParaBuilder { para, text: std.text.Builder.new(), preformatted, highlight: .None, link: .None, lang: .None }
+}
+
+/// Adds a span and gives its place among the spans. `code` is set for text
+/// of `pre` and `code`, where ligatures are off unless the style asks for them.
+priv fn add_span(mut builder: ParaBuilder, style: pmd.style.Style, code: bool, fonts: Fonts) -> u64 {
+    let features: Vec<pmd.Feature> = []
+    if code {
+        for tag in LIGATURES { features.push(pmd.Feature { tag, value: 0 }) }
+    }
+    features.append_copy(style.features)
+    builder.para.spans.push(TextSpan {
+        style: style.clone()
+        features
+        candidates: face_candidates(fonts, style)
+        highlight: builder.highlight
+        link: builder.link
+        lang: builder.lang.clone()
+    })
+    builder.para.spans.len() - 1
+}
+
+/// Sets the background of the spans made from now on, and returns the one
+/// it replaces.
+priv fn set_highlight(mut builder: ParaBuilder, highlight: Option<Highlight>) -> Option<Highlight> {
+    std.mem.replace(mut builder.highlight, highlight)
+}
+
+/// Starts a link: the spans made from now on are in it. Returns what
+/// `end_link` takes when the link ends.
+priv fn start_link(mut builder: ParaBuilder, move link: TextLink) -> Option<u64> {
+    builder.para.links.push(link)
+    std.mem.replace(mut builder.link, .Some(builder.para.links.len() - 1))
+}
+
+priv fn end_link(mut builder: ParaBuilder, outer: Option<u64>) { builder.link = outer }
+
+/// Sets the language that an inline element gives the spans made from now
+/// on, and returns the one it replaces.
+priv fn set_lang(mut builder: ParaBuilder, move lang: Option<str>) -> Option<str> {
+    std.mem.replace(mut builder.lang, lang)
+}
+
+/// Adds text of the body.
+priv fn add_text(mut builder: ParaBuilder, span: u64, text: str) {
+    if builder.preformatted {
+        append_text(mut builder, span, text)
+        return
+    }
+    // Runs of spaces collapse, and none survive at the start of a line.
+    let b: [u8] = text
+    let after_space = builder.text.is_empty() || ends_with_space(builder.text)
+    let from: u64 = 0
+    for at in 0..b.len() {
+        if b[at] != ' ' && b[at] != '\t' && b[at] != '\n' {
+            after_space = false
+            continue
+        }
+        if !after_space && b[at] == ' ' {
+            after_space = true
+            continue
+        }
+        append_text(mut builder, span, text[from..at])
+        if !after_space { append_text(mut builder, span, " ") }
+        after_space = true
+        from = at + 1
+    }
+    append_text(mut builder, span, text[from..])
+}
+
+/// Whether the last character is a space or the end of a line.
+priv fn ends_with_space(text: std.text.Builder) -> bool {
+    let last = text.byte(text.len() - 1)
+    last == ' ' || last == '\n'
+}
+
+priv fn add_hard_break(mut builder: ParaBuilder, span: u64) {
+    let len = builder.text.len()
+    if len > 0 && builder.text.byte(len - 1) == ' ' { builder.text.truncate(len - 1) }
+    append_text(mut builder, span, "\n")
+}
+
+/// Adds an inline box.
+priv fn add_object(mut builder: ParaBuilder, span: u64, move placed: Placed) {
+    builder.para.objects.push(InlineObject { at: builder.text.len(), placed })
+    append_text(mut builder, span, OBJECT)
+}
+
+/// Adds text that layout made and the body does not have.
+priv fn add_generated(mut builder: ParaBuilder, span: u64, text: str) {
+    let start = builder.text.len()
+    add_text(mut builder, span, text)
+    builder.para.generated.push(TextRange { start, end: builder.text.len() })
+}
+
+/// Marks the place where an inline element with an id starts.
+priv fn add_anchor(mut builder: ParaBuilder, id: str) {
+    builder.para.anchors.push(InlineAnchor { at: builder.text.len(), id: id[..].clone() })
+}
+
+priv fn append_text(mut builder: ParaBuilder, span: u64, text: str) {
+    if text.is_empty() { return }
+    let count = builder.para.changes.len()
+    if count == 0 || builder.para.changes[count - 1].span != span {
+        builder.para.changes.push(SpanChange { at: builder.text.len(), span })
+    }
+    builder.text.push_str(text)
+}
+
+priv fn finish_para(move builder: ParaBuilder) -> Para {
+    let text = builder.text
+    if !builder.preformatted {
+        let len = text.len()
+        while len > 0 && text.byte(len - 1) == ' ' { len -= 1 }
+        text.truncate(len)
+    }
+    let para = builder.para
+    para.changes.retain({ change => change.at < text.len() })
+    para.text = text.finish()
+    para
+}
+
+/// Marks all of the text for a comment.
+priv fn mark_all(mut para: Para, comment: u64, color: Option<pmd.Rgb>, extent: Extent) {
+    para.marks.push(TextMark { text: TextRange { start: 0, end: para.text.len() }, comment, color, extent })
+}
+
+/// Marks the first place where the text has `quote`, for a comment, and says
+/// whether there is one. `color` and `extent` are the look of the mark.
+priv fn mark_quote(mut para: Para, quote: str, comment: u64, color: Option<pmd.Rgb>, extent: Extent) -> bool {
+    if quote.is_empty() { return false }
+    let from: u64 = 0
+    let made: u64 = 0
+    while para.text.find_sub_in(from, para.text.len(), quote) is .Some(start) {
+        let end = start + quote.len()
+        while made < para.generated.len() && para.generated[made].end <= start { made += 1 }
+        if made == para.generated.len() || para.generated[made].start >= end {
+            para.marks.push(TextMark { text: TextRange { start, end }, comment, color, extent })
+            return true
+        }
+        from = start + std.text.decode_char(para.text, start).len
+    }
+    false
+}
+
+/// The place in `changes` of the span that is in force at `offset`.
+priv fn change_at(para: Para, offset: u64) -> u64 {
+    let after = para.changes.view_of().partition_point({ change => change.at <= offset })
+    if after == 0 { 0 } else { after - 1 }
+}
+
+/// Where a span of `changes` ends.
+priv fn change_end(para: Para, change: u64) -> u64 {
+    if change + 1 < para.changes.len() { para.changes[change + 1].at } else { para.text.len() }
+}
+
+priv fn span_at(para: Para, offset: u64) -> u64 { para.changes[change_at(para, offset)].span }
+
+/// The place in `objects` of the inline box with its placeholder at `offset`.
+priv fn object_at(para: Para, offset: u64) -> Option<u64> {
+    let at = para.objects.view_of().partition_point({ object => object.at < offset })
+    if at < para.objects.len() && para.objects[at].at == offset { .Some(at) } else { .None }
+}
+
+/// Whether an inline box is in a part of the text.
+priv fn has_object(para: Para, range: TextRange) -> bool {
+    let at = para.objects.view_of().partition_point({ object => object.at < range.start })
+    at < para.objects.len() && para.objects[at].at < range.end
+}

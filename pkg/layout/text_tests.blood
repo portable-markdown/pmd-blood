@@ -1,0 +1,64 @@
+namespace pmd.layout
+
+test "runs of spaces collapse and none starts or ends a line" {
+    let builder = new_para(false)
+    add_text(mut builder, 0, " \n a\t \n b ")
+    add_text(mut builder, 0, "\tc  ")
+    add_hard_break(mut builder, 0)
+    add_text(mut builder, 0, "\n d\u{a0} e ")
+    add_text(mut builder, 0, " \t")
+    assert finish_para(builder).text == "a b c\nd\u{a0} e"
+
+    let builder = new_para(true)
+    add_text(mut builder, 0, "  a\t b \n")
+    add_text(mut builder, 0, "\n c  ")
+    assert finish_para(builder).text == "  a\t b \n\n c  "
+}
+
+test "text may be added in parts" {
+    for text in ["a b", "  a \t\n\nb  c\n", "\n\n", "é  à\tü ", ""] {
+        let whole = new_para(false)
+        add_text(mut whole, 0, text)
+        let parts = new_para(false)
+        for ch in std.text.chars(text) { add_text(mut parts, 0, std.text.from_scalar(ch)) }
+        assert finish_para(whole).text == finish_para(parts).text
+    }
+}
+
+test "a span starts at its first character that is kept" {
+    let builder = new_para(false)
+    add_text(mut builder, 0, "a ")
+    // The space before the word is dropped, and the word starts the span.
+    add_text(mut builder, 1, " b")
+    add_text(mut builder, 2, " ")
+    add_text(mut builder, 1, " ")
+    let para = finish_para(builder)
+    assert para.text == "a b"
+    // The spaces at the end are gone, and so are their spans.
+    assert para.changes == [SpanChange { at: 0, span: 0 }, SpanChange { at: 2, span: 1 }]
+    assert span_at(para, 1) == 0
+    assert span_at(para, 2) == 1
+}
+
+/// Marks a quote, and gives the part of the text that is marked.
+priv fn quoted_range(mut para: Para, quote: str) -> Option<TextRange> {
+    if !mark_quote(mut para, quote, 0, .None, Extent { above: 0, below: 0 }) { return .None }
+    .Some(para.marks[para.marks.len() - 1].text)
+}
+
+test "a quote is found in the body and not in text that layout made" {
+    let builder = new_para(false)
+    add_text(mut builder, 0, "page ")
+    add_generated(mut builder, 0, "7")
+    add_generated(mut builder, 0, "")
+    add_text(mut builder, 0, " of 7 or 77")
+    let para = finish_para(builder)
+    assert para.text == "page 7 of 7 or 77"
+    assert quoted_range(mut para, "7") == .Some(TextRange { start: 10, end: 11 })
+    assert quoted_range(mut para, "77") == .Some(TextRange { start: 15, end: 17 })
+    assert quoted_range(mut para, " of ") == .Some(TextRange { start: 6, end: 10 })
+    assert quoted_range(mut para, "page 7") == .None
+    assert quoted_range(mut para, "7 of") == .None
+    assert quoted_range(mut para, "page 8") == .None
+    assert quoted_range(mut para, "") == .None
+}

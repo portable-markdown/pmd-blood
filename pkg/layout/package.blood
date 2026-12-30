@@ -7,5 +7,9 @@ Package {
         Dep { name: "pmd.shape" }
         Dep { name: "pmd.style" }
     ]
+    test_deps: [
+        Dep { name: "pmd.testing" }
+    ]
     caps: []
+    test_caps: [.Fs]
 }
