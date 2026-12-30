@@ -1,0 +1,1079 @@
+/// Writes a body as text.
+///
+/// The body of a PMD file has one reading, so its text can be checked
+/// against what it was written from. [[pmd.compile.write_body]] does so: it
+/// gives back text only if the parser reads that text as the blocks it was
+/// given.
+namespace pmd.compile
+
+/// A block that no text of a body is read back as.
+@derive(Eq, Show)
+pub struct Unwritable {
+    /// The `line` of the block, as it was given.
+    pub line: u64
+    pub reason: str
+}
+
+/// The text of a body that holds `blocks`: what goes between `%PMD:body`
+/// and the next marker, with no line break after its last line.
+///
+/// The `line` of a block and the `plain` of a cell are not read, and are not
+/// compared. [[pmd.compile.tidy]] makes a tree one that can be written.
+pub fn write_body(blocks: [pmd.Block]) -> str fails { Unwritable } {
+    let texts: Vec<str> = Vec.with_capacity(blocks.len())
+    let marks = list_marks(blocks, .None)
+    for index in 0..blocks.len() {
+        let line = blocks[index].line
+        let lines: Vec<str> = []
+        write_block(blocks[index], false, marks[index], mut lines)
+        let text = std.text.join(lines, "\n")
+        if (try read_as(text, blocks[index..index + 1])) is .Err(misread) {
+            fail Unwritable { line, reason: why_unwritable(blocks[index..index + 1], misread.invalid) }
+        }
+        // Two blocks can be read as one, as two lists with one mark are.
+        if index > 0 && !reads_as("${texts[index - 1]}\n\n$text", blocks[index - 1..index + 1]) {
+            fail Unwritable { line, reason: "this block and the one before it would be read as one block" }
+        }
+        texts.push(text)
+    }
+    let out = std.text.join(texts, "\n\n")
+    if !blocks.is_empty() && !reads_as(out, blocks) {
+        fail Unwritable { line: blocks[0].line, reason: "the blocks are not read back as they are written" }
+    }
+    out
+}
+
+/// Whether `text`, as the body of a file, is read as `blocks`.
+priv fn reads_as(text: str, blocks: [pmd.Block]) -> bool { (try read_as(text, blocks)) is .Ok(_) }
+
+/// A text that is not read as the blocks it was written from.
+priv struct Misread {
+    /// What the parser says if the text is not valid.
+    invalid: Option<pmd.Error>
+}
+
+/// Reads `text` as the body of a file. It fails if that gives other blocks
+/// than `blocks`, and with what the parser says if the text is not valid.
+priv fn read_as(text: str, blocks: [pmd.Block]) fails { Misread } {
+    let read = pmd.parse("%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n$text\n%PMD:end\n") catch {
+        e => fail Misread { invalid: .Some(e) }
+    }
+    if bare_blocks(read.body) != bare_blocks(blocks) { fail Misread { invalid: .None } }
+}
+
+/// The blocks without what the text does not say: the line of each block,
+/// whether a cell is written as the text it holds, whether a code block has
+/// its closing line, how many cells a row is written with, and whether a
+/// row has a pipe at its start and at its end.
+pub fn bare_blocks(blocks: [pmd.Block]) -> Vec<pmd.Block> {
+    [pmd.Block { line: 0, kind: bare_kind(block.kind) } for block in blocks]
+}
+
+priv fn bare_kind(kind: pmd.BlockKind) -> pmd.BlockKind {
+    match kind {
+        .Quote(children) => .Quote(bare_blocks(children))
+        .List { start, items, ticked } => {
+            pmd.BlockKind.List { start, items: [bare_blocks(item) for item in items], ticked: ticked.clone() }
+        }
+        .Table { align, head, rows, .. } => pmd.BlockKind.Table {
+            align: align.clone()
+            head: [bare_row(row) for row in head]
+            rows: [bare_row(row) for row in rows]
+            bare: false
+        }
+        .Directive { name, attrs, children } => {
+            pmd.BlockKind.Directive { name: name.clone(), attrs: attrs.clone(), children: bare_blocks(children) }
+        }
+        .Code { info, text, .. } => pmd.BlockKind.Code { info: info.clone(), text: text.clone(), open: false }
+        _ => kind.clone()
+    }
+}
+
+priv fn bare_row(row: pmd.TableRow) -> pmd.TableRow {
+    pmd.TableRow {
+        line: 0
+        attrs: row.attrs.clone()
+        cells: [pmd.Cell { content: cell.content.clone(), plain: false, join: cell.join } for cell in row.cells]
+        written: .None
+        bare: false
+    }
+}
+
+/// The causes that are known for a block that is not read back.
+@derive(Copy, Default)
+priv struct Causes {
+    pipe: bool = false
+    nest: bool = false
+    beside: bool = false
+    struck: bool = false
+}
+
+/// Why a block was not read back: one of the causes that are known, or
+/// what the parser said of its text. `one` holds the block.
+priv fn why_unwritable(one: [pmd.Block], invalid: Option<pmd.Error>) -> str {
+    let causes = Causes {}
+    find_causes(one, mut causes)
+    if causes.pipe { return r"a code span in a table cell holds `\|`, which a cell reads as a pipe alone" }
+    if causes.beside {
+        return "emphasis starts or ends with punctuation and touches a word there, where asterisks open and close nothing"
+    }
+    if causes.struck {
+        return "struck text starts or ends with punctuation and touches a word there, where tildes open and close nothing"
+    }
+    if causes.nest { return "emphasis is nested in a way that neither asterisks nor underscores can say" }
+    if invalid is .Some(e) { return "its text would not be valid PMD: ${e.message} [${e.code}]" }
+    "the block holds something that PMD 0.1 has no way to write"
+}
+
+/// Looks for the causes in each run of inlines of the blocks.
+priv fn find_causes(blocks: [pmd.Block], mut causes: Causes) {
+    for block in blocks {
+        match block.kind {
+            .Heading { content, .. } | .Paragraph(content) => find_run_causes(content, false, mut causes)
+            .Table { head, rows, .. } => {
+                for row in head {
+                    for cell in row.cells { find_run_causes(cell.content, true, mut causes) }
+                }
+                for row in rows {
+                    for cell in row.cells { find_run_causes(cell.content, true, mut causes) }
+                }
+            }
+            .Quote(children) | .Directive { children, .. } => find_causes(children, mut causes)
+            .List { items, .. } => {
+                for item in items { find_causes(item, mut causes) }
+            }
+            .Code { .. } | .Rule | .Html(_) => {}
+        }
+    }
+}
+
+/// `cell` is whether the run is in a table cell.
+priv fn find_run_causes(inlines: [pmd.Inline], cell: bool, mut causes: Causes) {
+    if cell && any_inline(inlines, is_piped) { causes.pipe = true }
+    if any_inline(inlines, is_nested) { causes.nest = true }
+    if is_stuck(inlines, .None, .None, .None, false) { causes.beside = true }
+    if is_stuck(inlines, .None, .None, .None, true) { causes.struck = true }
+}
+
+/// Whether `found` is true of one of the inlines or of one inside them.
+priv fn any_inline(inlines: [pmd.Inline], found: pmd.Inline -> bool) -> bool {
+    for inline in inlines {
+        if found(inline) { return true }
+        match inline {
+            .Emph(content) | .Strong(content) | .Strike(content) | .Link { content, .. } | .Directive { content, .. } => {
+                if any_inline(content, found) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// In a cell, a pipe in a code span has a backslash of its own, and the
+/// backslashes before that one are read in pairs.
+priv fn is_piped(inline: pmd.Inline) -> bool {
+    if inline is .Code(text) { text.replace(r"\\", "").contains(r"\|") } else { false }
+}
+
+priv fn is_emphasis(inline: pmd.Inline) -> bool { inline is .Emph(_) | .Strong(_) }
+
+priv fn is_nested(inline: pmd.Inline) -> bool {
+    if inline is .Emph(content) | .Strong(content) { any_inline(content, is_emphasis) } else { false }
+}
+
+/// Asterisks open nothing between a word and punctuation, and close nothing
+/// between punctuation and a word, and neither do tildes. A link, a code
+/// span and the like start and end with punctuation.
+///
+/// `inside` is the mark of what holds the inlines, which the first and the
+/// last of them touch: an asterisk, a tilde, or neither. `tildes` says which
+/// is looked for: struck text, or emphasis.
+priv fn is_stuck(
+    inlines: [pmd.Inline], before: Option<u32>, after: Option<u32>, inside: Option<u32>, tildes: bool,
+) -> bool {
+    for at in 0..inlines.len() {
+        let inline = inlines[at]
+        let struck = inline is .Strike(_)
+        // What holds the inlines has a mark of another kind there.
+        let other = inside is .Some(mark) && (mark == '~') != struck
+        let left = if at > 0 {
+            written_edge(inlines[at - 1], true, struck)
+        } else {
+            if other { inside } else { before }
+        }
+        let right = if at + 1 < inlines.len() {
+            written_edge(inlines[at + 1], false, struck)
+        } else {
+            if other { inside } else { after }
+        }
+        match inline {
+            .Emph(content) | .Strong(content) | .Strike(content) => {
+                let mark: u32 = if struck { '~' } else { '*' }
+                if struck == tildes
+                    && (!pmd.flanking('*', left, written_edge(inline, false, struck)).opens
+                        || !pmd.flanking('*', written_edge(inline, true, struck), right).closes) {
+                    return true
+                }
+                if is_stuck(content, left, right, .Some(mark), tildes) { return true }
+            }
+            .Link { content, .. } | .Directive { content, .. } => {
+                if is_stuck(content, .Some('['), .Some(']'), .None, tildes) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The character that an inline starts with as it is written, or the one
+/// that it ends with, beside a mark of emphasis or beside one of struck
+/// text. A mark of its own kind is part of the run, and what it holds is
+/// beside it. Any other mark will do as a mark.
+priv fn written_edge(inline: pmd.Inline, last: bool, tildes: bool) -> Option<u32> {
+    match inline {
+        .Text(text) => if last { char_before(text, text.len()) } else { char_at(text, 0) }
+        .Emph(content) | .Strong(content) if !tildes => edge_within(content, last, tildes)
+        .Strike(content) if tildes => edge_within(content, last, tildes)
+        .SoftBreak => .Some('\n')
+        .HardBreak if last => .Some('\n')
+        _ => .Some('*')
+    }
+}
+
+priv fn edge_within(content: [pmd.Inline], last: bool, tildes: bool) -> Option<u32> {
+    if content.is_empty() { return .None }
+    written_edge(content[if last { content.len() - 1 } else { 0 }], last, tildes)
+}
+
+/// The character at a place in a text, if the text goes on there.
+priv fn char_at(text: str, at: u64) -> Option<u32> {
+    if at < text.len() { .Some(std.text.scalar_at(text, at)) } else { .None }
+}
+
+/// The character before a place in a text, if there is one.
+priv fn char_before(text: str, at: u64) -> Option<u32> {
+    if at > 0 { .Some(std.text.scalar_at(text, std.text.char_start_before(text, at))) } else { .None }
+}
+
+/// Where a run of inlines is written.
+@derive(Copy, Default)
+priv struct RunPlace {
+    /// Between the brackets of a link, an image or a directive.
+    bracketed: bool = false
+    /// In a table cell, where a pipe ends the cell.
+    cell: bool = false
+    /// In a heading, where a brace can start its attribute block.
+    heading: bool = false
+    /// The marks that emphasis is written with.
+    marks: EmphasisMarks = .Asterisks
+}
+
+/// The marks that emphasis is written with.
+@derive(Copy, Eq)
+priv enum EmphasisMarks {
+    Asterisks
+    /// Asterisks and underscores in turn: emphasis that is inside emphasis,
+    /// or that touches the emphasis before it, has the mark that the other
+    /// does not have. It says whether the first has underscores.
+    InTurn(bool)
+}
+
+/// The marks for the inlines of a paragraph, of a heading or of a cell.
+/// Asterisks, unless emphasis is inside emphasis or touches other emphasis
+/// and the text with asterisks is not read back as the inlines: then the two
+/// marks in turn, if that is read back.
+priv fn marks_for(inlines: [pmd.Inline]) -> EmphasisMarks {
+    if !emphasis_meets(inlines, false) { return .Asterisks }
+    let paragraph: Vec<pmd.Block> = [pmd.Block { line: 0, kind: .Paragraph(inlines.to_vec()) }]
+    let tried: [EmphasisMarks; 3] = [.Asterisks, .InTurn(false), .InTurn(true)]
+    for marks in tried {
+        let text = ""
+        let held: Vec<u64> = []
+        write_run(mut text, inlines, RunPlace { marks }, .Line, mut held)
+        if reads_as(std.text.join(guarded_lines(text, held), "\n"), paragraph) { return marks }
+    }
+    .Asterisks
+}
+
+/// Whether emphasis is inside emphasis, or two stretches touch.
+priv fn emphasis_meets(inlines: [pmd.Inline], within: bool) -> bool {
+    for at in 1..inlines.len() {
+        if is_emphasis(inlines[at - 1]) && is_emphasis(inlines[at]) { return true }
+    }
+    for inline in inlines {
+        match inline {
+            .Emph(content) | .Strong(content) => {
+                if within || emphasis_meets(content, true) { return true }
+            }
+            .Strike(content) | .Link { content, .. } | .Directive { content, .. } => {
+                if emphasis_meets(content, within) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// What stands at an end of a run of inlines, which says which white space
+/// cannot be written there as it is.
+@derive(Copy, Eq)
+priv enum RunEnd {
+    /// The end of a line, where a space and a tab are trimmed.
+    Line
+    /// The marks of emphasis, which open and close nothing beside white space.
+    Marks
+    /// Brackets, which keep what is between them.
+    Brackets
+}
+
+/// What the markers of a list are written with.
+@derive(Copy)
+priv struct ListMark {
+    /// The bullet, or what comes after the numbers.
+    mark: u8
+    /// Whether the content of the items is four columns in.
+    wide: bool
+}
+
+/// The mark that each block has if it is a list. A bulleted list has a
+/// hyphen, or an asterisk straight after a list with hyphens, which would
+/// otherwise go on in it. In the same way a numbered list has a full stop
+/// after its numbers, or a parenthesis. `before` is the bullet of the list
+/// item that the blocks start, if they start one: a list that comes first in
+/// the item has the other bullet, since hyphens alone on a line are a rule.
+///
+/// With the mark, whether the list is written wide, the content of its
+/// items four columns in: so it is before HTML that starts with white
+/// space, which would otherwise be far enough in to be of its last item.
+priv fn list_marks(blocks: [pmd.Block], before: Option<u8>) -> Vec<ListMark> {
+    let marks: Vec<ListMark> = Vec.with_capacity(blocks.len())
+    let last = before
+    for index in 0..blocks.len() {
+        if blocks[index].kind is .List { start, .. } {
+            let mark: u8 = if start.is_some() {
+                if last == .Some('.') { ')' } else { '.' }
+            } else {
+                if last == .Some('-') { '*' } else { '-' }
+            }
+            last = .Some(mark)
+            let wide = false
+            if index + 1 < blocks.len() && blocks[index + 1].kind is .Html(text) { wide = starts_blank(text) }
+            marks.push(ListMark { mark, wide })
+        } else {
+            last = .None
+            marks.push(ListMark { mark: '-', wide: false })
+        }
+    }
+    marks
+}
+
+/// Whether a text starts with a space or a tab.
+priv fn starts_blank(text: str) -> bool { text.starts_with(" ") || text.starts_with("\t") }
+
+/// The lines of `blocks`, with a blank line between two blocks. `joins`
+/// is set in a `table` directive, where `<` and `^` join cells. `bullet` is
+/// the bullet of the list item that the blocks are of, if they are of one.
+priv fn block_lines(blocks: [pmd.Block], joins: bool, bullet: Option<u8>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let marks = list_marks(blocks, bullet)
+    for index in 0..blocks.len() {
+        if index > 0 { lines.push("") }
+        write_block(blocks[index], joins, marks[index], mut lines)
+    }
+    lines
+}
+
+priv fn write_block(block: pmd.Block, joins: bool, mark: ListMark, mut lines: Vec<str>) {
+    match block.kind {
+        .Heading { level, attrs, content } => write_heading(level, attrs, content, mut lines)
+        .Paragraph(content) => {
+            let text = ""
+            let held: Vec<u64> = []
+            write_run(mut text, content, RunPlace { marks: marks_for(content) }, .Line, mut held)
+            // Text that starts as a definition starts would be read as
+            // one, and leave nothing in the paragraph: a label in brackets
+            // and a colon. A link starts with a bracket too, and is none.
+            let label = !content.is_empty() && content[0] is .Text(_) && text.starts_with("[") && text.contains("]:")
+            if label {
+                text = "\\$text"
+                for at in mut held { at += 1 }
+            }
+            lines.append_move(guarded_lines(text, held))
+        }
+        .Code { info, text, .. } => write_code_block(info, text, mut lines)
+        .Quote(children) => {
+            let inner = block_lines(children, false, .None)
+            if inner.is_empty() { lines.push(">") }
+            for line in inner { lines.push(if line.is_empty() { ">" } else { "> $line" }) }
+        }
+        .List { start, items, ticked } => write_list(start, items, ticked, mark, mut lines)
+        .Table { align, head, rows, .. } => {
+            for row in head { lines.push(row_line(row, joins)) }
+            let delimiters = "|"
+            for one in align {
+                delimiters.push(match one {
+                    .None => "---|"
+                    .Left => ":--|"
+                    .Center => ":-:|"
+                    .Right => "--:|"
+                })
+            }
+            // Without a column, there is nothing between the two pipes.
+            if align.is_empty() { delimiters.push("|") }
+            lines.push(delimiters)
+            for row in rows { lines.push(row_line(row, joins)) }
+        }
+        .Rule => lines.push("---")
+        // HTML is written as it is, and is read as HTML where it is HTML.
+        .Html(text) => {
+            for line in text.split_views("\n") { lines.push(line.to_owned()) }
+        }
+        .Directive { name, attrs, children } => {
+            let head = if children.is_empty() { ":: $name" } else { "::: $name" }
+            if !attrs.is_empty() {
+                head.push(" ")
+                head.push(attrs_text(attrs))
+            }
+            lines.push(head)
+            if !children.is_empty() {
+                lines.append_move(block_lines(children, name == "table", .None))
+                lines.push(":::")
+            }
+        }
+    }
+}
+
+priv fn write_heading(level: u8, attrs: pmd.Attrs, content: [pmd.Inline], mut lines: Vec<str>) {
+    let text = ""
+    let held: Vec<u64> = []
+    write_run(mut text, content, RunPlace { heading: true, marks: marks_for(content) }, .Line, mut held)
+    let gap = if attrs.is_empty() || content.is_empty() { "" } else { " " }
+    if level <= 2 && text.contains("\n") {
+        // Over more than one line, a heading is its text and a line under
+        // it, which the first two levels have.
+        text.push(gap)
+        text.push(attrs_text(attrs))
+        for line in text.split_views("\n") { lines.push(guarded(line)) }
+        lines.push(if level == 1 { "===" } else { "---" })
+    } else {
+        // A hash at the end of the text would close the heading.
+        if text.ends_with("#") { text = "${text[..text.len() - 1]}\\#" }
+        lines.push("${std.text.repeat("#", level.to_u64())} $text$gap${attrs_text(attrs)}")
+    }
+}
+
+priv fn write_code_block(info: str, text: str, mut lines: Vec<str>) {
+    // Backticks, or tildes where the info string holds a backtick, which it
+    // cannot after backticks.
+    let tildes = info.contains("`")
+    let mark: u8 = if tildes { '~' } else { '`' }
+    let source = text.split_views("\n")
+    let longest: u64 = 0
+    for line in source { longest = std.num.max(longest, closing_marks(line, mark)) }
+    let fence = std.text.repeat(if tildes { "~" } else { "`" }, std.num.max(3, longest + 1))
+    lines.push("$fence${if tildes { " " } else { "" }}${info_string(info)}")
+    if !text.is_empty() {
+        for line in source {
+            // The reader takes one backslash away from a line that starts
+            // with backslashes and then as a section marker does.
+            let b: [u8] = line
+            let after: u64 = 0
+            while after < b.len() && b[after] == '\\' { after += 1 }
+            lines.push(if std.text.matches_at(line, after, "%PMD:") { "\\$line" } else { line.to_owned() })
+        }
+    }
+    lines.push(fence)
+}
+
+/// How many marks a line of a code block has if it is one that would close
+/// the block after as many, and otherwise 0. That is a line of nothing but
+/// the mark, with up to three spaces before them. A tab before them can be
+/// as narrow as one space, where the block is in a list item.
+priv fn closing_marks(line: str, mark: u8) -> u64 {
+    let b: [u8] = line
+    let end = b.len()
+    while end > 0 && is_blank(b[end - 1]) { end -= 1 }
+    let start: u64 = 0
+    let tab = false
+    while start < end && is_blank(b[start]) {
+        if b[start] == '\t' { tab = true }
+        start += 1
+    }
+    let near = start < 4 || tab
+    if near && b[start..end].all({ c => c == mark }) { end - start } else { 0 }
+}
+
+/// Whether a byte is a space or a tab.
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn write_list(
+    start: Option<u64>, items: [Vec<pmd.Block>], ticked: [Option<bool>], with: ListMark, mut lines: Vec<str>,
+) {
+    let mark = std.text.from_scalar(with.mark.to_u32())
+    let tight = items.all({ item => is_short_item(item) })
+    for index in 0..items.len() {
+        let item: [pmd.Block] = items[index]
+        if index > 0 && !tight { lines.push("") }
+        let marker = if start is .Some(first) { "${first.saturating_add(index)}$mark " } else { "$mark " }
+        if with.wide {
+            while marker.len() < 4 { marker.push(" ") }
+        }
+        let inner: Vec<str> = []
+        if tight {
+            for at in 0..item.len() { inner.append_move(block_lines(item[at..at + 1], false, .None)) }
+        } else {
+            inner = block_lines(item, false, if start.is_none() { .Some(with.mark) } else { .None })
+        }
+        // The box of an item comes straight after its marker. The text of
+        // a paragraph goes on after it on its line, and anything else
+        // starts on the line under it: after a box, a line is text.
+        let boxed: Option<str> = .None
+        if pmd.ticked(ticked, index) is .Some(done) { boxed = .Some(if done { "[x]" } else { "[ ]" }) }
+        let under = is_written_alone(item)
+            || (boxed.is_some() && !(!item.is_empty() && item[0].kind is .Paragraph(_)))
+        if under {
+            let head = "$marker${boxed ?? ""}"
+            lines.push(head[..head.rskip_bytes(head.len(), is_blank)].clone())
+        }
+        let indent = std.text.repeat(" ", marker.len())
+        for at in 0..inner.len() {
+            let line = inner[at]
+            if at == 0 && !under {
+                if line == "---" && with.mark == '-' {
+                    // After a hyphen, hyphens would make the line a rule
+                    // and no item.
+                    lines.push("$marker***")
+                } else if boxed is .Some(box) {
+                    lines.push("$marker$box $line")
+                } else if starts_as_box(line) {
+                    // Text that starts as a box does is no box after a
+                    // backslash.
+                    lines.push("$marker\\$line")
+                } else {
+                    lines.push("$marker$line")
+                }
+            } else {
+                lines.push(if line.is_empty() { "" } else { "$indent$line" })
+            }
+        }
+    }
+}
+
+/// Whether nothing of an item is on the line of its marker: it holds
+/// nothing, or it starts with HTML that starts with white space. After the
+/// marker on its line, the white space would be the marker's.
+priv fn is_written_alone(item: [pmd.Block]) -> bool {
+    if item.is_empty() { return true }
+    if item[0].kind is .Html(text) { starts_blank(text) } else { false }
+}
+
+/// Whether a list with such items only is written with no blank lines: the
+/// item is a paragraph, or a paragraph and the list under it. A list whose
+/// first item holds nothing is not straight under a paragraph: its marker
+/// alone on a line would go on with the paragraph, and a hyphen would make
+/// the paragraph a heading.
+priv fn is_short_item(item: [pmd.Block]) -> bool {
+    if item.is_empty() { return true }
+    if item.len() > 2 || !(item[0].kind is .Paragraph(_)) { return false }
+    if item.len() == 1 { return true }
+    if item[1].kind is .List { start, items, .. } {
+        (start ?? 1) == 1 && !items.is_empty() && !is_written_alone(items[0])
+    } else {
+        false
+    }
+}
+
+/// Whether a line starts as the box of a list item does: `[ ]`, `[x]` or
+/// `[X]`, a tab counting as the space, and then a space, a tab or nothing.
+priv fn starts_as_box(line: str) -> bool {
+    let b: [u8] = line
+    b.len() >= 3 && b[0] == '[' && (is_blank(b[1]) || b[1] == 'x' || b[1] == 'X') && b[2] == ']'
+        && (b.len() == 3 || is_blank(b[3]))
+}
+
+priv fn row_line(row: pmd.TableRow, joins: bool) -> str {
+    let line = "|"
+    for cell in row.cells {
+        let text = ""
+        match cell.join {
+            .Some(.Before) => text.push("<")
+            .Some(.Above) => text.push("^")
+            .None => {
+                let held: Vec<u64> = []
+                write_run(mut text, cell.content, RunPlace { cell: true, marks: marks_for(cell.content) }, .Line, mut held)
+                // In a table directive, the bare character joins cells.
+                if joins && (text == "<" || text == "^") { text = "\\$text" }
+            }
+        }
+        line.push(" ")
+        line.push(text)
+        line.push(" |")
+    }
+    if !row.attrs.is_empty() {
+        line.push(" ")
+        line.push(attrs_text(row.attrs))
+    }
+    line
+}
+
+/// Writes a run of inlines at the end of `out`. HTML is written as it is,
+/// and `held` gets each place in `out` where a line starts inside it.
+priv fn write_run(mut out: str, inlines: [pmd.Inline], place: RunPlace, ends: RunEnd, mut held: Vec<u64>) {
+    let inside = RunPlace { bracketed: true, ..place }
+    // Whether the inline before this one is emphasis, and has underscores.
+    let before: Option<bool> = .None
+    for index in 0..inlines.len() {
+        let inline = inlines[index]
+        let touched = before
+        before = .None
+        match inline {
+            .Text(text) => {
+                let next = index + 1
+                let link = next < inlines.len() && inlines[next] is .Link { .. }
+                let start = if index > 0 { end_beside(inlines[index - 1]) } else { ends }
+                let end = if next < inlines.len() { end_beside(inlines[next]) } else { ends }
+                write_escaped(mut out, text, place, link, start, end)
+            }
+            .Strike(content) => {
+                out.push("~~")
+                write_run(mut out, content, place, .Marks, mut held)
+                out.push("~~")
+            }
+            .Emph(content) | .Strong(content) => {
+                let underscores = false
+                let marks = place.marks
+                if marks is .InTurn(first) {
+                    underscores = if touched is .Some(had) { !had } else { first }
+                    marks = .InTurn(!underscores)
+                }
+                let mark = if underscores { "_" } else { "*" }
+                if inline is .Strong(_) { mark = "$mark$mark" }
+                out.push(mark)
+                write_run(mut out, content, RunPlace { marks, ..place }, .Marks, mut held)
+                out.push(mark)
+                before = .Some(underscores)
+            }
+            .Code(text) => {
+                if place.cell { write_code_span(mut out, text.replace("|", r"\|")) } else { write_code_span(mut out, text) }
+            }
+            .Html(text) => {
+                let b: [u8] = text
+                for at in 0..b.len() {
+                    if b[at] == '\n' { held.push(out.len() + at + 1) }
+                }
+                out.push(text)
+            }
+            .Link { target, title, content } => {
+                if pointed_address(target, title, content) is .Some(address) {
+                    out.push("<")
+                    out.push(address)
+                    out.push(">")
+                    continue
+                }
+                out.push("[")
+                write_run(mut out, content, inside, .Brackets, mut held)
+                out.push("](")
+                write_destination(mut out, target, title, place)
+                out.push(")")
+            }
+            .Image { target, title, alt } => {
+                out.push("![")
+                write_escaped(mut out, alt, inside, false, .Brackets, .Brackets)
+                out.push("](")
+                write_destination(mut out, target, title, place)
+                out.push(")")
+            }
+            .Directive { name, attrs, content } => {
+                out.push(":")
+                out.push(name)
+                if !content.is_empty() {
+                    out.push("[")
+                    write_run(mut out, content, inside, .Brackets, mut held)
+                    out.push("]")
+                }
+                if attrs.is_empty() && content.is_empty() { out.push("{}") } else { out.push(attrs_text(attrs)) }
+            }
+            .SoftBreak => out.push("\n")
+            .HardBreak => out.push("\\\n")
+        }
+    }
+}
+
+/// What an inline is for the text beside it: the end of a line, if it is a
+/// line break.
+priv fn end_beside(inline: pmd.Inline) -> RunEnd {
+    if inline is .SoftBreak | .HardBreak { .Line } else { .Brackets }
+}
+
+/// Text, with a backslash before each character that would otherwise
+/// start or end something. `link` says that a link follows the text, and
+/// `start` and `end` what is before the text and after it. White space that
+/// would be lost there, or that would stop emphasis, is written by its
+/// number, and so is a line end anywhere, which as it is would end the line.
+priv fn write_escaped(mut out: str, text: str, place: RunPlace, link: bool, start: RunEnd, end: RunEnd) {
+    let b: [u8] = text
+    let len = b.len()
+    // Whether the run of underscores that the last character was in opens
+    // and closes nothing, as inside a word or between two spaces.
+    let in_word: Option<bool> = .None
+    // The text up to here is written.
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < len {
+        let ch = std.text.scalar_at(text, at)
+        let next = at + std.text.scalar_len(b[at])
+        if ch == '\n' || ch == '\r' || (at == 0 && is_lost(ch, start)) || (next == len && is_lost(ch, end)) {
+            out.push(text[from..at])
+            out.push("&#$ch;")
+            from = next
+            at = next
+            in_word = .None
+            continue
+        }
+        if ch != '_' { in_word = .None }
+        let escape = match ch {
+            '\\' | '`' | '*' | '~' => true
+            // It is text where it can neither open emphasis nor close it. At
+            // either end of the text, what is beside it is not known here.
+            '_' => {
+                if in_word.is_none() {
+                    let after = next
+                    while after < len && b[after] == '_' { after += 1 }
+                    let does = pmd.flanking('_', char_before(text, at), char_at(text, after))
+                    in_word = .Some(at > 0 && after < len && !does.opens && !does.closes)
+                }
+                !(in_word ?? false)
+            }
+            '[' => place.bracketed
+            // It ends what a bracket before it opened, and the target
+            // of a link is what comes in parentheses after it.
+            ']' => place.bracketed || (next < len && b[next] == '(')
+            '|' => place.cell
+            // It can start HTML, which a letter, a slash, an exclamation
+            // mark or a question mark follows it in. Or it can start an address: a
+            // colon or an at sign comes before the next `>`, and no space
+            // does.
+            '<' => next < len
+                && (std.text.is_ascii_alpha(b[next]) || b[next] == '/' || b[next] == '!' || b[next] == '?'
+                    || starts_address(b[next..]))
+            '{' => place.heading
+            '&' => names_a_character(b[next..])
+            // Before the bracket of a link, it makes the link an image.
+            '!' => next == len && link
+            // With a name and a bracket or a brace, it is a directive.
+            ':' => {
+                let after = next + directive_name_len(b[next..])
+                after > next && (if after < len { b[after] == '[' || b[after] == '{' } else { link })
+            }
+            _ => false
+        }
+        if escape {
+            out.push(text[from..at])
+            out.push("\\")
+            from = at
+        }
+        at = next
+    }
+    out.push(text[from..])
+}
+
+/// Whether a character is lost, or stops emphasis, beside such an end.
+priv fn is_lost(ch: u32, end: RunEnd) -> bool {
+    match end {
+        .Line => ch == ' ' || ch == '\t'
+        .Marks => is_white(ch)
+        .Brackets => false
+    }
+}
+
+/// Whether a character is white space in Unicode.
+priv fn is_white(ch: u32) -> bool { std.text.is_whitespace(std.text.Char(ch)) }
+
+/// Whether what comes after a `<` has a colon or an at sign before the next
+/// `>`, and no space, line end or `<` before that.
+priv fn starts_address(b: [u8]) -> bool {
+    let sign = false
+    for c in b {
+        match c {
+            ' ' | '\n' | '<' => return false
+            '>' => return sign
+            ':' | '@' => { sign = true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The info string of a code block, with a backslash before each backslash
+/// and each ampersand that would otherwise be read with what follows it. A
+/// space or a tab at either end, which would be trimmed, and a line end are
+/// written by their numbers.
+priv fn info_string(info: str) -> str {
+    let b: [u8] = info
+    let len = b.len()
+    let out = ""
+    let from: u64 = 0
+    for at in 0..len {
+        let c = b[at]
+        let next = at + 1
+        if c == '\n' || c == '\r' || ((at == 0 || next == len) && is_blank(c)) {
+            out.push(info[from..at])
+            out.push("&#$c;")
+            from = next
+        } else if (c == '\\' && next < len && is_ascii_punct(b[next])) || (c == '&' && names_a_character(b[next..])) {
+            out.push(info[from..at])
+            out.push("\\")
+            from = at
+        }
+    }
+    out.push(info[from..])
+    out
+}
+
+priv fn is_ascii_punct(b: u8) -> bool { b > ' ' && b < 127 && !std.text.is_ascii_alnum(b) }
+
+/// Whether `rest`, after an ampersand, goes on as the name or the number of
+/// a character does: letters and digits, with a `#` before them or without,
+/// and a semicolon. Which names are names is left to the reader.
+priv fn names_a_character(rest: [u8]) -> bool {
+    let start: u64 = if !rest.is_empty() && rest[0] == '#' { 1 } else { 0 }
+    let end = start
+    while end < rest.len() && std.text.is_ascii_alnum(rest[end]) { end += 1 }
+    end > start && end < rest.len() && rest[end] == ';'
+}
+
+/// The length of the directive name that a text starts with.
+priv fn directive_name_len(text: [u8]) -> u64 {
+    if text.is_empty() || !std.text.is_ascii_lower(text[0]) { return 0 }
+    let end: u64 = 1
+    while end < text.len()
+        && (std.text.is_ascii_lower(text[end]) || std.text.is_ascii_digit(text[end]) || text[end] == '-') {
+        end += 1
+    }
+    end
+}
+
+/// The lines of a paragraph, each of them guarded but those that start at
+/// one of the places `held`, inside HTML, where a backslash would be one
+/// more character of the HTML.
+///
+/// A line that starts with HTML would start a block of HTML, and no
+/// backslash can say otherwise. After the first line it is written four
+/// spaces in, where a line starts no block and is of the paragraph.
+priv fn guarded_lines(text: str, held: [u64]) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    // The places are in the order of the text.
+    let next_held: u64 = 0
+    for line in text.split_views("\n") {
+        while next_held < held.len() && held[next_held] < start { next_held += 1 }
+        if next_held < held.len() && held[next_held] == start {
+            lines.push(line.to_owned())
+        } else if start > 0 && starts_as_html(line) {
+            lines.push("    $line")
+        } else {
+            lines.push(guarded(line))
+        }
+        start += line.len() + 1
+    }
+    lines
+}
+
+/// Whether a line of a paragraph starts with HTML. The text of a line never
+/// starts so, with no backslash, and an address between `<` and `>` has
+/// other characters after its first letters.
+priv fn starts_as_html(line: str) -> bool {
+    let b: [u8] = line
+    if b.is_empty() || b[0] != '<' { return false }
+    if b.len() > 1 && (b[1] == '!' || b[1] == '?' || b[1] == '/') { return true }
+    let after: u64 = 1
+    while after < b.len() && (std.text.is_ascii_alnum(b[after]) || b[after] == '-') { after += 1 }
+    after > 1 && (after == b.len() || is_blank(b[after]) || b[after] == '>' || b[after] == '/')
+}
+
+/// A line of a paragraph, with a backslash where its start would otherwise
+/// be the start of another block or of a section.
+priv fn guarded(line: view str) -> str {
+    let b: [u8] = line
+    let len = b.len()
+    let hashes: u64 = 0
+    while hashes < len && b[hashes] == '#' { hashes += 1 }
+    let heading = hashes >= 1 && hashes <= 6 && (hashes == len || is_blank(b[hashes]))
+    let bullet = len > 0 && (b[0] == '+' || b[0] == '-') && (len == 1 || is_blank(b[1]))
+    if heading || bullet || is_rule_line(b) || line.starts_with(">") || line.starts_with("|") || line.starts_with("~~~")
+        || line.starts_with("::") || line.starts_with("%PMD:") {
+        return "\\$line"
+    }
+    let digits: u64 = 0
+    while digits < len && std.text.is_ascii_digit(b[digits]) { digits += 1 }
+    if digits >= 1 && digits <= 9 && digits < len && (b[digits] == '.' || b[digits] == ')')
+        && (digits + 1 == len || is_blank(b[digits + 1])) {
+        return "${line[..digits]}\\${line[digits..]}"
+    }
+    // Under a line of text with as many cells, a line of dashes, colons and
+    // pipes would make a table of the two.
+    if line.contains("|") && b.all({ c => c == '|' || c == '-' || c == ':' || is_blank(c) }) {
+        let blanks: u64 = 0
+        while is_blank(b[blanks]) { blanks += 1 }
+        return "${line[..blanks]}\\${line[blanks..]}"
+    }
+    line.to_owned()
+}
+
+/// Whether a line is three or more of one mark, with spaces between them or
+/// with none. Or whether it is all hyphens or all equals signs, which under
+/// a line of text would make a heading of it.
+priv fn is_rule_line(b: [u8]) -> bool {
+    if b.is_empty() { return false }
+    if (b[0] == '-' || b[0] == '=') && b.all({ c => c == b[0] }) { return true }
+    let mark: u8 = 0
+    let count: u64 = 0
+    for c in b {
+        if is_blank(c) { continue }
+        if count == 0 {
+            if c != '-' && c != '*' && c != '_' { return false }
+            mark = c
+        } else if c != mark {
+            return false
+        }
+        count += 1
+    }
+    count >= 3
+}
+
+/// A code span: between runs of backticks longer than any run it holds.
+priv fn write_code_span(mut out: str, text: str) {
+    let longest: u64 = 0
+    let run: u64 = 0
+    let blank = true
+    let b: [u8] = text
+    for c in b {
+        run = if c == '`' { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+        if c != ' ' { blank = false }
+    }
+    let ticks = std.text.repeat("`", longest + 1)
+    // A space on each side is dropped by the reader, if there is one on both
+    // sides and the text is not all spaces.
+    let spaced = text.starts_with(" ") && text.ends_with(" ") && !blank
+    let pad = if spaced || text.starts_with("`") || text.ends_with("`") { " " } else { "" }
+    out.push(ticks)
+    out.push(pad)
+    out.push(text)
+    out.push(pad)
+    out.push(ticks)
+}
+
+/// What is written between `<` and `>` for a link whose text is its
+/// address: the target, or an e-mail address whose target is the address
+/// after `mailto:`. It is `None` for a link with a title, and for an address
+/// with a character that is read in another way there than in a target.
+priv fn pointed_address(target: str, title: str, content: [pmd.Inline]) -> Option<view str> from { target } {
+    if content.len() != 1 || !title.is_empty() { return .None }
+    let .Text(text) = content[0] else { return .None }
+    if text == target { return if is_plain_address(target) { .Some(target) } else { .None } }
+    if !target.starts_with("mailto:") { return .None }
+    let address: view str = target["mailto:".len()..]
+    if address == text && is_mail_address(address) { .Some(address) } else { .None }
+}
+
+/// Whether a target has a scheme and then only characters that stay as they
+/// are between `<` and `>`.
+priv fn is_plain_address(target: str) -> bool {
+    let b: [u8] = target
+    let colon: u64 = 0
+    while colon < b.len() && b[colon] != ':' { colon += 1 }
+    colon >= 2 && colon <= 32 && colon < b.len() && std.text.is_ascii_alpha(b[0])
+        && b[..colon].all({ c => std.text.is_ascii_alnum(c) || c == '+' || c == '.' || c == '-' })
+        && b[colon + 1..].all({ c => c > ' ' && c < 127 && c != '<' && c != '>' && c != '\\' && c != '&' && c != '|' && c != '`' })
+}
+
+/// Whether CommonMark reads an e-mail address between `<` and `>`.
+priv fn is_mail_address(address: str) -> bool {
+    let b: [u8] = address
+    let sign: u64 = 0
+    while sign < b.len() && b[sign] != '@' { sign += 1 }
+    if sign == 0 || sign == b.len() { return false }
+    if !b[..sign].all({ c => std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '+' || c == '-' }) { return false }
+    // Each part of the host ends at a full stop or at the end.
+    let start = sign + 1
+    for at in start..b.len() + 1 {
+        if at == b.len() || b[at] == '.' {
+            if !is_host_part(b[start..at]) { return false }
+            start = at + 1
+        }
+    }
+    true
+}
+
+priv fn is_host_part(part: [u8]) -> bool {
+    part.len() >= 1 && part.len() <= 63 && std.text.is_ascii_alnum(part[0]) && std.text.is_ascii_alnum(part[part.len() - 1])
+        && part.all({ c => std.text.is_ascii_alnum(c) || c == '-' })
+}
+
+/// The target of a link or of an image and its title, with a backslash
+/// before each character that would otherwise end them or be read with what
+/// follows. A target that holds a space or a tab is written between `<` and
+/// `>`, and so is an empty one before a title, which would be read as the
+/// target. The title is between double quotes, on one line.
+priv fn write_destination(mut out: str, target: str, title: str, place: RunPlace) {
+    let b: [u8] = target
+    let angled = target.contains(" ") || target.contains("\t") || (target.is_empty() && !title.is_empty())
+    if angled { out.push("<") }
+    let from: u64 = 0
+    for at in 0..b.len() {
+        let escape = match b[at] {
+            '\\' => true
+            '(' | ')' => !angled
+            '<' => angled || at == 0
+            '>' => angled
+            '|' => place.cell
+            '&' => names_a_character(b[at + 1..])
+            _ => false
+        }
+        if escape {
+            out.push(target[from..at])
+            out.push("\\")
+            from = at
+        }
+    }
+    out.push(target[from..])
+    if angled { out.push(">") }
+    if title.is_empty() { return }
+    out.push(" \"")
+    let t: [u8] = title
+    from = 0
+    for at in 0..t.len() {
+        let escape = match t[at] {
+            '"' | '\\' | '`' => true
+            '|' => place.cell
+            '&' => names_a_character(t[at + 1..])
+            _ => false
+        }
+        if escape || t[at] == '\n' {
+            out.push(title[from..at])
+            out.push(if escape { "\\" } else { "&#10;" })
+            from = if escape { at } else { at + 1 }
+        }
+    }
+    out.push(title[from..])
+    out.push("\"")
+}
+
+/// An attribute block, or nothing if there are no attributes.
+priv fn attrs_text(attrs: pmd.Attrs) -> str {
+    let parts: Vec<str> = []
+    if attrs.id is .Some(id) { parts.push("#$id") }
+    for class in attrs.classes { parts.push(".$class") }
+    for pair in attrs.pairs {
+        let quoted = pair.value.is_empty()
+            || std.text.find_byte_from(pair.value, 0, { c => c == ' ' || c == '"' || c == '{' || c == '}' || c == '\\' }).is_some()
+        if quoted {
+            let value = pair.value.replace("\\", "\\\\").replace("\"", "\\\"")
+            parts.push("${pair.key}=\"$value\"")
+        } else {
+            parts.push("${pair.key}=${pair.value}")
+        }
+    }
+    if parts.is_empty() { "" } else { "{${std.text.join(parts, " ")}}" }
+}

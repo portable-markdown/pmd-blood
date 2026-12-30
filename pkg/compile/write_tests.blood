@@ -1,0 +1,527 @@
+/// The writer gives text that is read back as the tree it was written from.
+namespace pmd.compile
+
+/// The blocks that `text` is read as, as the body of a file.
+priv fn blocks_read(text: str) -> Vec<pmd.Block> fails { pmd.Error } {
+    let read = pmd.parse("%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n$text\n%PMD:end\n")?
+    bare_blocks(read.body)
+}
+
+priv fn tree_block(move kind: pmd.BlockKind) -> pmd.Block { pmd.Block { line: 0, kind } }
+
+priv fn tree_text(text: view str) -> pmd.Inline { .Text(text.to_owned()) }
+
+priv fn tree_paragraph(move content: Vec<pmd.Inline>) -> pmd.Block { tree_block(.Paragraph(content)) }
+
+priv fn tree_link(target: view str, title: view str, move content: Vec<pmd.Inline>) -> pmd.Inline {
+    pmd.Inline.Link { target: target.to_owned(), title: title.to_owned(), content }
+}
+
+priv fn tree_code_block(info: view str, text: view str) -> pmd.Block {
+    tree_block(pmd.BlockKind.Code { info: info.to_owned(), text: text.to_owned(), open: false })
+}
+
+/// A paragraph of nothing but `text`.
+priv fn tree_word(text: view str) -> pmd.Block { tree_paragraph([tree_text(text)]) }
+
+/// A list of which no item has a box.
+priv fn tree_list(start: Option<u64>, move items: Vec<Vec<pmd.Block>>) -> pmd.Block {
+    tree_boxes(start, [], items)
+}
+
+priv fn tree_boxes(
+    start: Option<u64>, move ticked: Vec<Option<bool>>, move items: Vec<Vec<pmd.Block>>,
+) -> pmd.Block {
+    tree_block(pmd.BlockKind.List { start, items, ticked })
+}
+
+priv fn tree_heading(level: u8, id: view str, move content: Vec<pmd.Inline>) -> pmd.Block {
+    let attrs = pmd.Attrs {}
+    if !id.is_empty() { attrs.id = .Some(id.to_owned()) }
+    tree_block(pmd.BlockKind.Heading { level, attrs, content })
+}
+
+priv fn tree_cell(move content: Vec<pmd.Inline>) -> pmd.Cell { pmd.Cell { content, plain: false, join: .None } }
+
+priv fn tree_row(move cells: Vec<pmd.Cell>) -> pmd.TableRow {
+    pmd.TableRow { line: 0, attrs: pmd.Attrs {}, cells, written: .None, bare: false }
+}
+
+/// A table of one cell.
+priv fn tree_table(move content: Vec<pmd.Inline>) -> pmd.Block {
+    let row = tree_row([tree_cell(content)])
+    tree_block(pmd.BlockKind.Table { align: [.None], head: [row], rows: [], bare: false })
+}
+
+/// What a paragraph of `content` is written as.
+priv fn paragraph_text(move content: Vec<pmd.Inline>) -> str fails { Unwritable } {
+    write_body([tree_paragraph(content)])?
+}
+
+/// Why a paragraph of `content` cannot be written.
+priv fn paragraph_refusal(move content: Vec<pmd.Inline>) -> str {
+    match (try paragraph_text(content)) {
+        .Ok(text) => "it is written: $text"
+        .Err(refused) => refused.reason.clone()
+    }
+}
+
+test "text is escaped where it would be markup" {
+    assert paragraph_text([tree_text("2 * 3 * 4")])? == r"2 \* 3 \* 4"
+    assert paragraph_text([tree_text(r"a `b` c\d")])? == r"a \`b\` c\\d"
+    // A bracket is text unless a target follows it, and so is a colon
+    // unless a name and a bracket or a brace do.
+    assert paragraph_text([tree_text("see [1] and [2](x)")])? == r"see [1] and [2\](x)"
+    assert paragraph_text([tree_text("at 10:30, :note[x] and :b{c=d}")])? == r"at 10:30, \:note[x] and \:b{c=d}"
+    assert paragraph_text([tree_text("snake_case_name and a_b")])? == "snake_case_name and a_b"
+    // An ampersand is escaped where a name or a number and a semicolon
+    // follow it.
+    assert paragraph_text([tree_text("&copy; &#169; &#xA9; & AT&T &a b; &;")])?
+        == r"\&copy; \&#169; \&#xA9; & AT&T &a b; &;"
+    // An underscore is escaped where it could open emphasis or close it,
+    // and at either end of the text, where what is beside it is not known.
+    assert paragraph_text([tree_text("a _b_ c")])? == r"a \_b\_ c"
+    assert paragraph_text([tree_text("a_ and (_b)")])? == r"a\_ and (\_b)"
+    assert paragraph_text([tree_text("_a")])? == r"\_a"
+    assert paragraph_text([tree_text("a __ b_")])? == r"a __ b\_"
+}
+
+test "white space that would be lost is written by its number" {
+    // A space and a tab at the start and the end of a line.
+    assert paragraph_text([tree_text(" a ")])? == "&#32;a&#32;"
+    assert paragraph_text([tree_text("\ta  b\t")])? == "&#9;a  b&#9;"
+    assert paragraph_text([tree_text(" ")])? == "&#32;"
+    assert paragraph_text([tree_text("   ")])? == "&#32; &#32;"
+    assert paragraph_text([tree_text(" - no item")])? == "&#32;- no item"
+    let lines: Vec<pmd.Inline> = [tree_text("a "), .SoftBreak, tree_text(" b "), .HardBreak, tree_text(" c")]
+    assert paragraph_text(lines)? == "a&#32;\n&#32;b&#32;\\\n&#32;c"
+    // Other white space is not trimmed there.
+    assert paragraph_text([tree_text("\u{a0}a\u{a0}")])? == "\u{a0}a\u{a0}"
+    // A line end in text would end the line.
+    assert paragraph_text([tree_text("a\nb\r")])? == "a&#10;b&#13;"
+    // Inside emphasis, any white space at an end would stop the marks from
+    // opening or closing.
+    assert paragraph_text([tree_text("b "), .Emph([tree_text(" a\u{a0}")])])? == "b *&#32;a&#160;*"
+    assert paragraph_text([.Strong([tree_text("\ta ")])])? == "**&#9;a&#32;**"
+    // Between brackets it stays as it is.
+    assert paragraph_text([tree_link("x:b", "", [tree_text(" a ")])])? == "[ a ](x:b)"
+    // In a heading and in a cell as in a line.
+    assert write_body([tree_heading(2, "", [tree_text(" a ")])])? == "## &#32;a&#32;"
+    assert write_body([tree_table([tree_text(" a ")])])? == "| &#32;a&#32; |\n|---|"
+}
+
+test "the start of a line is escaped where it would start a block" {
+    let cases: Vec<(str, str)> = [
+        ("# no heading", r"\# no heading"),
+        ("#hashtag", "#hashtag"),
+        ("##", r"\##"),
+        ("#\tno heading", "\\#\tno heading"),
+        ("> no quote", r"\> no quote"),
+        ("- no list", r"\- no list"),
+        ("-5 degrees", "-5 degrees"),
+        ("+ no list", r"\+ no list"),
+        ("1986. A year", r"1986\. A year"),
+        ("1986) A year", r"1986\) A year"),
+        ("(1986) A year", "(1986) A year"),
+        ("3.14 is near", "3.14 is near"),
+        ("---", r"\---"),
+        ("-----", r"\-----"),
+        ("--", r"\--"),
+        ("=", r"\="),
+        ("====", r"\===="),
+        ("= =", "= ="),
+        ("_ _ _", r"\_ _ \_"),
+        ("__", r"\_\_"),
+        ("a__b _ c", "a__b _ c"),
+        ("+", r"\+"),
+        ("-\tno item", "\\-\tno item"),
+        ("+\tno item", "\\+\tno item"),
+        ("1.\tno item", "1\\.\tno item"),
+        ("| no | table |", r"\| no | table |"),
+        (":: note", r"\:: note"),
+        ("~~~ no code", r"\~\~\~ no code"),
+        ("~~ no code", r"\~\~ no code"),
+        ("%PMD:end", r"\%PMD:end"),
+    ]
+    for case in cases {
+        assert paragraph_text([tree_text(case.0)])? == case.1
+        let lines: Vec<pmd.Inline> = [tree_text("Before"), .SoftBreak, tree_text(case.0)]
+        assert paragraph_text(lines)? == "Before\n${case.1}"
+    }
+}
+
+test "a link whose text is its address is written between pointed brackets" {
+    let address = "https://a.example/b_c?d=*e*#f"
+    // The target, the title, the text and what is written.
+    let cases: Vec<[str; 4]> = [
+        [address.clone(), "", address.clone(), "<$address>"],
+        ["mailto:me@a.example", "", "me@a.example", "<me@a.example>"],
+        ["mailto:me@a.example", "", "mailto:me@a.example", "<mailto:me@a.example>"],
+        // A title has no place there, and neither has a target with a
+        // character that is read in another way than in parentheses, or an
+        // e-mail address that CommonMark does not read between them.
+        ["https://a.example", "t", "https://a.example", "[https://a.example](https://a.example \"t\")"],
+        ["https://a.example/b c", "", "https://a.example/b c", "[https://a.example/b c](<https://a.example/b c>)"],
+        ["https://a.example/é", "", "https://a.example/é", "[https://a.example/é](https://a.example/é)"],
+        ["mailto:me@a_b.example", "", "me@a_b.example", "[me@a_b.example](mailto:me@a_b.example)"],
+        ["a:b", "", "a:b", "[a:b](a:b)"],
+        ["https://a.example", "", "A", "[A](https://a.example)"],
+    ]
+    for case in cases {
+        let link = tree_link(case[0], case[1], [tree_text(case[2])])
+        let expected = case[3]
+        assert paragraph_text([link.clone()])? == expected
+        // In a line of text, at its start and in a cell of a table.
+        assert paragraph_text([tree_text("See "), link.clone(), tree_text(".")])? == "See $expected."
+        assert write_body([tree_table([link])])? == "| $expected |\n|---|"
+    }
+}
+
+test "a code span is fenced by more backticks than it holds" {
+    let cases: Vec<(str, str)> = [
+        ("a", "`a`"),
+        ("a `b` c", "``a `b` c``"),
+        ("`a", "`` `a ``"),
+        (" a ", "`  a  `"),
+        ("  ", "`  `"),
+    ]
+    for case in cases { assert paragraph_text([.Code(case.0.clone())])? == case.1 }
+}
+
+test "a code block is fenced by more backticks than a line of it" {
+    // The info string, the text and what is written.
+    let cases: Vec<[str; 3]> = [
+        ["md", "a\n```\nb", "````md\na\n```\nb\n````"],
+        // Up to three spaces before the backticks, and the line would close it too.
+        ["md", "a\n   ````\nb", "`````md\na\n   ````\nb\n`````"],
+        ["md", "a\n    ````\nb", "```md\na\n    ````\nb\n```"],
+        ["md", "a\n\n", "```md\na\n\n\n```"],
+        ["md", "", "```md\n```"],
+        // An info string with a backtick goes after tildes, and then a line of
+        // tildes would close the block.
+        ["a `b` ~c", "d\n```\n~~~", "~~~~ a `b` ~c\nd\n```\n~~~\n~~~~"],
+        ["~`", "", "~~~ ~`\n~~~"],
+        // A space at an end of the info string would be trimmed.
+        [" a b\t", "c", "```&#32;a b&#9;\nc\n```"],
+    ]
+    for case in cases { assert write_body([tree_code_block(case[0], case[1])])? == case[2] }
+    // A tab before the backticks is one column wide in a list item whose
+    // text starts at the fourth column, and the line would close it there.
+    let list = tree_list(.Some(1), [[tree_code_block("md", "\t```")]])
+    assert write_body([list])? == "1. ````md\n   \t```\n   ````"
+    // One that was read with no closing line is written with it.
+    let open = tree_block(pmd.BlockKind.Code { info: "", text: "a", open: true })
+    assert write_body([open])? == "```\na\n```"
+}
+
+test "a code block shows a section marker after a backslash" {
+    let code = tree_code_block("", "%PMD:end\n\\%PMD:end\n \\%PMD:end\n\\%PMD")
+    assert write_body([code])? == "```\n\\%PMD:end\n\\\\%PMD:end\n \\%PMD:end\n\\%PMD\n```"
+    // In a quote too, where the line would not start with the marker.
+    let quoted = tree_block(.Quote([tree_code_block("", "%PMD:end")]))
+    assert write_body([quoted])? == "> ```\n> \\%PMD:end\n> ```"
+    // A line of spaces keeps them, in a list item as anywhere else.
+    let item = tree_list(.None, [[tree_code_block("", "a\n  \nb")]])
+    assert write_body([item])? == "- ```\n  a\n    \n  b\n  ```"
+}
+
+test "the box of a list item is written after its marker" {
+    let a = tree_word("a")
+    let boxes = tree_boxes(.None, [.Some(false), .None, .Some(true)], [[a.clone()], [a.clone()], [a.clone()]])
+    assert write_body([boxes.clone()])? == "- [ ] a\n- a\n- [x] a"
+    assert blocks_read("- [ ] a\n- a\n- [X] a")? == [boxes]
+    assert write_body([tree_boxes(.Some(3), [.Some(true)], [[a.clone()]])])? == "3. [x] a"
+    // The text of a paragraph goes on after the box, whatever it starts
+    // with, and under the box as far in as the marker is wide.
+    let lines: Vec<pmd.Inline> = [tree_text("# a"), .SoftBreak, tree_text("b")]
+    let two = tree_boxes(.None, [.Some(false)], [[tree_paragraph(lines), tree_word("c")]])
+    let text_of_two = write_body([two.clone()])?
+    assert text_of_two == "- [ ] \\# a\n  b\n\n  c"
+    assert blocks_read(text_of_two)? == [two]
+    // What is no paragraph starts on the line under the box, and so does
+    // nothing at all.
+    let firsts: Vec<(Vec<pmd.Block>, str)> = [
+        ([tree_block(.Rule)], "- [x]\n  ---"),
+        ([tree_code_block("", "a")], "- [x]\n  ```\n  a\n  ```"),
+        ([tree_list(.None, [[a.clone()]])], "- [x]\n  * a"),
+        ([], "- [x]"),
+    ]
+    for case in firsts {
+        let item = tree_boxes(.None, [.Some(true)], [case.0.clone()])
+        let written = write_body([item.clone()])?
+        assert written == case.1
+        assert blocks_read(written)? == [item]
+    }
+    // Text that starts as a box does is no box: it has a backslash.
+    let starts: [str; 4] = ["[ ] a", "[x]", "[X] a", "[\t] a"]
+    for start in starts {
+        let item = tree_list(.None, [[tree_word(start)]])
+        let written = write_body([item.clone()])?
+        assert written == "- \\$start"
+        assert blocks_read(written)? == [item]
+    }
+    // After a box it needs none, and neither do brackets that are no box.
+    let after = tree_boxes(.None, [.Some(false)], [[tree_word("[x] a")]])
+    assert write_body([after.clone()])? == "- [ ] [x] a"
+    assert blocks_read("- [ ] [x] a")? == [after]
+    assert write_body([tree_list(.None, [[tree_word("[y] a")]])])? == "- [y] a"
+}
+
+test "lists are indented by the width of their markers" {
+    let nested = tree_list(.None, [[tree_word("one"), tree_list(.None, [[tree_word("under")]])], [tree_word("two")]])
+    assert write_body([nested])? == "- one\n  - under\n- two"
+    let loose = tree_list(.Some(9), [[tree_word("nine"), tree_word("more")], [tree_word("ten")], []])
+    assert write_body([loose])? == "9. nine\n\n   more\n\n10. ten\n\n11."
+    // A rule that starts an item has asterisks after a hyphen, where
+    // hyphens would make the whole line a rule.
+    let rule = tree_block(.Rule)
+    let ruled: Vec<pmd.Block> = [
+        tree_list(.None, [[rule.clone(), rule.clone()]]),
+        tree_list(.None, [[rule.clone()]]),
+        tree_list(.Some(1), [[rule.clone()]]),
+        tree_list(.None, [[tree_list(.None, [[rule]])]]),
+    ]
+    assert write_body(ruled)? == "- ***\n\n  ---\n\n* ---\n\n1. ---\n\n- * ---"
+    // A list that starts an item has the other bullet, or three items
+    // that hold nothing, one inside another, would be a rule.
+    let deep = tree_list(.None, [[tree_list(.None, [[tree_list(.None, [[]])]])]])
+    assert write_body([deep])? == "- * -"
+    // A list whose first item holds nothing comes after a blank line under
+    // a paragraph: its marker alone would go on with the paragraph, and a
+    // hyphen would make the paragraph a heading.
+    let starts: Vec<(Option<u64>, str)> = [(.None, "- a\n\n  -"), (.Some(1), "- a\n\n  1.")]
+    for case in starts {
+        let over = tree_list(.None, [[tree_word("a"), tree_list(case.0, [[]])]])
+        assert write_body([over.clone()])? == case.1
+        assert blocks_read(case.1)? == [over]
+    }
+}
+
+test "a table keeps its pipes and its attributes" {
+    let head = tree_row([tree_cell([tree_text("a|b")]), tree_cell([]), tree_cell([tree_text("c")]), tree_cell([tree_text("<")])])
+    let row = tree_row([
+        tree_cell([tree_link("https://x.test/a|b", "", [tree_text("x")])]),
+        tree_cell([tree_text("1")]),
+        tree_cell([.Strong([tree_text("2")])]),
+        tree_cell([tree_text("{k=v}")]),
+    ])
+    row.attrs = pmd.Attrs { id: .Some("total"), classes: ["sum"], pairs: [pmd.Pair { key: "is", value: "a + b" }] }
+    let table = tree_block(pmd.BlockKind.Table { align: [.Left, .Right, .Center, .None], head: [head], rows: [row], bare: false })
+    assert write_body([table])? == r#"| a\|b |  | c | < |
+|:--|--:|:-:|---|
+| [x](https://x.test/a\|b) | 1 | **2** | {k=v} | {#total .sum is="a + b"}"#
+}
+
+test "a line that would be a delimiter row is escaped" {
+    // Under a line with as many cells, it would make a table of the two.
+    let cases: Vec<(str, str)> = [
+        ("-|-", r"\-|-"),
+        ("--- | :-:", r"\--- | :-:"),
+        (":-|-", r"\:-|-"),
+        ("|-|-|", r"\|-|-|"),
+        ("a | b", "a | b"),
+        (":-:", ":-:"),
+    ]
+    for case in cases {
+        let block = tree_paragraph([tree_text("a | b"), .SoftBreak, tree_text(case.0)])
+        let expected = "a | b\n${case.1}"
+        assert write_body([block.clone()])? == expected
+        assert blocks_read(expected)? == [block]
+    }
+}
+
+test "an angle bracket that would start an address or HTML is escaped" {
+    let cases: Vec<(str, str)> = [
+        ("<https://example.org/>", r"\<https://example.org/>"),
+        ("<me@example.org> and <b>", r"\<me@example.org> and \<b>"),
+        ("a < b > c, 1<2, <", "a < b > c, 1<2, <"),
+        // A tag, a comment and their kind are text only after a backslash.
+        ("if a<b and c>d", r"if a\<b and c>d"),
+        ("</b> <!-- c --> <?d?> <!E> <![CDATA[f]]>", r"\</b> \<!-- c --> \<?d?> \<!E> \<![CDATA[f]]>"),
+        ("<div>", r"\<div>"),
+    ]
+    for case in cases {
+        let block = tree_word(case.0)
+        assert write_body([block.clone()])? == case.1
+        assert blocks_read(case.1)? == [block]
+    }
+}
+
+test "HTML is written as it is" {
+    let blocks: Vec<pmd.Block> = [
+        tree_paragraph([tree_text("a "), .Html("<b c=\"d\">"), tree_text("e"), .Html("</b>")]),
+        tree_block(.Html("<div>\n  f\n</div>")),
+        tree_block(.Html("<!-- g\n\nh -->")),
+    ]
+    // As it is written, it is read as the HTML it is.
+    let written = "a <b c=\"d\">e</b>\n\n<div>\n  f\n</div>\n\n<!-- g\n\nh -->"
+    assert write_body(blocks)? == written
+    assert blocks_read(written)? == blocks
+    // HTML that is not HTML where it stands is refused.
+    assert (try paragraph_text([.Html("<b")])).is_err()
+}
+
+test "text that looks like a definition is written with a backslash" {
+    let cases: Vec<(str, str)> = [
+        (r"\[a]: b:c", r"\[a]: b:c"),
+        ("\\[a]:\nb:c 'd'", "\\[a]:\nb:c 'd'"),
+        (r"\[*a*]: b", r"\[*a*]: b"),
+        ("- \\[a]: b\n\n> c\n> \\[a]: b", "- \\[a]: b\n\n> c\n> [a]: b"),
+        // A link and a bracket with no colon after it need none.
+        ("[a](b:c): d", "[a](b:c): d"),
+        (r"\[a] : b", "[a] : b"),
+        // A link by reference is written with its target, and its
+        // definition is not written.
+        ("[a][b] ![c] [b][]\n\n[b]: x:b 'B'\n[c]: <x:c>", "[a](x:b \"B\") ![c](x:c) [b](x:b \"B\")"),
+    ]
+    for case in cases {
+        let blocks = blocks_read(case.0)?
+        assert write_body(blocks)? == case.1
+        assert blocks_read(case.1)? == blocks
+    }
+}
+
+test "HTML is written where it is read as the HTML it is" {
+    let cases: Vec<(str, str)> = [
+        // A line inside a tag has no backslash, where a line of text has one.
+        ("a <!b\n1.\n2. c> d\n2\\. e", "a <!b\n1.\n2. c> d\n2\\. e"),
+        // A later line of a paragraph that starts with a tag is four
+        // spaces in: at the start of the line it would start a block.
+        ("1.   a\n    <p> b", "1. a\n       <p> b"),
+        // HTML that starts with a space is under the marker of its item.
+        ("-\n   <p>\n\n  b", "-\n   <p>\n\n  b"),
+        // A list before HTML that starts with a space is written wide.
+        ("-   a\n  <p>", "-   a\n\n  <p>"),
+        ("2. a\n\n   - b\n\n  <p>", "2.  a\n    - b\n\n  <p>"),
+        ("-\n  ---\n <p>", "-   ***\n\n <p>"),
+    ]
+    for case in cases {
+        let blocks = blocks_read(case.0)?
+        assert write_body(blocks)? == case.1
+        assert blocks_read(case.1)? == blocks
+    }
+}
+
+test "a hash at the end of a heading is escaped" {
+    let cases: Vec<(str, str)> = [("C#", r"## C\#"), ("a #", r"## a \#"), ("#", r"## \#"), ("# a", "## # a")]
+    for case in cases { assert write_body([tree_heading(2, "", [tree_text(case.0)])])? == case.1 }
+}
+
+test "a heading over more than one line has a line under it" {
+    let two: Vec<pmd.Inline> = [tree_text("a"), .SoftBreak, tree_text("# b #")]
+    assert write_body([tree_heading(1, "", two.clone())])? == "a\n\\# b #\n==="
+    let broken: Vec<pmd.Inline> = [tree_text("a"), .HardBreak, tree_text("b {c}")]
+    assert write_body([tree_heading(2, "set", broken)])? == "a\\\nb \\{c} {#set}\n---"
+    // On one line it has its hashes, as before.
+    assert write_body([tree_heading(1, "", [tree_text("a b")])])? == "# a b"
+    // Only the first two levels have a line to put under the text.
+    assert (try write_body([tree_heading(3, "", two.clone())])).is_err()
+    // In a list item, the lines are as far in as the first.
+    assert write_body([tree_list(.None, [[tree_heading(2, "", two)]])])? == "- a\n  \\# b #\n  ---"
+}
+
+test "a heading keeps a brace as text" {
+    assert write_body([tree_heading(2, "", [tree_text("The set {#a}")])])? == r"## The set \{#a}"
+    assert write_body([tree_heading(2, "set", [tree_text("The set")])])? == "## The set {#set}"
+}
+
+test "a title is written between double quotes on one line" {
+    // The target, the title and what is written.
+    let cases: Vec<[str; 3]> = [
+        ["x:b", "c d", r#"[a](x:b "c d")"#],
+        ["x:b", "(c) 'd'", r#"[a](x:b "(c) 'd'")"#],
+        ["x:b", r#"c "d" \ `e` &amp; &"#, r#"[a](x:b "c \"d\" \\ \`e\` \&amp; &")"#],
+        ["x:b", "c\n# d", r#"[a](x:b "c&#10;# d")"#],
+        ["x:b c", "d", r#"[a](<x:b c> "d")"#],
+        // An empty target before a title, or the title would be read as it.
+        ["", "c", r#"[a](<> "c")"#],
+    ]
+    for case in cases { assert paragraph_text([tree_link(case[0], case[1], [tree_text("a")])])? == case[2] }
+    let image = pmd.Inline.Image { target: "asset:p", title: "c", alt: "a" }
+    assert paragraph_text([image])? == r#"![a](asset:p "c")"#
+    // In a cell, a pipe of the title would end the cell.
+    let table = tree_table([tree_link("x:b", r"c | d \| e", [tree_text("a")])])
+    assert write_body([table])? == "| [a](x:b \"c \\| d \\\\\\| e\") |\n|---|"
+}
+
+test "a target is written so that it is read whole" {
+    let cases: Vec<(str, str)> = [
+        ("x:b(c)", r"[a](x:b\(c\))"),
+        ("x:b?c&amp;d&e", r"[a](x:b?c\&amp;d&e)"),
+        ("<x:b>", r"[a](\<x:b>)"),
+        // With a space in it, it is between angle brackets.
+        ("x:b c", "[a](<x:b c>)"),
+        (r"x:(b <c>\", r"[a](<x:(b \<c\>\\>)"),
+        ("", "[a]()"),
+    ]
+    for case in cases { assert paragraph_text([tree_link(case.0, "", [tree_text("a")])])? == case.1 }
+}
+
+test "emphasis with punctuation at its end is written unless a word touches it" {
+    let quoted: pmd.Inline = .Emph([tree_text("\"a\"")])
+    assert paragraph_text([tree_text("b "), quoted.clone(), tree_text(" c")])? == "b *\"a\"* c"
+    assert paragraph_text([tree_text("("), quoted.clone(), tree_text(")")])? == "(*\"a\"*)"
+    let stuck = "emphasis starts or ends with punctuation and touches a word there"
+    assert paragraph_refusal([tree_text("b"), quoted.clone()]).starts_with(stuck)
+    assert paragraph_refusal([quoted, tree_text("c")]).starts_with(stuck)
+    // A code span starts and ends with a backtick.
+    assert paragraph_refusal([tree_text("b"), .Emph([.Code("a")])]).starts_with(stuck)
+    // The stretch that ends with punctuation is inside another.
+    let inner: pmd.Inline = .Strong([tree_text("a"), .Emph([tree_text("b.")])])
+    assert paragraph_refusal([inner, tree_text("c")]).starts_with(stuck)
+}
+
+test "emphasis that asterisks cannot say is written with underscores too" {
+    // Emphasis in emphasis of its own kind.
+    assert paragraph_text([.Emph([.Emph([tree_text("a")])])])? == "*_a_*"
+    assert paragraph_text([.Strong([.Strong([tree_text("a")])])])? == "****a****"
+    // Strong text at both ends of emphasis: with asterisks, the second pair
+    // would close the emphasis.
+    let both: pmd.Inline = .Emph([.Strong([tree_text("a")]), tree_text("b"), .Strong([tree_text("c")])])
+    assert paragraph_text([both])? == "_**a**b**c**_"
+    // Three stretches that touch: each has the mark that the one before
+    // it does not have, and so has emphasis inside emphasis.
+    let three: Vec<pmd.Inline> = [.Emph([tree_text("a")]), .Emph([.Strong([tree_text("b")])]), .Strong([tree_text("c")])]
+    assert paragraph_text(three)? == "*a*_**b**_**c**"
+    // Asterisks where they do: nothing changes for what they can say.
+    let plain: Vec<pmd.Inline> = [
+        .Emph([tree_text("a "), .Strong([tree_text("b")]), tree_text(" c")]),
+        tree_text(" "),
+        .Emph([.Strong([tree_text("d")])]),
+    ]
+    assert paragraph_text(plain)? == "*a **b** c* ***d***"
+    // Three asterisks are strong text in emphasis. The other way round has
+    // a mark of each kind.
+    assert paragraph_text([.Strong([.Emph([tree_text("d")])])])? == "**_d_**"
+}
+
+test "what the text cannot say is refused with its cause" {
+    // Emphasis that ends with strong text, then strong text, between two
+    // words: asterisks pair in another way, and an underscore opens and
+    // closes nothing beside a word.
+    let nested: Vec<pmd.Inline> = [
+        tree_text("x"),
+        .Emph([tree_text("a"), .Strong([tree_text("b")])]),
+        .Strong([tree_text("c")]),
+        tree_text("y"),
+    ]
+    assert paragraph_refusal(nested).starts_with("emphasis is nested")
+    // With a space before it, it can only open.
+    let spaced: pmd.Inline = .Emph([.Strong([tree_text("a")]), tree_text(" b "), .Strong([tree_text("c")])])
+    assert paragraph_text([spaced])? == "***a** b **c***"
+
+    // In a cell a pipe has a backslash before it, in a code span too, and
+    // the backslashes before that one are read in pairs.
+    assert write_body([tree_table([.Code("a|b")])])? == "| `a\\|b` |\n|---|"
+    assert write_body([tree_table([.Code(r"a\\|b")])])? == "| `a\\\\\\|b` |\n|---|"
+    let table = pmd.Block { line: 7, ..tree_table([.Code(r"a\|b")]) }
+    let error = (try write_body([table])).err() ?? Unwritable { line: 0, reason: "" }
+    assert error.line == 7
+    assert error.reason.contains("code span")
+
+    // What the parser says of the text is the cause, where no other is known.
+    let deep = tree_word("a")
+    for _ in 0..33 { deep = tree_block(.Quote([deep])) }
+    let error = (try write_body([deep])).err() ?? Unwritable { line: 0, reason: "" }
+    assert error.reason.ends_with("[too-deep]")
+}

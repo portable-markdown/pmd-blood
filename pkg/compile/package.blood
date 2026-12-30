@@ -1,5 +1,8 @@
 Package {
     name: "pmd.compile"
     version: "0.1.0"
+    deps: [
+        Dep { name: "pmd" }
+    ]
     caps: []
 }
