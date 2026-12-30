@@ -1,0 +1,190 @@
+namespace pmd.shape
+
+/// A table of a made font: its name and its bytes.
+priv struct MadeTable { name: str, bytes: Vec<u8> }
+
+/// The numbers as two bytes each.
+priv fn table_words(numbers: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in numbers { out.push_u16_be(n.to_u16()) }
+    out.into_vec()
+}
+
+/// A font file with these tables.
+priv fn made_font(tables: [MadeTable]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x0001_0000)
+    push_directory(mut out, tables)
+    out.into_vec()
+}
+
+/// What follows the version of a font: its directory and its tables. The
+/// version is what `out` ends with.
+priv fn push_directory(mut out: std.bytes.Bytes, tables: [MadeTable]) {
+    let at = out.len() + 8 + 16 * tables.len()
+    out.push_u16_be(tables.len().to_u16())
+    out.push_bytes([0, 0, 0, 0, 0, 0])
+    for table in tables {
+        out.push_str(table.name)
+        out.push_u32_be(0)
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(table.bytes.len().to_u32())
+        at += table.bytes.len()
+    }
+    for table in tables { out.push_bytes(table.bytes) }
+}
+
+test "a font has its numbers" {
+    provide { std.sys.SystemFs } {
+        let font = Font.read(pmd.testing.read("pkg/compile/fonts/serif-regular.ttf")?).get()?
+        assert !font.is_variable()
+        assert font.units_per_em() == 1000
+        assert font.line_extent() == .Some(LineExtent { ascender: 1069, descender: -293 })
+        assert font.underline() == .Some(Rule { position: -100, thickness: 50 })
+        assert font.strike_through() == .Some(Rule { position: 322, thickness: 50 })
+    }
+}
+
+test "a font has tables by name" {
+    provide { std.sys.SystemFs } {
+        let font = Font.read(pmd.testing.read("pkg/compile/fonts/serif-regular.ttf")?).get()?
+        assert (font.table(b"maxp").get()?).len() == 32
+        assert font.table(b"CFF ").is_none()
+    }
+}
+
+test "what is no font is not read" {
+    let empty: Vec<MadeTable> = []
+    let good = made_font(empty)
+    assert good.len() == 12
+    assert Font.read(good.clone()).is_some()
+    assert Font.read([]).is_none()
+    assert Font.read(good[..11].to_vec()).is_none()
+    let other = good.clone()
+    other[0] = 'w'
+    assert Font.read(other).is_none()
+    // Fonts of Apple and those with outlines in `CFF ` have other versions.
+    for version in ["true", "OTTO"] {
+        let out = std.bytes.Bytes.new()
+        out.push_str(version)
+        push_directory(mut out, empty)
+        assert Font.read(out.into_vec()).is_some()
+    }
+}
+
+test "a font without tables has the usual numbers" {
+    let font = Font.read(made_font([])).get()?
+    assert !font.is_variable()
+    assert font.units_per_em() == 1000
+    assert font.line_extent() == .None
+    assert font.underline() == .None
+    assert font.strike_through() == .None
+}
+
+test "a directory that the file cuts off lists no tables" {
+    let bytes = made_font([MadeTable { name: "GSUB", bytes: [1, 2, 3] }])
+    let font = Font.read(bytes.clone()).get()?
+    assert font.table(b"GSUB").get()? == [1, 2, 3]
+    let font = Font.read(bytes[..27].to_vec()).get()?
+    assert font.table(b"GSUB").is_none()
+    // The directory is whole, but the table is not.
+    let font = Font.read(bytes[..30].to_vec()).get()?
+    assert font.table(b"GSUB").is_none()
+}
+
+test "the first table with a name counts" {
+    let tables: Vec<MadeTable> = [
+        MadeTable { name: "GSUB", bytes: [1] },
+        MadeTable { name: "GPOS", bytes: [2] },
+        MadeTable { name: "GSUB", bytes: [3] },
+    ]
+    let bytes = made_font(tables)
+    let font = Font.read(bytes.clone()).get()?
+    assert font.table(b"GSUB").get()? == [1]
+    // Also when it is not in the file: its length is made a large one.
+    bytes[12 + 12] = 1
+    let font = Font.read(bytes).get()?
+    assert font.table(b"GSUB").is_none()
+}
+
+test "the first font of a collection is read" {
+    let made: Vec<MadeTable> = [MadeTable { name: "GSUB", bytes: [7] }]
+    let out = std.bytes.Bytes.new()
+    out.push_str("ttcf")
+    out.push_bytes([0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 20, 0, 0, 0, 99])
+    out.push_u32_be(0x0001_0000)
+    push_directory(mut out, made)
+    let bytes = out.into_vec()
+    let font = Font.read(bytes.clone()).get()?
+    assert font.table(b"GSUB").get()? == [7]
+    // One without fonts.
+    bytes[11] = 0
+    assert Font.read(bytes).is_none()
+}
+
+test "a longer list of a collection replaces the first one" {
+    let made: Vec<MadeTable> = [MadeTable { name: "GSUB", bytes: [7] }]
+    let out = std.bytes.Bytes.new()
+    out.push_str("ttcf")
+    // Version 2.1 has a signature between the lists.
+    out.push_bytes([0, 2, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0])
+    out.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.push_bytes([0, 0, 0, 1, 0, 0, 0, 36])
+    out.push_u32_be(0x0001_0000)
+    push_directory(mut out, made)
+    let font = Font.read(out.into_vec()).get()?
+    assert font.table(b"GSUB").get()? == [7]
+}
+
+/// The numbers of a font with one table `name` of `len` bytes, two of which
+/// at `at` hold `value`.
+priv fn numbers_with(name: str, len: u64, at: u64, value: u32) -> FontMetrics fails { std.NotFound } {
+    let bytes = std.bytes.Bytes.zeroed(len)
+    bytes.put_u16_be(at, value.to_u16())
+    Font.read(made_font([MadeTable { name: name.clone(), bytes: bytes.into_vec() }])).get()?.metrics
+}
+
+test "units per em that make no sense are a thousand" {
+    assert numbers_with("head", 54, 18, 2048)?.units_per_em == 2048
+    assert numbers_with("head", 54, 18, 16)?.units_per_em == 16
+    assert numbers_with("head", 54, 18, 15)?.units_per_em == 1000
+    assert numbers_with("head", 54, 18, 16384)?.units_per_em == 16384
+    assert numbers_with("head", 54, 18, 16385)?.units_per_em == 1000
+    assert numbers_with("head", 53, 18, 2048)?.units_per_em == 1000
+}
+
+test "a line reaches above and below the baseline whatever the signs are" {
+    let down = LineExtent { ascender: 0, descender: -200 }
+    assert numbers_with("hhea", 36, 6, 0xff38)?.line == .Some(down)
+    assert numbers_with("hhea", 36, 6, 200)?.line == .Some(down)
+    assert numbers_with("hhea", 36, 4, 0x8000)?.line == .Some(LineExtent { ascender: 32768, descender: 0 })
+    assert numbers_with("hhea", 35, 6, 200)?.line == .None
+}
+
+test "the header for many glyphs replaces the other one" {
+    let header = std.bytes.Bytes.zeroed(38)
+    header.put_u16_be(4, 900)
+    let old = std.bytes.Bytes.zeroed(36)
+    old.put_u16_be(4, 800)
+    let tables: Vec<MadeTable> = [
+        MadeTable { name: "HHEA", bytes: header.into_vec() },
+        MadeTable { name: "hhea", bytes: old.into_vec() },
+    ]
+    let line = Font.read(made_font(tables)).get()?.line_extent()
+    assert line == .Some(LineExtent { ascender: 900, descender: 0 })
+    // One that is too short is not replaced by the other one.
+    tables[0].bytes.truncate(37)
+    assert Font.read(made_font(tables)).get()?.line_extent() == .None
+}
+
+test "a font with axes is variable" {
+    let axes: Vec<u32> = [1, 0, 16, 2, 1, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let bytes = table_words(axes)
+    assert Font.read(made_font([MadeTable { name: "fvar", bytes: bytes.clone() }])).get()?.is_variable()
+    // The axis is cut off.
+    let short = bytes[..35].to_vec()
+    assert !Font.read(made_font([MadeTable { name: "fvar", bytes: short }])).get()?.is_variable()
+    // There is none.
+    bytes[9] = 0
+    assert !Font.read(made_font([MadeTable { name: "fvar", bytes }])).get()?.is_variable()
+}

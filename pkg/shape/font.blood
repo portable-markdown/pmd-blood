@@ -1,0 +1,178 @@
+/// Reads fonts, and turns text into the glyphs that a font shows it with.
+///
+/// The shaper is a port of the parts of HarfBuzz that left-to-right text in
+/// the scripts of `LAYOUT.md` needs. A character is a `u32`, its code point.
+namespace pmd.shape
+
+/// One font file that has been read.
+pub struct Font {
+    priv data: Vec<u8>
+    /// The tables, by the four letters of their names as one number.
+    priv tables: std.BTreeMap<u32, TableRange>
+    priv metrics: FontMetrics
+}
+
+/// Reads the font file `data`, or gives `None` if it is not one.
+pub fn Font.read(move data: Vec<u8>) -> Option<Font> {
+    let directory = font_directory(data)?
+    let tables = table_ranges(data, directory)
+    let font = Font { data, tables, metrics: FontMetrics.default() }
+    font.metrics = metrics_of_tables(font)
+    .Some(font)
+}
+
+/// Whether the font has variation axes.
+pub fn Font.is_variable(font: Font) -> bool { font.metrics.is_variable }
+
+pub fn Font.units_per_em(font: Font) -> i64 { font.metrics.units_per_em }
+
+/// The table with this name of four letters, such as `b"GSUB"`.
+pub fn Font.table(font: Font, tag: [u8]) -> Option<[u8]> from { font } {
+    let range = font.tables.get_cloned(std.bytes.load_u32_be(tag, 0))?
+    if range.end > font.data.len() { return .None }
+    .Some(font.data[range.start..range.end])
+}
+
+/// How far lines of text reach, in font units.
+@derive(Copy, Eq, Show)
+pub struct LineExtent {
+    /// Above the baseline.
+    pub ascender: i64
+    /// Below the baseline, usually negative.
+    pub descender: i64
+}
+
+/// The extent that the `hhea` table gives, or `None` without that table.
+pub fn Font.line_extent(font: Font) -> Option<LineExtent> { font.metrics.line }
+
+/// A line under text or through it, in font units.
+@derive(Copy, Eq, Show, Default)
+pub struct Rule {
+    /// The top of the line above the baseline.
+    pub position: i64 = 0
+    pub thickness: i64 = 0
+}
+
+pub fn Font.underline(font: Font) -> Option<Rule> { font.metrics.underline }
+
+pub fn Font.strike_through(font: Font) -> Option<Rule> { font.metrics.strike_through }
+
+/// From where to where a table goes in the file. It may end after the file.
+@derive(Copy)
+priv struct TableRange { start: u64, end: u64 }
+
+/// How many bytes come before the list of tables in a directory.
+priv const DIRECTORY_START: u64 = 12
+
+/// Where the directory of the tables starts. Of a collection of fonts the
+/// first one is read.
+priv fn font_directory(data: [u8]) -> Option<u64> {
+    let start = collection_start(data) ?? 0
+    if start > data.len() || data.len() - start < DIRECTORY_START { return .None }
+    match std.bytes.load_u32_be(data, start) {
+        // The number 1.0, `OTTO` and `true`.
+        0x0001_0000 | 0x4f54_544f | 0x7472_7565 => .Some(start)
+        _ => .None
+    }
+}
+
+/// Where the first font of a collection starts, or `None` if `data` is no
+/// collection. A collection without fonts gives a place that no file has.
+priv fn collection_start(data: [u8]) -> Option<u64> {
+    let len = data.len()
+    if len < 12 || std.bytes.load_u32_be(data, 0) != 0x7474_6366 { return .None }
+    let major = std.bytes.load_u16_be(data, 4)
+    let minor = std.bytes.load_u16_be(data, 6)
+    let count = std.bytes.load_u32_be(data, 8).to_u64()
+    let list: u64 = 12
+    if (major == 1 || major == 2) && minor >= 1 {
+        // After the list there is a longer one with its own count. In version
+        // 2 a signature comes between them.
+        let second = list + 4 * count + if major == 2 { 12 } else { 0 }
+        if second + 4 > len { return .None }
+        count = std.bytes.load_u32_be(data, second).to_u64()
+        list = second + 4
+    }
+    if list + 4 * count > len { return .None }
+    .Some(if count == 0 { std.u64.MAX } else { std.bytes.load_u32_be(data, list).to_u64() })
+}
+
+/// The tables of the directory at `directory`: none if the file ends before
+/// their list does. Of tables with the same name the first one counts, even if
+/// it is not in the file.
+priv fn table_ranges(data: [u8], directory: u64) -> std.BTreeMap<u32, TableRange> {
+    let ranges: std.BTreeMap<u32, TableRange> = std.BTreeMap.new()
+    let count = std.bytes.load_u16_be(data, directory + 4).to_u64()
+    let list = directory + DIRECTORY_START
+    if data.len() - list < 16 * count { return ranges }
+    for i in 0..count {
+        let at = list + 16 * i
+        let name = std.bytes.load_u32_be(data, at)
+        if ranges.contains(name) { continue }
+        let start = std.bytes.load_u32_be(data, at + 8).to_u64()
+        let len = std.bytes.load_u32_be(data, at + 12).to_u64()
+        ranges.insert(name, TableRange { start, end: start + len })
+    }
+    ranges
+}
+
+/// What the layout needs to know of a font, in font units.
+@derive(Default)
+priv struct FontMetrics {
+    is_variable: bool = false
+    units_per_em: i64 = 1000
+    line: Option<LineExtent> = .None
+    underline: Option<Rule> = .None
+    strike_through: Option<Rule> = .None
+}
+
+priv fn metrics_of_tables(font: Font) -> FontMetrics {
+    let metrics = FontMetrics.default()
+    if font.table(b"fvar") is .Some(fvar) { metrics.is_variable = has_axes(fvar) }
+    if font.table(b"head") is .Some(head) && head.len() >= 54 {
+        metrics.units_per_em = usable_units_per_em(std.bytes.load_u16_be(head, 18).to_i64())
+    }
+    // A font may have `HHEA` in place of `hhea`. It counts more glyphs, and is
+    // the same up to there.
+    let line = font.table(b"HHEA")
+    let len: u64 = if line.is_some() { 38 } else { 36 }
+    if line.is_none() { line = font.table(b"hhea") }
+    if line is .Some(line) && line.len() >= len {
+        metrics.line = .Some(line_extent(
+            std.bytes.load_i16_be(line, 4).to_i64(),
+            std.bytes.load_i16_be(line, 6).to_i64(),
+        ))
+    }
+    if font.table(b"post") is .Some(post) && post.len() >= 32 {
+        metrics.underline = .Some(Rule {
+            position: std.bytes.load_i16_be(post, 8).to_i64(),
+            thickness: std.bytes.load_i16_be(post, 10).to_i64(),
+        })
+    }
+    if font.table(b"OS/2") is .Some(os2) && os2.len() >= 78 {
+        metrics.strike_through = .Some(Rule {
+            position: std.bytes.load_i16_be(os2, 28).to_i64(),
+            thickness: std.bytes.load_i16_be(os2, 26).to_i64(),
+        })
+    }
+    metrics
+}
+
+/// A font whose units per em make no sense has a thousand.
+priv fn usable_units_per_em(stated: i64) -> i64 {
+    if stated >= 16 && stated <= 16384 { stated } else { 1000 }
+}
+
+/// Some fonts store the descender with the wrong sign, so only the size of
+/// each number counts.
+priv fn line_extent(ascender: i64, descender: i64) -> LineExtent {
+    LineExtent { ascender: ascender.abs(), descender: -descender.abs() }
+}
+
+/// Whether the table `fvar` lists at least one axis.
+priv fn has_axes(fvar: [u8]) -> bool {
+    if fvar.len() < 16 { return false }
+    let list = std.bytes.load_u16_be(fvar, 4).to_u64()
+    let count = std.bytes.load_u16_be(fvar, 8).to_u64()
+    count > 0 && list != 0 && list + 20 * count <= fvar.len()
+}
