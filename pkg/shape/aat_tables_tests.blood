@@ -1,0 +1,414 @@
+namespace pmd.shape
+
+priv fn add_words(mut words: Vec<u32>, more: [u32]) { for n in more { words.push(n) } }
+
+/// The values of these glyphs, -1 for those without one. The values of the
+/// table have `size` bytes.
+priv fn values_of_glyphs(table: [u8], size: u64, glyphs: [u32]) -> Vec<i64> {
+    let values = glyph_values(table, 0, size)
+    let out: Vec<i64> = []
+    for glyph in glyphs {
+        let value: i64 = -1
+        if values is .Some(values) && value_of_glyph(table, values, glyph) is .Some(found) {
+            value = found.to_i64()
+        }
+        out.push(value)
+    }
+    out
+}
+
+/// The numbers of a set below `end`.
+priv fn numbers_of_set(set: NumberSet, end: u32) -> Vec<u32> {
+    let kept = 512 * set.pages.len().to_u32()
+    [n for n in 0..std.num.min(end, kept) if has_number(set, n)]
+}
+
+priv fn numbers_below(end: u32) -> Vec<u32> { [n for n in 0..end] }
+
+/// The glyphs of a table with values of two bytes, in a font of `glyph_count`
+/// glyphs.
+priv fn glyphs_of_table(table: [u8], glyph_count: u32) -> Vec<u32> fails { std.NotFound } {
+    numbers_of_set(glyphs_with_values(table, glyph_values(table, 0, 2).get()?, glyph_count), END_OF_NUMBERS)
+}
+
+/// Those of them that have the value `value`.
+priv fn glyphs_with_one_value(table: [u8], glyph_count: u32, value: u32) -> Vec<u32> fails { std.NotFound } {
+    let set = NumberSet.default()
+    add_glyphs_by_value(mut set, table, glyph_values(table, 0, 2).get()?, glyph_count, { v => v == value })
+    numbers_of_set(set, END_OF_NUMBERS)
+}
+
+test "a set has the numbers that were added" {
+    let set = NumberSet.default()
+    assert !has_number(set, 0) && !has_number(set, 70000)
+    add_number(mut set, 5)
+    add_numbers(mut set, 60, 200)
+    add_numbers(mut set, 1000, 1000)
+    add_numbers(mut set, 1023, 1024)
+    add_number(mut set, 0xffff)
+    let numbers = numbers_of_set(set, END_OF_NUMBERS)
+    let expected: Vec<u32> = [5]
+    for n in 60..201 { expected.push(n.to_u32()) }
+    add_words(mut expected, [1000, 1023, 1024, 0xffff])
+    assert numbers == expected
+    assert !has_number(set, std.u32.MAX)
+}
+
+test "a set counts each page once" {
+    let set = NumberSet.default()
+    assert page_count(set) == 0
+    for n in [1u32, 3, 511, 512, 2000] { add_number(mut set, n) }
+    assert page_count(set) == 3
+    add_numbers(mut set, 0, 0xfffe)
+    assert page_count(set) == 128
+}
+
+test "sets meet where both have a number" {
+    let a = NumberSet.default()
+    let b = NumberSet.default()
+    assert !do_sets_meet(a, b)
+    add_numbers(mut a, 100, 200)
+    add_numbers(mut b, 201, 5000)
+    assert !do_sets_meet(a, b)
+    add_number(mut a, 4999)
+    assert do_sets_meet(a, b) && do_sets_meet(b, a)
+}
+
+test "a table has a value for each glyph" {
+    let table = table_words([0, 0, 2, 4, 6, 8, 10, 12, 14, 16])
+    assert values_of_glyphs(table, 2, [0, 1, 7, 8, 9, 0xffff]) == [0, 2, 14, 16, -1, -1]
+    // The last two bytes are no value of four bytes.
+    assert values_of_glyphs(table, 4, [0, 1, 2, 3, 4]) == [2, 0x4_0006, 0x8_000a, 0xc_000e, -1]
+    assert glyphs_of_table(table, 4)? == [0, 1, 2, 3]
+    assert glyphs_of_table(table, 0)? == [0]
+    assert glyphs_with_one_value(table, 20, 14)? == [7]
+    assert glyphs_with_one_value(table, 7, 14)? == []
+}
+
+test "a table has a value for each range of glyphs" {
+    let table = table_words([2, 6, 3, 12, 1, 6, 22, 20, 4, 24, 23, 5, 28, 25, 6])
+    let glyphs: Vec<u32> = [20, 21, 22, 23, 24, 25, 28]
+    assert values_of_glyphs(table, 2, glyphs) == [4, 4, 4, 5, 5, 6, 6]
+    assert values_of_glyphs(table, 2, [0, 10, 19, 29, 0xffff]) == [-1, -1, -1, -1, -1]
+    assert glyphs_of_table(table, 0)? == [20, 21, 22, 23, 24, 25, 26, 27, 28]
+    assert glyphs_with_one_value(table, 0, 5)? == [23, 24]
+    // Ranges that are said to be too short, or that go on after the end of the
+    // table, are not read.
+    for unit in [5u32, 7] {
+        let other = table_words([2, unit, 3, 12, 1, 6, 22, 20, 4, 24, 23, 5, 28, 25, 6])
+        assert values_of_glyphs(other, 2, [20, 28]) == [-1, -1]
+        assert glyphs_of_table(other, 0)? == []
+    }
+    assert glyph_values(table[..11], 0, 2).is_none()
+}
+
+test "a table has a row of values for each range of glyphs" {
+    let words: Vec<u32> = [4, 6, 3, 12, 1, 6, 22, 20, 30, 24, 23, 36, 28, 25, 40]
+    add_words(mut words, [3, 2, 1, 100, 150, 8, 6, 7, 9])
+    let table = table_words(words)
+    let glyphs: Vec<u32> = [20, 21, 22, 23, 24, 25, 26, 27, 28]
+    assert values_of_glyphs(table, 2, glyphs) == [3, 2, 1, 100, 150, 8, 6, 7, 9]
+    assert values_of_glyphs(table, 2, [0, 10, 19, 29, 0xffff]) == [-1, -1, -1, -1, -1]
+    assert glyphs_of_table(table, 0)? == glyphs
+    assert glyphs_with_one_value(table, 0, 150)? == [24]
+    // The last value is missing.
+    let cut = table[..table.len() - 2]
+    assert values_of_glyphs(cut, 2, [27, 28]) == [7, -1]
+    assert glyphs_with_one_value(cut, 0, 7)? == []
+    assert glyphs_of_table(cut, 0)? == glyphs
+}
+
+test "a table has values glyph by glyph" {
+    let table = table_words([6, 4, 4, 16, 2, 0, 50, 600, 51, 601, 201, 602, 202, 900])
+    assert values_of_glyphs(table, 2, [50, 51, 201, 202]) == [600, 601, 602, 900]
+    assert values_of_glyphs(table, 2, [0, 10, 49, 52, 203, 0xffff]) == [-1, -1, -1, -1, -1, -1]
+    assert glyphs_of_table(table, 0)? == [50, 51, 201, 202]
+    assert glyphs_with_one_value(table, 0, 602)? == [201]
+    let with_deleted = table_words([6, 4, 2, 16, 2, 0, 50, 600, 0xffff, 600])
+    assert values_of_glyphs(with_deleted, 2, [50, 0xffff]) == [600, 600]
+    assert glyphs_of_table(with_deleted, 0)? == [50]
+    assert glyphs_with_one_value(with_deleted, 0, 600)? == [50]
+}
+
+test "a table has a row of values" {
+    let table = table_words([8, 201, 7, 3, 8, 2, 9, 1, 200, 60])
+    let glyphs: Vec<u32> = [201, 202, 203, 204, 205, 206, 207]
+    assert values_of_glyphs(table, 2, glyphs) == [3, 8, 2, 9, 1, 200, 60]
+    assert values_of_glyphs(table, 4, [201, 207]) == [3, 60]
+    assert values_of_glyphs(table, 2, [0, 10, 200, 208, 0xffff]) == [-1, -1, -1, -1, -1]
+    assert glyphs_of_table(table, 0)? == glyphs
+    assert glyphs_with_one_value(table, 0, 9)? == [204]
+    let cut = table_words([8, 201, 7, 3, 8, 2, 9, 1, 200])
+    assert values_of_glyphs(cut, 2, glyphs) == [-1, -1, -1, -1, -1, -1, -1]
+    assert glyphs_of_table(cut, 0)? == [201]
+    assert glyphs_of_table(table_words([8, 0xffff, 1, 3]), 0)? == []
+}
+
+test "a table has a row of values with a length of their own" {
+    let words: Vec<u32> = [10, 4, 201, 7]
+    add_words(mut words, [0, 3, 0, 8, 44, 18800, 0, 9, 0, 1, 0xffff, 0xffff, 0, 60])
+    let table = table_words(words)
+    let glyphs: Vec<u32> = [201, 202, 203, 204, 205, 206, 207]
+    assert values_of_glyphs(table, 4, glyphs) == [3, 8, 2902384, 9, 1, 0xffff_ffff, 60]
+    assert values_of_glyphs(table, 2, glyphs) == [3, 8, 18800, 9, 1, 0xffff, 60]
+    assert values_of_glyphs(table, 4, [0, 10, 200, 208, 0xffff]) == [-1, -1, -1, -1, -1]
+    assert glyphs_of_table(table, 0)? == glyphs
+    assert glyphs_with_one_value(table, 0, 18800)? == [203]
+    assert values_of_glyphs(table_words([10, 1, 8, 2, 0x0509]), 2, [7, 8, 9, 10]) == [-1, 5, 9, -1]
+    // A row that is not whole, or whose values have three bytes, is not read,
+    // but its glyphs are known.
+    for words in [[10u32, 2, 8, 2, 5], [10, 3, 8, 1, 5]] {
+        let other = table_words(words)
+        assert values_of_glyphs(other, 2, [8, 9]) == [-1, -1]
+        assert glyphs_with_one_value(other, 0, 5)? == []
+    }
+    assert glyphs_of_table(table_words([10, 2, 8, 2, 5]), 0)? == [8, 9]
+}
+
+test "a table of another kind or a cut one is not read" {
+    let wrong: Vec<Vec<u32>> = [[1], [3, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0], [8, 4], [10, 2, 4]]
+    for words in wrong {
+        assert glyph_values(table_words(words), 0, 2).is_none()
+    }
+    assert glyph_values([0], 0, 2).is_none()
+    assert glyph_values([0, 0], 0, 2).is_some()
+}
+
+test "accepted overlapping and unordered ranges are merged" {
+    let words: Vec<u32> = [2, 6, 5, 0, 0, 0]
+    // Each has its last glyph, its first one and the value.
+    add_words(mut words, [199, 100, 1, 99, 0, 1, 149, 50, 1, 399, 300, 0, 499, 500, 1])
+    let glyphs = glyphs_with_one_value(table_words(words), 600, 1)?
+    assert glyphs == numbers_below(200)
+}
+
+test "rows of overlapping ranges are walked once" {
+    // A hundred ranges that all have the glyphs 0 to 999 and share one row of
+    // values, and then a proper one.
+    let range_count: u32 = 101
+    let row = 12 + 6 * range_count
+    let words: Vec<u32> = [4, 6, range_count, 0, 0, 0]
+    for _ in 0..100 { add_words(mut words, [999, 0, row]) }
+    add_words(mut words, [1999, 1000, row])
+    for _ in 0..1000 { words.push(1) }
+    let table = table_words(words)
+
+    let calls: u64 = 0
+    let set = NumberSet.default()
+    add_glyphs_by_value(mut set, table, glyph_values(table, 0, 2).get()?, 2000, { value =>
+        calls += 1
+        value == 1
+    })
+    // Each glyph is looked at once, not once for each range that has it.
+    assert calls == 2000
+    assert numbers_of_set(set, END_OF_NUMBERS) == numbers_below(2000)
+}
+
+/// The words of a machine to rearrange glyphs. Class 4 leads to state 2, where
+/// class 5 does something. State 1 cannot be reached, and does something even
+/// at the end of the text and at glyphs without a class.
+priv fn completer_machine_words() -> Vec<u32> {
+    [
+        0, 7, 0, 16, 0, 28, 0, 70,
+        // The glyphs 1, 2 and 3 have the classes 4, 5 and 6.
+        8, 1, 3, 4, 5, 6,
+        0, 0, 0, 0, 1, 0, 0,
+        2, 2, 2, 2, 2, 2, 2,
+        0, 0, 0, 0, 1, 2, 0,
+        0, 0,
+        2, 0,
+        2, 1,
+    ]
+}
+
+priv fn acting_glyphs_of_words(words: [u32]) -> Option<Vec<u32>> {
+    let table = table_words(words)
+    let machine = apple_machine(table, .Rearrange)?
+    .Some(numbers_of_set(acting_glyphs(table, machine, 4)?, END_OF_NUMBERS))
+}
+
+test "second glyphs follow only reachable states" {
+    let words = completer_machine_words()
+    assert acting_glyphs_of_words(words) == .Some([2])
+    // A machine that does nothing can always be left out.
+    words[words.len() - 1] = 0x10
+    assert acting_glyphs_of_words(words) == .Some([])
+}
+
+test "second glyphs handle reserved classes" {
+    for class in [END_CLASS, OTHER_CLASS, DELETED_CLASS] {
+        let words = completer_machine_words()
+        words[14 + 2 * 7 + class.to_u64()] = 2
+        let expected: Option<Vec<u32>> = .None
+        if class == DELETED_CLASS { expected = .Some([2, DELETED_GLYPH]) }
+        assert acting_glyphs_of_words(words) == expected
+    }
+}
+
+test "second glyphs leave malformed or large machines ungated" {
+    for classes in [0u32, 1, 3, 513, std.u32.MAX] {
+        let words = completer_machine_words()
+        words[0] = classes >> 16
+        words[1] = classes & 0xffff
+        assert apple_machine(table_words(words), .Rearrange).is_some()
+        assert acting_glyphs_of_words(words) == .None
+    }
+    // A state that can be reached has no row.
+    let words = completer_machine_words()
+    words[37] = 0xffff
+    assert acting_glyphs_of_words(words) == .None
+}
+
+test "the glyphs that a machine starts at have classes that lead on" {
+    let words = completer_machine_words()
+    let table = table_words(words)
+    let machine = apple_machine(table, .Rearrange).get()?
+    assert numbers_of_set(starting_glyphs(table, machine, 4), END_OF_NUMBERS) == [1]
+    // Class 6 notes the glyph, and so does the class of deleted glyphs.
+    add_words(mut words, [0, 0x8000])
+    for class in [2u64, 6] { words[14 + class] = 3 }
+    table = table_words(words)
+    machine = apple_machine(table, .Rearrange).get()?
+    assert numbers_of_set(starting_glyphs(table, machine, 4), END_OF_NUMBERS) == [1, 3, DELETED_GLYPH]
+}
+
+test "a machine has classes and entries" {
+    let words: Vec<u32> = [0, 6, 0, 20, 0, 56, 0, 92, 0, 0]
+    // The classes of the glyphs 50, 51, 80, 201 and 202.
+    add_words(mut words, [6, 4, 5, 16, 2, 0, 50, 4, 51, 4, 80, 5, 201, 4, 202, 4, 0xffff, 0xffff])
+    add_words(mut words, [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 1])
+    add_words(mut words, [0, 0, 0xffff, 0xffff, 2, 0, 0xffff, 0xffff, 0, 0, 0xffff, 0])
+    let table = table_words(words)
+    let machine = apple_machine(table, .Replace).get()?
+    assert class_in_machine(table, machine, 50) == 4
+    assert class_in_machine(table, machine, 80) == 5
+    assert class_in_machine(table, machine, 201) == 4
+    assert class_in_machine(table, machine, 7) == OTHER_CLASS
+    assert class_in_machine(table, machine, DELETED_GLYPH) == DELETED_CLASS
+    assert class_in_machine(table, machine, 0x1_0032) == OTHER_CLASS
+    let entry = machine_entry(table, machine, 0, 4).get()?
+    assert entry.state == 0 && entry.second == 0xffff && !entry.acts
+    // From the first state, class 5 leads to state 2.
+    assert machine_entry(table, machine, 0, 5).get()?.state == 2
+    // From there a glyph of another class leads back, and something is done.
+    entry = machine_entry(table, machine, 2, 4).get()?
+    assert entry.state == 0 && entry.second == 0 && entry.acts
+    // A class that the machine does not have is as that of other glyphs.
+    assert machine_entry(table, machine, 2, 6) == machine_entry(table, machine, 2, OTHER_CLASS)
+    assert machine_entry(table, machine, -1, 4) == .None
+    assert machine_entry(table, machine, 500, 4) == .None
+}
+
+/// An old machine to kern: its classes, states and entries. The bytes of a word
+/// are two cells of the states, or two classes.
+priv fn old_machine_words(last_cell: u32, last_entry: [u32]) -> Vec<u32> {
+    let words: Vec<u32> = [7, 10, 18, 40, 64, 3, 4, 0x0102, 0x0304]
+    add_words(mut words, [0x0200, 0x0002, 0x0100, 0x0002, 0x0000, 0x0201, 0x0000, 0x0203, 0x0302, 0x0304])
+    words.push(0x0500 | last_cell)
+    add_words(mut words, [18, 0x8112, 32, 0x8112, 18, 0, 32, 0x8114, 18, 0x8116])
+    add_words(mut words, last_entry)
+    words
+}
+
+test "an old machine has classes and entries" {
+    let table = table_words(old_machine_words(0, []))
+    let machine = old_machine(table, .Kern).get()?
+    let glyphs: Vec<u32> = [2, 3, 4, 5, 6, 7]
+    let classes: Vec<u32> = [class_in_machine(table, machine, glyph) for glyph in glyphs]
+    assert classes == [1, 1, 2, 3, 4, 1]
+    // For a state and a class, the next state and the flags.
+    let cases: Vec<[i64; 4]> = [[0, 4, 2, 0x8112], [2, 1, 2, 0x8114], [1, 3, 0, 0], [2, 5, 0, 0x8116]]
+    for case in cases {
+        let entry = machine_entry(table, machine, case[0], case[1].to_u32()).get()?
+        assert entry.state == case[2] && entry.flags.to_i64() == case[3]
+    }
+}
+
+// A row before the first one is that of a state that comes before it. Such a
+// state is not damage.
+test "an entry of an old machine may lead before the first state" {
+    // From 18 back to 11 is one row of 7 cells.
+    let table = table_words(old_machine_words(5, [11, 0]))
+    let machine = old_machine(table, .Kern).get()?
+    assert machine_entry(table, machine, 3, 0).get()?.state == -1
+    // The row before the first one is made of the classes and what is before
+    // them.
+    assert machine_entry(table, machine, -1, 6).get()?.flags == 0x8116
+    assert machine_entry(table, machine, -3, 0) == .None
+}
+
+test "a table is bounded by the cells of its states" {
+    // It states 65536 classes, but there are only eight cells to the end.
+    let words: Vec<u32> = [1, 0, 0, 16, 0, 24, 0, 34, 8, 1, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0xffff]
+    let table = table_words(words)
+    let machine = apple_machine(table, .Kern).get()?
+    assert machine.classes == 0x1_0000 && usable_class_count(table, machine) == 8
+    let entry = machine_entry(table, machine, 0, 4).get()?
+    assert entry.state == 0 && !entry.acts
+    assert could_start_here(table, machine, 0, 4, entry)
+}
+
+/// A machine with one glyph, whose class 4 leads to entry 1 from the first
+/// state. In the next state nothing is done.
+priv fn two_state_machine(state: u32, flags: u32) -> Vec<u8> {
+    table_words([0, 5, 0, 16, 0, 24, 0, 44, 8, 1, 1, 4, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, state, flags])
+}
+
+test "a text could start where the first state comes to the same" {
+    for state in [1u32, 32767, 32768, 65535] {
+        for flags in [0u32, ENTRY_STAYS] {
+            let table = two_state_machine(state, flags)
+            let machine = apple_machine(table, .Rearrange).get()?
+            let entry = machine_entry(table, machine, 0, 4).get()?
+            assert entry.state == state.to_i64()
+            assert could_start_here(table, machine, 1, 4, entry)
+            let stays = MachineEntry { flags: flags ^ ENTRY_STAYS, ..entry }
+            assert !could_start_here(table, machine, 1, 4, stays)
+            for other in [entry.state - 0x1_0000, entry.state ^ 0x4000] {
+                assert !could_start_here(table, machine, 1, 4, MachineEntry { state: other, ..entry })
+            }
+            assert !could_start_here(table, machine, 1, 1, entry)
+            assert !could_start_here(table, machine, 1, 4, MachineEntry { acts: true, ..entry })
+        }
+    }
+    // An old machine can also come to a state before the first one.
+    let table = table_words(old_machine_words(5, [11, 0]))
+    let machine = old_machine(table, .Kern).get()?
+    let back = machine_entry(table, machine, 3, 0).get()?
+    assert back.state == -1 && !could_start_here(table, machine, 3, 0, back)
+}
+
+test "a text may end where nothing is done then" {
+    // 66 states, of which the last one does something at the end.
+    let words: Vec<u32> = [0, 4, 0, 16, 0, 24, 0, 24 + 66 * 8, 8, 1, 1, 3]
+    for _ in 0..65 { add_words(mut words, [0, 0, 0, 0]) }
+    add_words(mut words, [1, 0, 0, 0, 0, 0, 0, 1])
+    let table = table_words(words)
+    let machine = apple_machine(table, .Rearrange).get()?
+    assert can_end_in(table, machine, 0) && can_end_in(table, machine, 64)
+    assert !can_end_in(table, machine, 65)
+    // Where there is no row for a state, it depends on the state.
+    table = two_state_machine(0, 0)
+    machine = apple_machine(table, .Rearrange).get()?
+    assert can_end_in(table, machine, 63) && !can_end_in(table, machine, 64)
+}
+
+test "a machine whose parts are missing is not read" {
+    let words = completer_machine_words()
+    assert apple_machine(table_words(words)[..15], .Rearrange).is_none()
+    for part in [3u64, 5, 7] {
+        for place in [0u32, 1000] {
+            let other = words.clone()
+            other[part] = place
+            assert apple_machine(table_words(other), .Rearrange).is_none()
+        }
+    }
+    words = old_machine_words(0, [])
+    let wrong: Vec<(u64, u32)> = [(0, 0), (1, 0), (1, 1000), (2, 0), (2, 1000), (3, 0), (3, 1000)]
+    for (part, value) in wrong {
+        let other = words.clone()
+        other[part] = value
+        assert old_machine(table_words(other), .Kern).is_none()
+    }
+    assert old_machine(table_words(words)[..7], .Kern).is_none()
+}

@@ -1,0 +1,633 @@
+/// The small tables that the tables of Apple Advanced Typography are made of:
+/// those with a value for each glyph, and those that drive a machine over the
+/// glyphs of a text.
+///
+/// All places count from the start of a subtable, after its header. A subtable
+/// is handed over as a slice of its own, so that nothing after it is read.
+namespace pmd.shape
+
+/// The glyph that stands where a glyph was deleted.
+priv const DELETED_GLYPH: u32 = 0xffff
+
+/// The number in the four bytes at `at`, or `None` past the end.
+@inline
+priv fn long_number_at(table: [u8], at: u64) -> Option<u64> {
+    if at + 4 > table.len() { return .None }
+    .Some(std.bytes.load_u32_be(table, at).to_u64())
+}
+
+/// A set of glyphs or of classes: a bit for each number, in pages of 512
+/// numbers. Only pages that have numbers of the set are kept.
+@derive(Default)
+priv struct NumberSet {
+    /// Where the bits of each page are, counted in pages from 1. A page without
+    /// numbers has 0.
+    pages: Vec<u32> = []
+    bits: Vec<u64> = []
+}
+
+priv const PAGE_WORDS: u64 = 8
+
+/// No glyph of a set has this number or one after it: a font states how many
+/// glyphs it has in at most three bytes.
+priv const END_OF_NUMBERS: u32 = 0x100_0000
+
+@inline
+priv fn has_number(set: NumberSet, number: u32) -> bool {
+    let page = (number >> 9).to_u64()
+    if page >= set.pages.len() { return false }
+    let place = set.pages[page].to_u64()
+    if place == 0 { return false }
+    let word = PAGE_WORDS * (place - 1) + (number >> 6 & 7).to_u64()
+    set.bits[word] >> (number & 63) & 1 != 0
+}
+
+/// Where the bits of a page start. The page is added if the set lacks it.
+priv fn page_of_set(mut set: NumberSet, page: u64) -> u64 {
+    if page >= set.pages.len() {
+        set.pages.reserve(page + 1 - set.pages.len())
+        while set.pages.len() <= page { set.pages.push(0) }
+    }
+    if set.pages[page] == 0 {
+        for _ in 0..PAGE_WORDS { set.bits.push(0) }
+        set.pages[page] = (set.bits.len() / PAGE_WORDS).to_u32()
+    }
+    PAGE_WORDS * (set.pages[page].to_u64() - 1)
+}
+
+/// How many pages the set keeps.
+priv fn page_count(set: NumberSet) -> u64 { set.bits.len() / PAGE_WORDS }
+
+priv fn add_number(mut set: NumberSet, number: u32) { add_numbers(mut set, number, number) }
+
+/// Adds the numbers from `first` to `last`.
+priv fn add_numbers(mut set: NumberSet, first: u32, last: u32) {
+    for word in (first >> 6)..(last >> 6) + 1 {
+        let bits: u64 = std.u64.MAX
+        if word == first >> 6 { bits <<= first & 63 }
+        if word == last >> 6 { bits &= std.u64.MAX >> (63 - (last & 63)) }
+        let at = page_of_set(mut set, (word >> 3).to_u64()) + (word & 7).to_u64()
+        set.bits[at] |= bits
+    }
+}
+
+/// Whether a number is in both sets.
+priv fn do_sets_meet(a: NumberSet, b: NumberSet) -> bool {
+    for page in 0..std.num.min(a.pages.len(), b.pages.len()) {
+        let in_a = a.pages[page].to_u64()
+        let in_b = b.pages[page].to_u64()
+        if in_a == 0 || in_b == 0 { continue }
+        for i in 0..PAGE_WORDS {
+            let both = a.bits[PAGE_WORDS * (in_a - 1) + i] & b.bits[PAGE_WORDS * (in_b - 1) + i]
+            if both != 0 { return true }
+        }
+    }
+    false
+}
+
+/// How the values of a table are listed.
+@derive(Copy, Eq, Show)
+priv enum ValueFormat {
+    /// One for each glyph, from the first glyph of the font on.
+    All
+    /// One for all glyphs of a range.
+    Ranges
+    /// One for each glyph of a range, in a row of the range.
+    RangeRows
+    /// Glyph by glyph.
+    Single
+    /// One for each glyph from some glyph on.
+    Row
+    /// The same, but the table tells how long a value is.
+    SizedRow
+}
+
+/// A table that has a value for each glyph, or for some of them.
+@derive(Copy, Eq, Show)
+priv struct GlyphValues {
+    format: ValueFormat
+    /// Where the table starts, and where the list in it does.
+    start: u64
+    list: u64
+    /// How many parts the list has.
+    count: u64
+    /// The first glyph of a row.
+    first: u32 = 0
+    /// How many bytes a value of a row has: 0 if the row cannot be read.
+    unit: u64 = 0
+    /// How many bytes a value has when it is used: 2 or 4.
+    size: u64
+}
+
+/// The table at `at`, or `None` if it cannot be read. A list that is not whole
+/// is empty.
+priv fn glyph_values(table: [u8], at: u64, size: u64) -> Option<GlyphValues> {
+    let format = number_at(table, at)?
+    let len = table.len() - at
+    match format {
+        0 => .Some(GlyphValues {
+            format: .All, start: at, list: at + 2, count: (len - 2) / size, unit: size, size,
+        })
+        2 | 4 | 6 => {
+            if len < 12 { return .None }
+            let unit = std.bytes.load_u16_be(table, at + 2).to_u64()
+            let count = std.bytes.load_u16_be(table, at + 4).to_u64()
+            let format: ValueFormat = match format { 2 => .Ranges, 4 => .RangeRows, _ => .Single }
+            let part = value_part_len(format, size)
+            // The parts of the second kind have only one length.
+            if format is .RangeRows { unit = part }
+            if unit < part || 12 + unit * count > len { count = 0 }
+            .Some(GlyphValues { format, start: at, list: at + 12, count, size })
+        }
+        8 => {
+            if len < 6 { return .None }
+            let first = std.bytes.load_u16_be(table, at + 2).to_u32()
+            let count = std.bytes.load_u16_be(table, at + 4).to_u64()
+            if 6 + 2 * count > len { count = 0 }
+            .Some(GlyphValues { format: .Row, start: at, list: at + 6, count, first, unit: 2, size })
+        }
+        10 => {
+            if len < 8 { return .None }
+            let unit = std.bytes.load_u16_be(table, at + 2).to_u64()
+            let first = std.bytes.load_u16_be(table, at + 4).to_u32()
+            let count = std.bytes.load_u16_be(table, at + 6).to_u64()
+            let can_be_read = (unit == 1 || unit == 2 || unit == 4) && 8 + unit * count <= len
+            if !can_be_read { unit = 0 }
+            .Some(GlyphValues { format: .SizedRow, start: at, list: at + 8, count, first, unit, size })
+        }
+        _ => .None
+    }
+}
+
+/// How many bytes a part of the list has.
+priv fn value_part_len(format: ValueFormat, size: u64) -> u64 {
+    match format {
+        .Ranges => 4 + size
+        .RangeRows => 6
+        .Single => 2 + size
+        .All | .Row | .SizedRow => size
+    }
+}
+
+/// The value of a glyph, or `None` if the table has none for it.
+priv fn value_of_glyph(table: [u8], values: GlyphValues, glyph: u32) -> Option<u32> {
+    if glyph > 0xffff { return .None }
+    match values.format {
+        .All | .Row | .SizedRow => {
+            if glyph < values.first || values.unit == 0 { return .None }
+            let i = (glyph - values.first).to_u64()
+            if i >= values.count { return .None }
+            let value = load_value(table, values.list + values.unit * i, values.unit)
+            .Some(if values.size == 2 { value & 0xffff } else { value })
+        }
+        .Ranges => .Some(load_value(table, range_of_glyph(table, values, glyph)? + 4, values.size))
+        .RangeRows => {
+            let range = range_of_glyph(table, values, glyph)?
+            let i = glyph - std.bytes.load_u16_be(table, range + 2).to_u32()
+            let row = values.start + std.bytes.load_u16_be(table, range + 4).to_u64()
+            let at = row + values.size * i.to_u64()
+            if at + values.size > table.len() { return .None }
+            .Some(load_value(table, at, values.size))
+        }
+        .Single => {
+            let at = part_before_glyph(table, values, glyph, 0)?
+            if std.bytes.load_u16_be(table, at) != glyph { return .None }
+            .Some(load_value(table, at + 2, values.size))
+        }
+    }
+}
+
+/// The number of `size` bytes at `at`.
+@inline
+priv fn load_value(table: [u8], at: u64, size: u64) -> u32 {
+    match size {
+        1 => table[at].to_u32()
+        2 => std.bytes.load_u16_be(table, at).to_u32()
+        _ => std.bytes.load_u32_be(table, at)
+    }
+}
+
+/// Where the range is that has `glyph`. A range is its last glyph and its first
+/// one.
+priv fn range_of_glyph(table: [u8], values: GlyphValues, glyph: u32) -> Option<u64> {
+    let range = part_before_glyph(table, values, glyph, 2)?
+    let has_glyph = std.bytes.load_u16_be(table, range + 2) <= glyph
+        && std.bytes.load_u16_be(table, range) >= glyph
+    if has_glyph { .Some(range) } else { .None }
+}
+
+/// Where the last part of a sorted list is whose glyph is not after `glyph`, or
+/// else the first part. The glyph of a part is at `place` in it.
+///
+/// A list that is not sorted gives what this way to halve it comes upon. Other
+/// shapers halve it in the same way.
+priv fn part_before_glyph(table: [u8], values: GlyphValues, glyph: u32, place: u64) -> Option<u64> {
+    if values.count == 0 { return .None }
+    let len = value_part_len(values.format, values.size)
+    let low = values.list
+    let size = values.count
+    while size > 1 {
+        let half = size / 2
+        let middle = low + len * half
+        if std.bytes.load_u16_be(table, middle + place) <= glyph { low = middle }
+        size -= half
+    }
+    .Some(low)
+}
+
+/// The glyphs that the table has a value for. A table with a value for each
+/// glyph has all the `glyph_count` glyphs of the font.
+priv fn glyphs_with_values(table: [u8], values: GlyphValues, glyph_count: u32) -> NumberSet {
+    let set = NumberSet.default()
+    match values.format {
+        .All => add_numbers(mut set, 0, glyph_count.saturating_sub(1))
+        .Ranges | .RangeRows => {
+            let len = value_part_len(values.format, values.size)
+            add_glyph_ranges(mut set, [glyph_range(table, values.list + len * i) for i in 0..values.count])
+        }
+        .Single => for i in 0..values.count {
+            let at = values.list + value_part_len(.Single, values.size) * i
+            let glyph = std.bytes.load_u16_be(table, at).to_u32()
+            if glyph != DELETED_GLYPH { add_number(mut set, glyph) }
+        }
+        .Row | .SizedRow => if values.first != DELETED_GLYPH {
+            // A row without values counts as one of one value.
+            let after = values.first + std.num.max(values.count, 1).to_u32()
+            add_numbers(mut set, values.first, after - 1)
+        }
+    }
+    set
+}
+
+/// Adds the glyphs whose value is one to `keep`.
+priv fn add_glyphs_by_value(
+    mut set: NumberSet,
+    table: [u8],
+    values: GlyphValues,
+    glyph_count: u32,
+    keep: u32 -> bool,
+) {
+    let len = value_part_len(values.format, values.size)
+    match values.format {
+        .All => {
+            let count = std.num.min(values.count, glyph_count.to_u64())
+            add_glyphs_of_row(mut set, table, values, count, keep)
+        }
+        .Ranges => {
+            let ranges: Vec<GlyphRange> = []
+            for i in 0..values.count {
+                let at = values.list + len * i
+                if keep(load_value(table, at + 4, values.size)) { ranges.push(glyph_range(table, at)) }
+            }
+            add_glyph_ranges(mut set, ranges)
+        }
+        .RangeRows => add_glyphs_of_range_rows(mut set, table, values, keep)
+        .Single => for i in 0..values.count {
+            let at = values.list + len * i
+            let glyph = std.bytes.load_u16_be(table, at).to_u32()
+            if glyph != DELETED_GLYPH && keep(load_value(table, at + 2, values.size)) {
+                add_number(mut set, glyph)
+            }
+        }
+        .Row => add_glyphs_of_row(mut set, table, values, values.count, keep)
+        .SizedRow => {
+            // No glyph has a number that is longer than two bytes.
+            let count = std.num.min(values.count, (0x1_0000 - values.first).to_u64())
+            add_glyphs_of_row(mut set, table, values, count, keep)
+        }
+    }
+}
+
+/// Adds those of the first `count` glyphs of a row whose value is one to `keep`.
+priv fn add_glyphs_of_row(
+    mut set: NumberSet,
+    table: [u8],
+    values: GlyphValues,
+    count: u64,
+    keep: u32 -> bool,
+) {
+    if values.unit == 0 || values.first == DELETED_GLYPH { return }
+    for i in 0..count {
+        let value = load_value(table, values.list + values.unit * i, values.unit)
+        if values.size == 2 { value &= 0xffff }
+        if keep(value) { add_number(mut set, values.first + i.to_u32()) }
+    }
+}
+
+/// Adds the glyphs of ranges with a value for each glyph. Of ranges that
+/// overlap or are not sorted, all glyphs of the later ones are added, so that
+/// no glyph is looked at twice.
+priv fn add_glyphs_of_range_rows(
+    mut set: NumberSet,
+    table: [u8],
+    values: GlyphValues,
+    keep: u32 -> bool,
+) {
+    let next: u32 = 0
+    let rest: Vec<GlyphRange> = []
+    for i in 0..values.count {
+        let at = values.list + value_part_len(.RangeRows, values.size) * i
+        let range = glyph_range(table, at)
+        if range.first == DELETED_GLYPH || range.first > range.last { continue }
+        if range.first < next {
+            rest.push(range)
+            continue
+        }
+        next = range.last + 1
+        let row = values.start + std.bytes.load_u16_be(table, at + 4).to_u64()
+        let count = (range.last - range.first).to_u64() + 1
+        if row + values.size * count > table.len() { continue }
+        for k in 0..count {
+            let value = load_value(table, row + values.size * k, values.size)
+            if keep(value) { add_number(mut set, range.first + k.to_u32()) }
+        }
+    }
+    add_glyph_ranges(mut set, rest)
+}
+
+@derive(Copy, Eq, Ord)
+priv struct GlyphRange { first: u32, last: u32 }
+
+/// The range at `at`: its last glyph, then its first one.
+priv fn glyph_range(table: [u8], at: u64) -> GlyphRange {
+    GlyphRange {
+        first: std.bytes.load_u16_be(table, at + 2).to_u32()
+        last: std.bytes.load_u16_be(table, at).to_u32()
+    }
+}
+
+/// Adds the glyphs of ranges, each of them once: a small table can have
+/// thousands of ranges with all glyphs.
+priv fn add_glyph_ranges(mut set: NumberSet, ranges: [GlyphRange]) {
+    let sorted = [range for range in ranges if range.first != DELETED_GLYPH && range.first <= range.last]
+    sorted.sort_unstable()
+    let next: u32 = 0
+    for range in sorted {
+        if range.last < next { continue }
+        add_numbers(mut set, std.num.max(range.first, next), range.last)
+        next = range.last + 1
+    }
+}
+
+/// The classes that all machines have: that of the end of the text, that of
+/// glyphs without a class, and that of deleted glyphs.
+priv const END_CLASS: u32 = 0
+priv const OTHER_CLASS: u32 = 1
+priv const DELETED_CLASS: u32 = 2
+
+/// What a machine is for.
+@derive(Copy, Eq, Show)
+priv enum MachineTask {
+    /// To put glyphs in another order.
+    Rearrange
+    /// To put other glyphs in the place of single ones.
+    Replace
+    /// To make ligatures.
+    Ligate
+    /// To add glyphs.
+    Insert
+    /// To move glyphs nearer to each other, or away.
+    Kern
+    /// To attach glyphs to others.
+    Attach
+}
+
+/// A table that drives a machine. It has a row for each state of the machine,
+/// with a cell for each class of glyphs that names an entry: what to do at a
+/// glyph of the class.
+@derive(Eq, Show)
+priv struct AppleMachine {
+    task: MachineTask
+    /// Whether the table is one of `mort` or `kern`, whose numbers are shorter
+    /// than those of `morx` and `kerx`.
+    is_old: bool
+    /// How many classes there are.
+    classes: u64
+    /// The class of each glyph.
+    values: GlyphValues
+    /// Where the cells start, and where the entries do.
+    cells: u64
+    entries: u64
+    entry_len: u64
+}
+
+/// What a machine does at a glyph.
+@derive(Copy, Eq, Show)
+priv struct MachineEntry {
+    /// The state it goes to. The first state is 0, and an old table can have
+    /// some before it.
+    state: i64
+    flags: u32
+    /// The numbers that go with what is done, for some machines.
+    first: u32 = 0
+    second: u32 = 0
+    /// Whether glyphs are changed, and not only noted.
+    acts: bool
+}
+
+/// The glyph is noted for a later entry.
+priv const ENTRY_NOTES: u32 = 0x8000
+/// The machine stays at the glyph.
+priv const ENTRY_STAYS: u32 = 0x4000
+
+priv fn does_advance(entry: MachineEntry) -> bool { entry.flags & ENTRY_STAYS == 0 }
+
+/// The machine at the start of a subtable of `morx` or `kerx`, or `None` if it
+/// cannot be read.
+priv fn apple_machine(table: [u8], task: MachineTask) -> Option<AppleMachine> {
+    if table.len() < 16 { return .None }
+    let values = glyph_values(table, long_place_at(table, 4)?, 2)?
+    let cells = long_place_at(table, 8)?
+    let entries = long_place_at(table, 12)?
+    let entry_len = machine_entry_len(task, false)
+    let classes = std.bytes.load_u32_be(table, 0).to_u64()
+    .Some(AppleMachine { task, is_old: false, classes, values, cells, entries, entry_len })
+}
+
+/// The place that the four bytes at `at` give, or `None` if they give none in
+/// the table.
+priv fn long_place_at(table: [u8], at: u64) -> Option<u64> {
+    let place = long_number_at(table, at)?
+    if place == 0 || place > table.len() { .None } else { .Some(place) }
+}
+
+/// The machine at the start of a subtable of `mort` or `kern`, or `None` if it
+/// cannot be read.
+priv fn old_machine(table: [u8], task: MachineTask) -> Option<AppleMachine> {
+    if table.len() < 8 { return .None }
+    let classes = std.bytes.load_u16_be(table, 0).to_u64()
+    if classes == 0 { return .None }
+    let list = place_at(table, 0, 2)?
+    if list + 4 > table.len() { return .None }
+    let first = std.bytes.load_u16_be(table, list).to_u32()
+    let count = std.bytes.load_u16_be(table, list + 2).to_u64()
+    if list + 4 + count > table.len() { count = 0 }
+    let values = GlyphValues { format: .Row, start: list, list: list + 4, count, first, unit: 1, size: 2 }
+    let cells = place_at(table, 0, 4)?
+    let entries = place_at(table, 0, 6)?
+    let entry_len = machine_entry_len(task, true)
+    .Some(AppleMachine { task, is_old: true, classes, values, cells, entries, entry_len })
+}
+
+/// How many bytes an entry has: the state and the flags, and the numbers that
+/// go with them.
+priv fn machine_entry_len(task: MachineTask, is_old: bool) -> u64 {
+    match task {
+        .Rearrange => 4
+        .Replace | .Insert => 8
+        .Ligate | .Kern | .Attach => if is_old { 4 } else { 6 }
+    }
+}
+
+/// The class of a glyph.
+@inline
+priv fn class_in_machine(table: [u8], machine: AppleMachine, glyph: u32) -> u32 {
+    if glyph == DELETED_GLYPH { return DELETED_CLASS }
+    value_of_glyph(table, machine.values, glyph) ?? OTHER_CLASS
+}
+
+/// The entry for a glyph of `class` when the machine is in `state`, or `None`
+/// if the table has none.
+priv fn machine_entry(table: [u8], machine: AppleMachine, state: i64, class: u32) -> Option<MachineEntry> {
+    let column = (if class < machine.classes { class } else { OTHER_CLASS }).to_i64()
+    let cell = state * machine.classes.to_i64() + column
+    let number: u64 = 0
+    if machine.is_old {
+        // The rows of the states before the first one come before the others.
+        let at = machine.cells.to_i64() + cell
+        if at < 0 || at >= table.len().to_i64() { return .None }
+        number = table[at.to_u64()].to_u64()
+    } else {
+        if state < 0 { return .None }
+        number = number_at(table, machine.cells + 2 * cell.to_u64())?
+    }
+    let at = machine.entries + machine.entry_len * number
+    if at + machine.entry_len > table.len() { return .None }
+    let next = std.bytes.load_u16_be(table, at).to_i64()
+    // An old table has the place of the row in place of its number.
+    if machine.is_old { next = (next - machine.cells.to_i64()) / machine.classes.to_i64() }
+    let flags = std.bytes.load_u16_be(table, at + 2).to_u32()
+    let first = if machine.entry_len > 4 { std.bytes.load_u16_be(table, at + 4).to_u32() } else { 0 }
+    let second = if machine.entry_len > 6 { std.bytes.load_u16_be(table, at + 6).to_u32() } else { 0 }
+    let acts = does_entry_act(machine.task, machine.is_old, flags, first, second)
+    .Some(MachineEntry { state: next, flags, first, second, acts })
+}
+
+priv fn does_entry_act(task: MachineTask, is_old: bool, flags: u32, first: u32, second: u32) -> bool {
+    match task {
+        .Rearrange => flags & 0xf != 0
+        .Replace => {
+            let nothing: u32 = if is_old { 0 } else { 0xffff }
+            first != nothing || second != nothing
+        }
+        .Ligate => flags & (if is_old { 0x3fff } else { 0x2000 }) != 0
+        .Insert => flags & 0x3ff != 0 && (first != 0xffff || second != 0xffff)
+        .Kern => if is_old { flags & 0x3fff != 0 } else { first != 0xffff }
+        .Attach => first != 0xffff
+    }
+}
+
+/// How many cells the machine has. They go on to the end of the subtable.
+priv fn cell_count(table: [u8], machine: AppleMachine) -> u64 {
+    (table.len() - machine.cells) / if machine.is_old { 1 } else { 2 }
+}
+
+/// How many classes can have an entry. A table can state more of them than it
+/// has cells.
+priv fn usable_class_count(table: [u8], machine: AppleMachine) -> u64 {
+    if machine.is_old { return std.num.min(machine.classes, 0x100) }
+    std.num.min(std.num.min(machine.classes, cell_count(table, machine)), 0x1_0000)
+}
+
+/// The glyphs at which a machine leaves its first state, or does something. The
+/// machine has nothing to do in a text without them. Glyphs from `glyph_count`
+/// on are left out if the table is an old one.
+priv fn starting_glyphs(table: [u8], machine: AppleMachine, glyph_count: u32) -> NumberSet {
+    let classes = NumberSet.default()
+    for class in 0..usable_class_count(table, machine).to_u32() {
+        let .Some(entry) = machine_entry(table, machine, 0, class) else { continue }
+        let is_idle = entry.state == 0 && entry.flags & ENTRY_NOTES == 0 && !entry.acts
+        if !is_idle { add_number(mut classes, class) }
+    }
+    glyphs_of_classes(table, machine, glyph_count, classes)
+}
+
+/// The glyphs that have one of these classes.
+priv fn glyphs_of_classes(
+    table: [u8],
+    machine: AppleMachine,
+    glyph_count: u32,
+    classes: NumberSet,
+) -> NumberSet {
+    let set = NumberSet.default()
+    if has_number(classes, DELETED_CLASS) { add_number(mut set, DELETED_GLYPH) }
+    let values = machine.values
+    if machine.is_old {
+        for i in 0..values.count {
+            let glyph = values.first + i.to_u32()
+            if glyph >= glyph_count { break }
+            if has_number(classes, table[values.list + i].to_u32()) { add_number(mut set, glyph) }
+        }
+    } else {
+        add_glyphs_by_value(mut set, table, values, glyph_count, { class => has_number(classes, class) })
+    }
+    set
+}
+
+/// The glyphs at which a machine does something, in any of its states. `None`
+/// if a text without them may be changed all the same, because the machine does
+/// something at the end of the text or at glyphs without a class. Tables that
+/// are damaged or have very many classes are not looked at.
+priv fn acting_glyphs(table: [u8], machine: AppleMachine, glyph_count: u32) -> Option<NumberSet> {
+    if machine.is_old || machine.classes < 4 || machine.classes > 512 { return .None }
+    let acting = NumberSet.default()
+    let known = NumberSet.default()
+    add_number(mut known, 0)
+    let states: Vec<i64> = [0]
+    while (try states.pop()).ok() is .Some(state) {
+        for class in 0..machine.classes.to_u32() {
+            let entry = machine_entry(table, machine, state, class)?
+            if entry.acts {
+                if class == END_CLASS || class == OTHER_CLASS { return .None }
+                add_number(mut acting, class)
+            }
+            let next = entry.state.to_u32()
+            if !has_number(known, next) {
+                add_number(mut known, next)
+                states.push(entry.state)
+            }
+        }
+    }
+    .Some(glyphs_of_classes(table, machine, glyph_count, acting))
+}
+
+/// Whether the text could have started at the current glyph and be shown the
+/// same. `state` is where the machine was before, and `entry` what it does at
+/// the glyph, whose class is `class`.
+priv fn could_start_here(
+    table: [u8],
+    machine: AppleMachine,
+    state: i64,
+    class: u32,
+    entry: MachineEntry,
+) -> bool {
+    if entry.acts { return false }
+    let is_at_start = state == 0 || entry.state == 0 && !does_advance(entry)
+    if !is_at_start {
+        // From the first state it would have to come to the same.
+        let .Some(other) = machine_entry(table, machine, 0, class) else { return false }
+        let is_same = !other.acts && other.state == entry.state
+            && does_advance(other) == does_advance(entry)
+        if !is_same { return false }
+    }
+    can_end_in(table, machine, state)
+}
+
+/// Whether nothing would be done if the text ended while the machine is in this
+/// state.
+priv fn can_end_in(table: [u8], machine: AppleMachine, state: i64) -> bool {
+    match machine_entry(table, machine, state, END_CLASS) {
+        .Some(entry) => !entry.acts && (state < 64 || machine.classes > 0)
+        .None => state < 64
+    }
+}
