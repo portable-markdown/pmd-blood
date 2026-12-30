@@ -99,7 +99,8 @@ blood run tools/compare.blood -- build/pmd ~/.cargo/bin/pmd spec/samples/*.pmd s
 
 These differences are known:
 
-- **Outlines in the table `VARC`.** The specification allows TrueType and CFF outlines only, and the Rust program draws these too. This one does not.
+- **Fonts that the specification does not allow.** It allows TrueType and CFF outlines, and no colour fonts. The Rust program also draws outlines from the table `VARC`, and in a colour font that does not say where accents go, it puts them by the pictures of the letters. This one does neither.
+- **Some damaged fonts.** When the tables of a font are broken in certain ways, `harfrust` reaches a limit, and what it gives then depends on the texts that it shaped before. Glyphs and their places can differ there. Working fonts stay far below these limits.
 - **Arcs in an SVG image.** The last digit of a point on an arc can differ, because a sine is rounded in another way.
 - **A reader that stops early.** When the program that reads the output ends first, as in `pmd json notes.pmd | head -1`, this one ends quietly and the Rust one panics.
 - **Disks on a Mac that are not APFS.** A file that is replaced there loses its Finder tags.
