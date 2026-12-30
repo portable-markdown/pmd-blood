@@ -1,0 +1,171 @@
+/// Places marks for fonts that do not say where they go: above, below or beside
+/// the letter before them, by the boxes around what the glyphs show.
+///
+/// The side comes from the combining class of a mark, which is a number that
+/// Unicode has fixed.
+namespace pmd.shape
+
+/// Finds the sides of Arabic marks, which can stand in a text of any script.
+/// Their classes only tell in which order they go.
+priv fn find_sides_of_marks(mut b: ShapeBuffer) {
+    for i in 0..b.info.len() {
+        if !(b.info[i].kind is .NonspacingMark) { continue }
+        match b.info[i].detail {
+            27 | 28 | 29 | 31 | 32 | 34 | 35 => b.info[i].detail = 230
+            30 | 33 => b.info[i].detail = 220
+            _ => {}
+        }
+    }
+}
+
+/// Places all marks by the letters that they follow. `moves_zeroed` is whether
+/// a mark that loses its width moves back by it.
+priv fn place_marks(mut b: ShapeBuffer, font: Font, moves_zeroed: bool) {
+    let start: u64 = 0
+    for i in 1..=b.info.len() {
+        if i < b.info.len() && belongs_to_letter(b.info[i]) { continue }
+        // At the start of a text there can be marks without a letter.
+        while start < i && is_mark_kind(b.info[start].kind) { start += 1 }
+        if start + 1 < i { place_marks_of_letter(mut b, font, start, i, moves_zeroed) }
+        start = i
+    }
+}
+
+/// Whether a glyph is a mark, or shows nothing and does not part a mark from
+/// its letter.
+priv fn belongs_to_letter(info: GlyphInfo) -> bool {
+    is_mark_kind(info.kind) || is_hidden(info) || is_ignorable(info)
+}
+
+/// Places the marks after the letter at `at`, up to before `end`.
+priv fn place_marks_of_letter(
+    mut b: ShapeBuffer,
+    font: Font,
+    at: u64,
+    end: u64,
+    moves_zeroed: bool,
+) {
+    let letter = b.info[at]
+    let position = b.positions[at]
+    let .Some(box) = glyph_box(font, letter.glyph) else {
+        return take_widths_of_marks(mut b, at + 1, end, moves_zeroed)
+    }
+    // Marks stand over the middle of the width, and not of the ink. This looks
+    // better, and a space has no ink.
+    box.left = position.x
+    box.width = glyph_advance(font, letter.glyph)
+    box.top = box.top.saturating_add(position.y)
+    let gap = font.units_per_em().to_i32() / 16
+    let letters = ligature_letters(letter).to_i32()
+    // The box of the letter that a mark is on, and what is left of it when the
+    // marks before it on the same side are placed.
+    let letter_box = box
+    let free = box
+    let last_part: i32 = -1
+    let last_class: u8 = 255
+    // From where the pen is back to where it was before the letter.
+    let back = 0i32.saturating_sub(position.advance)
+    for i in at + 1..end {
+        let info = b.info[i]
+        let class = mark_order(info)
+        if class == 0 {
+            back = back.saturating_sub(b.positions[i].advance)
+            continue
+        }
+        if letters > 1 {
+            // A mark that is on no letter of the ligature goes to the last one.
+            let part = ligature_part(info).to_i32() - 1
+            let is_on_it = ligature_id(letter) != 0 && ligature_id(letter) == ligature_id(info)
+            if !is_on_it || part >= letters { part = letters - 1 }
+            if part != last_part {
+                last_part = part
+                last_class = 255
+                letter_box = part_of_box(box, part, letters)
+            }
+        }
+        if class != last_class {
+            last_class = class
+            free = letter_box
+        }
+        let place = b.positions[i]
+        if glyph_box(font, info.glyph) is .Some(mark) {
+            place_mark(mut place, mut free, mark, class, gap)
+        }
+        place.x = place.x.saturating_add(back)
+        place.advance = 0
+        b.positions[i] = place
+    }
+}
+
+/// One of the `count` parts that a box is cut into from left to right.
+priv fn part_of_box(box: GlyphBox, part: i32, count: i32) -> GlyphBox {
+    let shift = part.to_i64() * box.width.to_i64() / count.to_i64()
+    let left = std.num.clamp(box.left.to_i64() + shift, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())
+    GlyphBox { left: left.to_i32(), width: box.width / count, ..box }
+}
+
+/// Takes the widths away from marks on a letter that has no box.
+priv fn take_widths_of_marks(mut b: ShapeBuffer, start: u64, end: u64, moves_zeroed: bool) {
+    for i in start..end {
+        if !(b.info[i].kind is .NonspacingMark) { continue }
+        let position = b.positions[i]
+        if moves_zeroed { position.x = position.x.saturating_sub(position.advance) }
+        position.advance = 0
+        b.positions[i] = position
+    }
+}
+
+/// Places a mark with the box `mark` around the box `free`, and lets that grow
+/// by the mark. `gap` is how far a mark is from what is under it.
+priv fn place_mark(
+    mut position: GlyphPosition,
+    mut free: GlyphBox,
+    mark: GlyphBox,
+    class: u8,
+    gap: i32,
+) {
+    let right = free.left.saturating_add(free.width)
+    let left = match class {
+        // Over two letters: the middle of the mark is where the first one ends.
+        233 | 234 => right.saturating_sub(mark.width / 2)
+        // On the left and on the right.
+        200 | 218 | 228 => free.left
+        216 | 222 | 232 => right.saturating_sub(mark.width)
+        _ => free.left.saturating_add(free.width.saturating_sub(mark.width) / 2)
+    }
+    position.x = left.saturating_sub(mark.left)
+    position.y = 0
+    let has_gap = !(class == 200 || class == 202 || class == 214 || class == 216)
+    match class {
+        // Below.
+        200 | 202 | 218 | 220 | 222 | 233 => {
+            if has_gap { free.height = free.height.saturating_sub(gap) }
+            position.y = free.top.saturating_add(free.height).saturating_sub(mark.top)
+            // The mark does not move up.
+            if (gap > 0) == (position.y > 0) {
+                free.height = free.height.saturating_sub(position.y)
+                position.y = 0
+            }
+            free.height = free.height.saturating_add(mark.height)
+        }
+        // Above.
+        214 | 216 | 228 | 230 | 232 | 234 => {
+            if has_gap {
+                free.top = free.top.saturating_add(gap)
+                free.height = free.height.saturating_sub(gap)
+            }
+            position.y = free.top.saturating_sub(mark.top.saturating_add(mark.height))
+            // The mark moves down only half the way.
+            if (gap > 0) != (position.y > 0) {
+                let up = -(position.y / 2)
+                free.top = free.top.saturating_add(up)
+                free.height = free.height.saturating_sub(up)
+                position.y = position.y.saturating_add(up)
+            }
+            free.top = free.top.saturating_sub(mark.height)
+            free.height = free.height.saturating_add(mark.height)
+        }
+        // A mark on the letter itself stays on the line.
+        _ => {}
+    }
+}

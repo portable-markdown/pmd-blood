@@ -27,6 +27,7 @@ pub fn shape(font: Font, text: str, script: Option<[u8; 4]>, features: [Feature]
     read_text(mut b, plan.global_mask)
     normalize(mut b, font, !plan.shapes_jamo)
     mark_fractions(mut b, plan)
+    if plan.places_marks { find_sides_of_marks(mut b) }
     classify_glyphs(mut b, font)
     apply_lookups(mut b, font, plan.gsub, false)
     place_glyphs(mut b, font, plan)
@@ -154,6 +155,7 @@ priv fn place_glyphs(mut b: ShapeBuffer, font: Font, plan: ShapePlan) {
     if plan.uses_gpos { apply_lookups(mut b, font, plan.gpos, true) }
     zero_widths(mut b, plan)
     if b.has_attachments { move_attached_glyphs(mut b) }
+    if plan.places_marks { place_marks(mut b, font, plan.moves_zeroed_marks) }
 }
 
 /// Takes the widths away from marks, and from glyphs that show nothing.
