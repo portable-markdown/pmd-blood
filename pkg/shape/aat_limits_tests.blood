@@ -1,0 +1,58 @@
+namespace pmd.shape
+
+test "the allowance grows with the tables between two limits" {
+    assert apple_allowance(0) == 4 << 20 && apple_allowance(16384) == 4 << 20
+    assert apple_allowance(16385) == (4 << 20) + 256
+    assert apple_allowance(1 << 30) == 128 << 20
+}
+
+test "a cost is paid as long as the allowance is enough" {
+    let allowance: u64 = 100
+    assert pay_for_notes(mut allowance, 40) && allowance == 60
+    assert !pay_for_notes(mut allowance, 61) && allowance == 60
+    assert pay_for_notes(mut allowance, 60) && allowance == 0
+    assert !pay_for_notes(mut allowance, 1) && pay_for_notes(mut allowance, 0)
+}
+
+test "a set costs as much as it has pages" {
+    let set = NumberSet.default()
+    assert set_cost(set) == 0
+    for n in [1u32, 3, 511, 512, 2000] { add_number(mut set, n) }
+    assert set_cost(set) == 3 * 80
+    add_numbers(mut set, 0, 0xfffe)
+    assert set_cost(set) == 128 * 80
+}
+
+/// A machine with this many classes, whose states have `cells` cells.
+priv fn cost_of_machine(classes: u32, cells: u64) -> u64 fails { std.NotFound } {
+    let words: Vec<u32> = [classes >> 16, classes & 0xffff, 0, 16, 0, 24, 0, 24, 8, 1, 1, 4]
+    for _ in 0..cells { words.push(0) }
+    let table = table_words(words)
+    machine_cost(table, apple_machine(table, .Rearrange).get()?)
+}
+
+test "a machine costs as much as it has classes and states" {
+    assert cost_of_machine(4, 4)? == 16
+    assert cost_of_machine(4, 4 * 64)? == 16
+    assert cost_of_machine(4, 4 * 64 + 1)? == 16 + 8
+    assert cost_of_machine(4, 4 * 128)? == 16 + 8
+    assert cost_of_machine(4, 4 * 128 + 1)? == 16 + 16
+    // It has no more classes than cells, and no fewer than two.
+    assert cost_of_machine(9, 5)? == 20
+    assert cost_of_machine(9, 1)? == 8
+    assert cost_of_machine(0, 1000)? == 8
+    assert cost_of_machine(1, 0x1_0000 + 9)? == 8 + 8 * 1023
+    assert cost_of_machine(std.u32.MAX, 0x1_0000 + 9)? == 4 * 0x1_0000
+}
+
+test "an old machine costs as much" {
+    let table = table_words(old_machine_words(0, []))
+    let machine = old_machine(table, .Kern).get()?
+    assert machine_cost(table, machine) == 4 * 7
+    // Its classes have one byte, and so have its cells.
+    let words: Vec<u32> = [300, 8, 12, 12, 1, 0]
+    for _ in 0..10000 { words.push(0) }
+    table = table_words(words)
+    machine = old_machine(table, .Kern).get()?
+    assert machine_cost(table, machine) == 4 * 256 + 8
+}

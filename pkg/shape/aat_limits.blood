@@ -1,0 +1,40 @@
+/// How much of the tables of Apple Advanced Typography is used.
+///
+/// Every subtable walks over the whole text, and the shaper keeps notes about
+/// each of them: the glyphs that it is about, and what its machine does first.
+/// A few bytes of a font can ask for a lot of notes. So there is a limit to the
+/// number of subtables, and an allowance for the notes. The cost of a note is
+/// counted as in other shapers, so that all of them leave the same subtables
+/// out.
+namespace pmd.shape
+
+/// A table that states more subtables is not used.
+priv const MAX_APPLE_SUBTABLES: u64 = 1024
+
+/// What the tables of a font may cost, by how many bytes they have.
+priv fn apple_allowance(len: u64) -> u64 {
+    let least: u64 = 4 << 20
+    let most: u64 = 128 << 20
+    std.num.min(std.num.max(256 * len, least), most)
+}
+
+/// Takes the cost from the allowance. Gives whether it was enough: if not, the
+/// subtable is left out, and all that follow it in its table.
+priv fn pay_for_notes(mut allowance: u64, cost: u64) -> bool {
+    if cost > allowance { return false }
+    allowance -= cost
+    true
+}
+
+/// The cost of a set of glyphs.
+priv fn set_cost(set: NumberSet) -> u64 { 80 * page_count(set) }
+
+/// The cost of the notes about a machine: what the first state does with each
+/// class, and whether a text may end in the states from the 64th on.
+priv fn machine_cost(table: [u8], machine: AppleMachine) -> u64 {
+    let cost = 4 * std.num.max(usable_class_count(table, machine), 2)
+    if machine.classes == 0 { return cost }
+    let rows = (cell_count(table, machine) + machine.classes - 1) / machine.classes
+    if rows > 64 { cost += 8 * ((std.num.min(rows, 0x1_0000) - 1) / 64) }
+    cost
+}
