@@ -1,0 +1,155 @@
+/// Works out the numbers of the table `CFF2` that depend on the axes of a font.
+/// Such a number has changes behind it, one for each of some regions in the
+/// space of the axes. The fonts here have no axes any more, which is the same
+/// as all of them at zero, and there a change counts in full or not at all.
+namespace pmd.shape
+
+/// The regions of a font.
+priv struct VariationStore {
+    /// Where the store is in the table.
+    start: u64
+    /// Whether the changes for each region count.
+    regions: Vec<bool>
+}
+
+/// Which changes the numbers of a program or a DICT have.
+@derive(Copy)
+priv struct CffBlend {
+    /// The number of the list with their regions, or `None` if no number can
+    /// have changes.
+    list: Option<u16> = .None
+    /// Where this list is in the table, and how many regions it has.
+    at: u64 = 0
+    len: u64 = 0
+}
+
+/// How many regions of a list have to be in the store before a number needs
+/// them.
+priv const EARLY_REGIONS: u64 = 16
+
+/// Reads the variation store at `start`, or gives `None` if no number can have
+/// changes with it. Its first eight bytes have to be in the table.
+priv fn variation_store(cff: [u8], start: u64) -> Option<VariationStore> {
+    let at = store_place(cff, start, start + 2, 4)?
+    let axes = std.bytes.load_u16_be(cff, at).to_u64()
+    let count = std.bytes.load_u16_be(cff, at + 2).to_u64()
+    let list = at + 4
+    let len = 6 * axes
+    // Regions without axes count as missing, as do those that are cut off.
+    if len == 0 || list + count * len > cff.len() { count = 0 }
+    let regions = [is_change_counted(cff[list + i * len..list + (i + 1) * len]) for i in 0..count]
+    .Some(VariationStore { start, regions })
+}
+
+/// The place that the store names at `at`, counted from its start, or `None`
+/// if it names none with `len` bytes.
+priv fn store_place(cff: [u8], start: u64, at: u64, len: u64) -> Option<u64> {
+    let distance = std.bytes.load_u32_be(cff, at).to_u64()
+    if distance == 0 || start + distance + len > cff.len() { return .None }
+    .Some(start + distance)
+}
+
+/// Whether the changes for a region count where all axes are at zero. It has
+/// three numbers for each axis: its start, its peak and its end.
+priv fn is_change_counted(axes: [u8]) -> bool {
+    for i in 0..axes.len() / 6 {
+        let start = std.bytes.load_i16_be(axes, 6 * i)
+        let peak = std.bytes.load_i16_be(axes, 6 * i + 2)
+        let end = std.bytes.load_i16_be(axes, 6 * i + 4)
+        // A change is whole at the peak, and gone at the ends and beyond. An
+        // axis does not matter if its peak is at zero, if it has both sides of
+        // zero, or if its numbers are in disorder.
+        let has_one_side = start >= 0 || end <= 0
+        if peak != 0 && has_one_side && start <= peak && peak <= end { return false }
+    }
+    true
+}
+
+/// The changes that numbers have before anything chooses others.
+priv fn first_blend(cff: [u8], glyphs: ProgramGlyphs, list: u16) -> CffBlend {
+    let .Some(store) = glyphs.store else { return CffBlend {} }
+    let .Some((at, len)) = region_list(cff, store, list) else { return CffBlend {} }
+    CffBlend { list: .Some(list), at, len }
+}
+
+/// Takes another list of regions for the changes to come. If that cannot be
+/// read it gives `None`, and numbers have no changes from then on.
+priv fn change_regions(
+    cff: [u8],
+    glyphs: ProgramGlyphs,
+    list: u16,
+    mut blend: CffBlend,
+) -> Option<()> {
+    if blend.list? == list { return .Some(()) }
+    blend = CffBlend { list: .Some(list) }
+    let .Some(store) = glyphs.store else { return .None }
+    let (at, len) = region_list(cff, store, list)?
+    blend.at = at
+    blend.len = len
+    .Some(())
+}
+
+/// Does the same in a DICT, where the first number on the stack says which list
+/// it is. Gives the number of the list for the programs, if there is one.
+priv fn change_dict_regions(
+    cff: [u8],
+    glyphs: ProgramGlyphs,
+    mut reader: DictReader,
+    mut blend: CffBlend,
+) -> Option<u16> {
+    change_regions(cff, glyphs, cff_whole_at(reader.stack, 0)?.to_u16(), mut blend)?
+    let last = pop_cff_whole(mut reader.stack)
+    end_dict_entry(mut reader)
+    .Some(last?.to_u16())
+}
+
+/// Where the list of regions with this number is, and how many it has.
+priv fn region_list(cff: [u8], store: VariationStore, list: u16) -> Option<(u64, u64)> {
+    let count = std.bytes.load_u16_be(cff, store.start + 6)
+    let places = store.start + 8
+    if list >= count || places + 4 * count.to_u64() > cff.len() { return .None }
+    let at = store_place(cff, store.start, places + 4 * list.to_u64(), 6)?
+    let len = std.bytes.load_u16_be(cff, at + 4).to_u64()
+    at += 6
+    // A list that is cut off is as good as empty.
+    if at + 2 * len > cff.len() { return .Some((at, 0)) }
+    for i in 0..std.num.min(len, EARLY_REGIONS) { is_region_counted(cff, store, at + 2 * i)? }
+    // The stack has no room for the changes of a number with more regions.
+    .Some((at, std.num.min(len, MAX_CFF_NUMBERS)))
+}
+
+/// Whether the changes for the region with the number at `at` count, or `None`
+/// if there is no such region.
+priv fn is_region_counted(cff: [u8], store: VariationStore, at: u64) -> Option<bool> {
+    let i = std.bytes.load_u16_be(cff, at).to_u64()
+    if i < store.regions.len() { .Some(store.regions[i]) } else { .None }
+}
+
+/// Changes the last numbers of the stack. It has the numbers first, then all
+/// changes of the first number and so on, and how many numbers there are on
+/// top. Only the numbers stay. Gives `None` if this makes no sense.
+priv fn blend_cff_numbers(
+    cff: [u8],
+    glyphs: ProgramGlyphs,
+    blend: CffBlend,
+    mut stack: CffStack,
+) -> Option<()> {
+    let .Some(store) = glyphs.store else { return .None }
+    if blend.list.is_none() { return .None }
+    let count = pop_cff_whole(mut stack)?.to_u64()
+    if count > stack.len || count * (blend.len + 1) > stack.len { return .None }
+    let start = stack.len - count * (blend.len + 1)
+    let changes = start + count
+    for i in start..stack.len {
+        stack.numbers[i] = CffNumber { bits: cff_fixed_at(stack, i), is_fixed: true }
+    }
+    for change in 0..blend.len {
+        if !is_region_counted(cff, store, blend.at + 2 * change)? { continue }
+        for i in 0..count {
+            let bits = stack.numbers[changes + blend.len * i + change].bits
+            stack.numbers[start + i].bits = stack.numbers[start + i].bits.wrapping_add(bits)
+        }
+    }
+    stack.len = changes
+    .Some(())
+}

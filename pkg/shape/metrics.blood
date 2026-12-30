@@ -52,7 +52,7 @@ priv fn box_of_program(data: [u8], glyphs: ProgramGlyphs, glyph: u32) -> Option<
     let cff = data[glyphs.table.start..glyphs.table.end]
     let font = font_of_glyph(cff, glyphs, glyph.to_u64())?
     let program = cff_entry(cff, glyphs.programs, glyph.to_u64())?
-    let run = program_run(font)
+    let run = program_run(cff, glyphs, font)
     run_glyph(cff, glyphs, program, mut run)?
     end_contour(mut run.pen)
     let .Some(bounds) = run.pen.bounds else { return .Some(GlyphBox {}) }

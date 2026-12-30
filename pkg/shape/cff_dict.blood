@@ -24,6 +24,14 @@ priv enum DictEntry {
     Fonts(u64)
     /// Where it says which glyph is of which of these fonts.
     FontChoice(u64)
+    /// Where the regions are for which numbers can have changes. The length of
+    /// this store comes first.
+    Store(u64)
+    /// The next numbers have changes for other regions. The first number on the
+    /// stack says for which.
+    Regions
+    /// The numbers on the stack have their changes behind them.
+    Blend
     Matrix(ScaledMatrix)
     /// The lowest and the highest place that glyphs reach, in 65536ths.
     Reach(i32, i32)
@@ -76,8 +84,9 @@ priv fn next_dict_entry(dict: [u8], mut reader: DictReader) -> Option<DictEntry>
             }
             continue
         }
-        // Only a font with variations can have these two.
-        if operator == 22 || operator == 23 { return .Some(.Broken) }
+        // `vsindex` and `blend` leave the stack to those who know the regions.
+        if operator == 22 { return .Some(.Regions) }
+        if operator == 23 { return .Some(.Blend) }
         if operator == 0x0c09 && reader.decimal is .Some(decimal) {
             // `BlueScale` is small too. No entry here needs it, but one without
             // numbers finds it on the stack.
@@ -85,12 +94,17 @@ priv fn next_dict_entry(dict: [u8], mut reader: DictReader) -> Option<DictEntry>
             push_cff_fixed(mut reader.stack, decimal_value(decimal, true))?
         }
         let entry = dict_entry(operator, reader.is_private, mut reader.stack) ?? .Broken
-        reader.stack.len = 0
-        reader.decimal = .None
-        reader.start = reader.at
+        end_dict_entry(mut reader)
         return .Some(entry)
     }
     .None
+}
+
+/// Takes all numbers off, as an entry does once it is read.
+priv fn end_dict_entry(mut reader: DictReader) {
+    reader.stack.len = 0
+    reader.decimal = .None
+    reader.start = reader.at
 }
 
 /// Reads the rest of the number that starts with the byte `first`, and puts it
@@ -136,6 +150,8 @@ priv fn dict_entry(operator: u64, is_private: bool, mut stack: CffStack) -> Opti
         }
         // `Subrs`
         19 => .Some(.Subrs(pop_cff_whole(mut stack)?.to_u64()))
+        // `vstore`
+        24 => .Some(.Store(pop_cff_whole(mut stack)?.to_u64()))
         // `UnderlinePosition`
         0x0c03 => .Some(.UnderlinePosition(pop_cff_fixed(mut stack)))
         // `UnderlineThickness`
@@ -158,7 +174,6 @@ priv fn dict_entry(operator: u64, is_private: bool, mut stack: CffStack) -> Opti
         | 4
         | 13
         | 16
-        | 24
         | 0x0c00
         | 0x0c01
         | 0x0c05

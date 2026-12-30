@@ -23,6 +23,8 @@ priv struct ProgramGlyphs {
     /// Where it says which glyph belongs to which of these fonts. Without that
     /// all of them belong to the first one.
     choice: Option<u64>
+    /// What says how numbers change with the axes of the font, if it has any.
+    store: Option<VariationStore>
     /// What was read of the first fonts.
     fonts: Vec<Option<ProgramFont>>
 }
@@ -32,6 +34,8 @@ priv struct ProgramGlyphs {
 priv struct ProgramFont {
     /// Programs that only they can call.
     subrs: CffIndex
+    /// The list of regions that their numbers have changes for.
+    list: u16
     /// What makes font units of the units of the programs, if they are not the
     /// same: a matrix, and a factor in 64ths.
     matrix: Option<[i32; 6]>
@@ -138,6 +142,7 @@ priv fn program_glyphs(
     let matrix: Option<ScaledMatrix> = .None
     let dicts: Option<CffIndex> = .None
     let choice: Option<u64> = .None
+    let store: Option<u64> = .None
     let reader = DictReader.default()
     while next_dict_entry(cff[top.start..top.end], mut reader) is .Some(entry) {
         match entry {
@@ -150,6 +155,11 @@ priv fn program_glyphs(
             .Matrix(own) => matrix = .Some(normal_matrix(own))
             .Fonts(at) => dicts = last_cff_index(cff, at, is_cff2)
             .FontChoice(at) => choice = if has_font_choice(cff, at) { .Some(at) } else { .None }
+            .Store(at) => if is_cff2 {
+                // Its length comes before it, and it needs eight bytes itself.
+                if at > cff.len() || cff.len() - at < 10 { return .None }
+                store = .Some(at + 2)
+            }
             _ => {}
         }
     }
@@ -165,6 +175,7 @@ priv fn program_glyphs(
         units_per_em: units_per_em ?? own_units,
         dicts,
         choice,
+        store: if store is .Some(start) { variation_store(cff, start) } else { .None },
         fonts: [],
     }
     match glyphs.dicts {
@@ -216,7 +227,7 @@ priv fn listed_font(cff: [u8], glyphs: ProgramGlyphs, i: u64) -> Option<ProgramF
         match entry {
             .Private(range) => private = .Some(range)
             .Matrix(own) => matrix = .Some(own)
-            .Broken => return .None
+            .Broken | .Regions | .Blend => return .None
             _ => {}
         }
     }
@@ -232,17 +243,24 @@ priv fn program_font(
 ) -> Option<ProgramFont> {
     if private.end > cff.len() { return .None }
     let subrs = CffIndex {}
+    let at: u64 = 0
+    let list: u16 = 0
+    let blend = first_blend(cff, glyphs, list)
     let reader = DictReader.default()
     reader.is_private = true
-    let at: u64 = 0
     while next_dict_entry(cff[private.start..private.end], mut reader) is .Some(entry) {
-        if entry is .Subrs(distance) {
-            if distance > std.u64.MAX - private.start { return .None }
-            at = private.start + distance
+        match entry {
+            .Subrs(distance) => {
+                if distance > std.u64.MAX - private.start { return .None }
+                at = private.start + distance
+            }
+            .Regions => list = change_dict_regions(cff, glyphs, mut reader, mut blend) ?? list
+            .Blend => blend_cff_numbers(cff, glyphs, blend, mut reader.stack)
+            _ => {}
         }
     }
     if at != 0 { subrs = last_cff_index(cff, at, glyphs.is_cff2)? }
-    let font = ProgramFont { subrs, matrix: .None, scale: .None }
+    let font = ProgramFont { subrs, list, matrix: .None, scale: .None }
     let matrix = match (glyphs.matrix, own_matrix) {
         (.Some(outer), .Some(inner)) => combined_matrix(outer, inner)
         (.Some(outer), .None) => outer

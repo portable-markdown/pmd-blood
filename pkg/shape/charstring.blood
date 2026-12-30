@@ -30,6 +30,7 @@ priv struct ProgramRun {
     kept: [i32; 32] = [0; 32]
     /// Programs that can be called, beside those of all glyphs.
     subrs: CffIndex
+    blend: CffBlend
     pen: ProgramPen
 }
 
@@ -39,15 +40,16 @@ priv fn program_outline(data: [u8], glyphs: ProgramGlyphs, glyph: u32) -> str {
     let cff = data[glyphs.table.start..glyphs.table.end]
     let .Some(font) = font_of_glyph(cff, glyphs, glyph.to_u64()) else { return "" }
     let .Some(program) = cff_entry(cff, glyphs.programs, glyph.to_u64()) else { return "" }
-    let run = program_run(font)
+    let run = program_run(cff, glyphs, font)
     if run_glyph(cff, glyphs, program, mut run).is_some() { end_contour(mut run.pen) }
     run.pen.path.finish()
 }
 
-priv fn program_run(font: ProgramFont) -> ProgramRun {
+priv fn program_run(cff: [u8], glyphs: ProgramGlyphs, font: ProgramFont) -> ProgramRun {
     ProgramRun {
         stack: CffStack.default(),
         subrs: font.subrs,
+        blend: first_blend(cff, glyphs, font.list),
         pen: ProgramPen {
             path: std.text.Builder.new(),
             matrix: font.matrix,
@@ -102,6 +104,13 @@ priv fn run_program(
                 end_glyph(cff, glyphs, depth, mut run)?
                 return .Some(true)
             }
+            // `vsindex`
+            15 => {
+                let list = pop_cff_whole(mut run.stack)?.to_u16()
+                change_regions(cff, glyphs, list, mut run.blend)?
+            }
+            // `blend`
+            16 => blend_cff_numbers(cff, glyphs, run.blend, mut run.stack)?
             // `hintmask` and `cntrmask`, with a bit for each hint behind them.
             19 | 20 => {
                 run.hints += run.stack.len / 2
@@ -304,8 +313,6 @@ priv fn run_operator(operator: u8, mut run: ProgramRun) -> Option<()> {
         }
         // `hsbw` is an operator of Type 1.
         13 => return .Some(())
-        // Only a font with variations can have `vsindex` and `blend`.
-        15 | 16 => return .None
         // There is no other operator of one byte.
         _ => {}
     }

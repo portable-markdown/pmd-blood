@@ -1,0 +1,205 @@
+namespace pmd.shape
+
+/// A variation store with its length before it. Each region has a start, a peak
+/// and an end for each axis, and a list has the numbers of its regions.
+priv fn made_store(axes: u64, regions: [Vec<i32>], lists: [Vec<u16>]) -> Vec<u8> {
+    let store = std.bytes.Bytes.from_vec([0, 1])
+    let place = 8 + 4 * lists.len()
+    store.push_u32_be(place.to_u32())
+    store.push_u16_be(lists.len().to_u16())
+    place += 4 + 6 * axes * regions.len()
+    for list in lists {
+        store.push_u32_be(place.to_u32())
+        place += 6 + 2 * list.len()
+    }
+    store.push_u16_be(axes.to_u16())
+    store.push_u16_be(regions.len().to_u16())
+    for numbers in regions {
+        for n in numbers { store.push_u16_be((n * 0x4000).to_u16()) }
+    }
+    for list in lists {
+        store.push_u32_be(0)
+        store.push_u16_be(list.len().to_u16())
+        for i in list { store.push_u16_be(i) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(place.to_u16())
+    out.push_bytes(store.into_vec())
+    out.into_vec()
+}
+
+/// A region whose changes count, because it makes no sense, and one whose
+/// changes do not.
+priv fn odd_region() -> Vec<i32> { [-1, 1, 1] }
+priv fn plain_region() -> Vec<i32> { [0, 1, 1] }
+
+/// A font with one axis and these two regions. List 0 has both of them, list 1
+/// only the plain one, and list 2 only the odd one.
+priv fn made_with_store(program: str) -> MadePrograms {
+    let regions = [odd_region(), plain_region()]
+    MadePrograms {
+        is_cff2: true
+        glyphs: [program.clone()]
+        top: "1000 vstore"
+        store: made_store(1, regions, [[0, 1], [1], [0]])
+    }
+}
+
+priv fn blended(program: str) -> str fails { std.NotFound } {
+    drawn_with(made_with_store(program))?
+}
+
+/// Whether the changes for a region with these numbers count.
+priv fn is_counted(axes: [i32]) -> bool {
+    is_change_counted(table_words([n.to_u32() for n in axes]))
+}
+
+test "a change is lost where an axis is off its peak" {
+    assert !is_counted([0, 1, 1])
+    assert !is_counted([-1, -1, 0])
+    assert !is_counted([1, 2, 3])
+    assert !is_counted([-3, -2, -1])
+    // An axis with its peak at zero does not matter.
+    assert is_counted([-1, 0, 1])
+    assert is_counted([])
+    assert !is_counted([-1, 0, 1, 0, 1, 1])
+    // Neither does one whose numbers are in disorder or on both sides.
+    assert is_counted([2, 1, 3])
+    assert is_counted([1, 3, 2])
+    assert is_counted([-1, 1, 1])
+    assert is_counted([-1, -1, 1])
+}
+
+test "numbers have changes behind them" {
+    assert blended("100 5 7 1 blend hlineto 200 vlineto")? == "M0,0 L105,0 L105,200 Z"
+    // Each number has its own, and what is below stays.
+    assert blended("100 200 5 7 50 70 2 blend rlineto")? == "M0,0 L105,250 Z"
+    assert blended("10 20 30 5 7 1 blend 40 rlineto")? == "M0,0 L10,20 L45,60 Z"
+    assert blended("10 20 0 blend rlineto")? == "M0,0 L10,20 Z"
+    assert blended("100.5 0.5 7 1 blend hlineto 200 vlineto")? == "M0,0 L101,0 L101,200 Z"
+}
+
+test "a program can choose other regions" {
+    let draw = "blend hlineto 200 vlineto"
+    assert blended("0 vsindex 100 5 7 1 $draw")? == "M0,0 L105,0 L105,200 Z"
+    assert blended("1 vsindex 100 5 1 $draw")? == "M0,0 L100,0 L100,200 Z"
+    assert blended("2 vsindex 100 5 1 $draw")? == "M0,0 L105,0 L105,200 Z"
+    // There is no list 3.
+    assert blended("5 hlineto 6 vlineto 7 hlineto 3 vsindex")? == "M0,0 L5,0 L5,6"
+}
+
+test "a program without its changes stops" {
+    let start = "5 hlineto 6 vlineto 7 hlineto"
+    // The first one lacks a change. The others have a half for a count, one
+    // below zero, and one that is too large.
+    for numbers in ["10 1 1", "10 1 1 0.5", "10 1 1 -1", "10 1 1 9"] {
+        assert blended("$start $numbers blend hlineto")? == "M0,0 L5,0 L5,6"
+    }
+    // Without a store no number can have changes, not even none.
+    let made = made_with_store("$start 0 blend")
+    assert drawn_with(made)? == "M0,0 L5,0 L5,6 L12,6 Z"
+    made.top = ""
+    assert drawn_with(made)? == "M0,0 L5,0 L5,6"
+    made.glyphs = ["$start 0 vsindex"]
+    assert drawn_with(made)? == "M0,0 L5,0 L5,6"
+}
+
+test "the DICT of the programs chooses their first regions" {
+    let made = made_with_store("-107 callsubr 200 vlineto")
+    made.subrs = ["100 5 1 blend hlineto"]
+    made.private = "12 Subrs 1 vsindex"
+    assert drawn_with(made)? == "M0,0 L100,0 L100,200 Z"
+    made.private = "12 Subrs 2 vsindex"
+    assert drawn_with(made)? == "M0,0 L105,0 L105,200 Z"
+    // There is no list 3, and no half of a list.
+    made.private = "18 Subrs 1 vsindex 3 vsindex"
+    assert drawn_with(made)? == "M0,0 L100,0 L100,200 Z"
+    made.private = "10 Subrs 1.5 vsindex"
+    made.subrs = ["100 5 7 1 blend hlineto"]
+    assert drawn_with(made)? == "M0,0 L105,0 L105,200 Z"
+}
+
+test "hints can have changes" {
+    let made = made_with_store("-107 callsubr 200 vlineto")
+    made.subrs = ["100 hlineto"]
+    made.private = "-10 10 1 1 2 2 2 blend BlueValues 43 Subrs"
+    assert made_dict(made.private).len() == 43
+    assert drawn_with(made)? == "M0,0 L100,0 L100,200 Z"
+    // This place is blended too, and is no whole number any more.
+    made.private = "28 0 0 1 blend Subrs"
+    assert drawn_with(made)? == ""
+    // The font that has the DICT cannot have changes itself.
+    let entries = entries_of("1 2 blend 300 vsindex 0.5 vstore 1000 vstore")
+    assert entries == [.Blend, .Regions, .Broken, .Store(1000)]
+}
+
+/// What a font with this store draws. Its program blends one number, which has
+/// no changes, after it drew something.
+priv fn drawn_with_store(store: Vec<u8>) -> str fails { std.NotFound } {
+    let made = made_with_store("5 hlineto 6 vlineto 7 hlineto 8 1 blend vlineto")
+    made.store = store.clone()
+    drawn_with(made)?
+}
+
+test "a store can be broken" {
+    let all = "M0,0 L5,0 L5,6 L12,6 L12,14 Z"
+    let start = "M0,0 L5,0 L5,6"
+    let good = made_store(1, [plain_region()], [[]])
+    assert drawn_with_store(good)? == all
+    // The place of the regions, or that of the list, is missing or outside.
+    for at in [7u64, 13] {
+        for place in [0u8, 200] {
+            let store = good.clone()
+            store[at] = place
+            store[at - 1] = place
+            assert drawn_with_store(store)? == start
+        }
+    }
+    // It has no lists.
+    assert drawn_with_store(made_store(1, [plain_region()], []))? == start
+}
+
+/// What a program draws that ends with `0` and this operator. Its list has
+/// `len` regions, and the store has all of them but the one at `missing`.
+priv fn drawn_without(missing: u64, len: u64, operator: str) -> str fails { std.NotFound } {
+    let made = made_with_store("5 hlineto 6 vlineto 7 hlineto 0 $operator")
+    let list = [if i == missing { 1u16 } else { 0 } for i in 0..len]
+    made.store = made_store(1, [plain_region()], [list])
+    drawn_with(made)?
+}
+
+test "a list can have regions that are not in the store" {
+    let all = "M0,0 L5,0 L5,6 L12,6 Z"
+    let start = "M0,0 L5,0 L5,6"
+    // The first 16 regions are looked up at once, the others only to blend.
+    assert drawn_without(15, 20, "vsindex")? == start
+    assert drawn_without(16, 20, "vsindex")? == all
+    assert drawn_without(16, 20, "blend")? == start
+    assert drawn_without(20, 20, "blend")? == all
+    // No number can have changes for as many regions as this.
+    assert drawn_without(600, 600, "blend")? == all
+    // A store without axes has no regions.
+    let made = made_with_store("5 hlineto 6 vlineto 7 hlineto 0 vsindex")
+    made.store = made_store(0, [[]], [[0]])
+    assert drawn_with(made)? == start
+}
+
+test "a font whose store is cut off has no outlines" {
+    let made = made_with_store("5 hlineto 5 vlineto")
+    assert drawn_with(made)? == "M0,0 L5,0 L5,5 Z"
+    let tables = program_tables(made)
+    let len = tables[0].bytes.len()
+    // Of the store at least eight bytes have to be there, behind its length.
+    for (place, path) in [(len - 10, "M0,0 L5,0 L5,5 Z"), (len - 9, ""), (len, ""), (len + 9, "")] {
+        made.top = "$place vstore"
+        assert drawn_with(made)? == path
+    }
+    // Two numbers below zero reach the end of all numbers.
+    for place in [-1i32, -2, -3] {
+        made.top = "$place vstore"
+        assert drawn_with(made)? == ""
+    }
+    // The table `CFF ` has no store, so that nobody looks for it.
+    made.is_cff2 = false
+    assert drawn_with(made)? == "M0,0 L5,0 L5,5 Z"
+}

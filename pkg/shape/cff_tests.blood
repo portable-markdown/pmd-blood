@@ -16,15 +16,18 @@ priv struct MadePrograms {
     top: str = ""
     /// The names of the glyphs. They are at byte 1000 of the table.
     names: Vec<u8> = []
+    /// The variation store of a table `CFF2`, at the same place.
+    store: Vec<u8> = []
     units_per_em: u32 = 1000
 }
 
 /// The tables of a font with these programs.
 priv fn program_tables(made: MadePrograms) -> Vec<MadeTable> {
     let is_cff2 = made.is_cff2
-    // What the DICTs name comes in this order: the names, the programs of the
-    // glyphs, the DICT that belongs to them, and the programs they can call.
-    let rest = made.names.clone()
+    // What the DICTs name comes in this order: the names or the store, the
+    // programs of the glyphs, the DICT that belongs to them, and the programs
+    // they can call.
+    let rest = if is_cff2 { made.store.clone() } else { made.names.clone() }
     let programs = 1000 + rest.len()
     rest.append_copy(made_list([made_program(p) for p in made.glyphs], is_cff2))
     let start = 1000 + rest.len()

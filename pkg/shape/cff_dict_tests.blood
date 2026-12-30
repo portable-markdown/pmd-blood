@@ -31,6 +31,8 @@ priv fn made_dict_operator(name: str) -> u32 {
         "Subrs" => 19
         "defaultWidthX" => 20
         "vsindex" => 22
+        "blend" => 23
+        "vstore" => 24
         // There is no such operator.
         "unknown" => 25
         "UnderlinePosition" => 0x0c03
@@ -115,10 +117,8 @@ test "whole numbers have one to five bytes" {
 }
 
 test "what makes no sense breaks an entry" {
-    // A place has no parts, no operator is that of fonts with variations, and
-    // the second byte of the operator is missing.
+    // A place has no parts, and the second byte of the operator is missing.
     assert entries_of("0.5 CharStrings 300 CharStrings") == [.Broken, .Programs(300)]
-    assert entries_of("1 vsindex") == [.Broken]
     assert entries_in([139, 12]) == [.Broken]
     // A number without an end.
     assert entries_in([30, 0x12]) == [.Broken]
