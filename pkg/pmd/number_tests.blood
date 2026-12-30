@@ -1,0 +1,106 @@
+namespace pmd
+
+/// The number that `text` says as a formula writes it, with a sign or none.
+priv fn number_said(text: str) -> Number {
+    let negative = text.starts_with("-")
+    let digits: view str = if negative { text[1..] } else { text }
+    let .Some(number) = number_literal(digits) else { assert false; return NUMBER_ZERO }
+    if negative { number_negated(number) } else { number }
+}
+
+/// Whether what gave this went over the limit of a number.
+priv fn is_too_large<T>(given: std.Result<T, TooLarge>) -> bool { given.is_err() }
+
+test "a cell has one way of writing each number" {
+    assert number_of_cell("1238.00", 2) == .Some(number_said("1238"))
+    assert number_of_cell("-0.05", 2) == .Some(number_said("-0.05"))
+    assert number_of_cell("0", 0) == .Some(NUMBER_ZERO)
+    assert number_of_cell("12", 0) == .Some(number_said("12"))
+    let refused: [(str, u64); 17] = [
+        ("1238", 2)
+        ("1238.0", 2)
+        ("1238.000", 2)
+        ("12.", 0)
+        ("12.0", 0)
+        ("012", 0)
+        ("00.50", 2)
+        (".50", 2)
+        ("+1.50", 2)
+        ("-0.00", 2)
+        ("-0", 0)
+        ("1,5", 1)
+        ("1e3", 0)
+        ("", 0)
+        ("-", 0)
+        ("1 000", 0)
+        ("١٢", 0)
+    ]
+    for (text, decimals) in refused {
+        assert number_of_cell(text, decimals) == .None
+    }
+    // Eighteen digits in all.
+    assert number_of_cell("999999999999999999", 0) is .Some(_)
+    assert number_of_cell("1000000000000000000", 0) is .None
+    assert number_of_cell("999999999.999999999", 9) is .Some(_)
+    assert number_of_cell("9999999999.999999999", 9) is .None
+}
+
+test "arithmetic is exact" {
+    let third = number_div(number_whole(1), number_whole(3))?
+    assert number_mul(third, number_whole(3))? == number_whole(1)
+    let sum = number_add(number_said("0.1"), number_said("0.2"))?
+    assert sum == number_said("0.3")
+    assert number_sub(sum, number_said("0.3"))? == NUMBER_ZERO
+    assert number_mul(number_said("4.50"), number_said("12"))? == number_said("54")
+    assert number_div(number_said("1"), number_said("-4"))? == number_said("-0.25")
+    assert number_less_than(number_said("-0.25"), number_said("0.1"))
+    assert !number_less_than(number_said("0.1"), number_said("0.10"))
+    assert number_abs(number_said("-2.5")) == number_said("2.5")
+}
+
+test "rounding sends a half away from zero" {
+    let written: [(str, u64, str); 8] = [
+        ("2.5", 0, "3")
+        ("-2.5", 0, "-3")
+        ("2.15", 1, "2.2")
+        ("-1.475", 2, "-1.48")
+        ("1.004", 2, "1.00")
+        ("-0.004", 2, "0.00")
+        ("0.5", 3, "0.500")
+        ("12", 2, "12.00")
+    ]
+    for (text, decimals, expected) in written {
+        assert number_text(number_said(text), decimals)? == expected
+    }
+    let third = number_div(number_whole(1), number_whole(3))?
+    assert number_text(third, 4)? == "0.3333"
+    assert number_round(third, 2)? == number_said("0.33")
+    assert number_round(number_said("0.125"), 2)? == number_said("0.13")
+}
+
+test "a number is rounded in more digits than it has" {
+    let piece = number_div(number_whole(1), number_whole(16_777_216))?
+    let long = number_add(number_whole(19_000_000_000), piece)?
+    // Nineteen digits and nine more ones on the way, of which these are left.
+    let rounded = number_add(number_whole(19_000_000_000), number_said("0.00000006"))?
+    assert number_round(long, 9)? == rounded
+}
+
+test "a number that grows too large is an error" {
+    let large = number_said("999999999999999999")
+    assert is_too_large(try number_add(large, number_whole(1)))
+    assert is_too_large(try number_mul(large, number_whole(2)))
+    assert number_sub(large, number_whole(1))? == number_said("999999999999999998")
+    // A denominator counts as well.
+    let small = number_said("0.000001")
+    let smaller = number_mul(small, small)?
+    assert smaller == number_said("0.000000000001")
+    assert is_too_large(try number_mul(smaller, small))
+    // Lowest terms are what is measured, so this fits.
+    assert number_mul(number_mul(large, number_said("0.5"))?, number_said("2"))? == large
+    // Writing can run out of digits where the fraction did not.
+    assert is_too_large(try number_text(large, 1))
+    assert number_text(number_said("99999999.5"), 9)? == "99999999.500000000"
+    assert number_text(number_said("999999999.5"), 9)? == "999999999.500000000"
+    assert is_too_large(try number_text(number_said("9999999999.5"), 9))
+}

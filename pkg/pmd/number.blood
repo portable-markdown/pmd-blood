@@ -1,0 +1,197 @@
+/// Exact numbers for the cells and formulas of a table: section 3.5 of
+/// `SPEC.md`.
+namespace pmd
+
+/// A numerator or a denominator is below this: ten to the eighteenth.
+priv const NUMBER_LIMIT: u64 = 1_000_000_000_000_000_000
+
+/// The most digits a number has when written, and the most after its point.
+priv const MAX_DIGITS: u64 = 18
+priv const MAX_DECIMALS: u64 = 9
+
+/// A fraction in lowest terms, with its sign on top. Both parts are below ten
+/// to the eighteenth, so a product of two of them fits in 128 bits, and no
+/// step of the arithmetic here can overflow.
+@derive(Copy, Eq, Show)
+priv struct Number {
+    num: i64
+    den: u64
+}
+
+/// A number whose numerator or denominator would be too large.
+@derive(Copy, Eq, Show)
+priv struct TooLarge {}
+
+priv const NUMBER_ZERO: Number = Number { num: 0, den: 1 }
+
+priv fn common_divisor(a: u64, b: u64) -> u64 {
+    let divisor = a
+    let rest = b
+    while rest != 0 {
+        let next = divisor % rest
+        divisor = rest
+        rest = next
+    }
+    divisor
+}
+
+/// Ten to the `exponent`, which is at most nineteen.
+priv fn ten_to(exponent: u64) -> u64 {
+    let power: u64 = 1
+    for _ in 0..exponent { power *= 10 }
+    power
+}
+
+/// `wide / by` and the rest. `by` is not zero.
+priv fn divide_wide(wide: std.u64.Wide, by: u64) -> (std.u64.Wide, u64) {
+    let high = std.u64.Wide { hi: wide.hi % by, lo: wide.lo }
+    let (lo, rest) = std.u64.div_rem_wide(high, by) ?? (0, 0)
+    (std.u64.Wide { hi: wide.hi / by, lo }, rest)
+}
+
+/// The whole number `wide`, if a part of a number can be as large.
+priv fn number_part(wide: std.u64.Wide) -> u64 fails { TooLarge } {
+    if wide.hi != 0 || wide.lo >= NUMBER_LIMIT { fail TooLarge {} }
+    wide.lo
+}
+
+/// `num / den`, below zero if `negative`. The two have no common divisor.
+priv fn number_of_parts(negative: bool, num: std.u64.Wide, den: std.u64.Wide) -> Number fails { TooLarge } {
+    let top = number_part(num)?.to_i64()
+    Number { num: if negative { -top } else { top }, den: number_part(den)? }
+}
+
+priv fn number_whole(value: i64) -> Number { Number { num: value, den: 1 } }
+
+/// Reads digits with an optional point and more digits, as a formula writes a
+/// number. There is no sign.
+priv fn number_literal(text: str) -> Option<Number> {
+    let point = text.find(".") ?? text.len()
+    let whole: view str = text[..point]
+    let fraction: view str = if point < text.len() { text[point + 1..] } else { "" }
+    let valid = is_digits(whole) && (is_digits(fraction) || point == text.len())
+    if !valid || whole.len() + fraction.len() > MAX_DIGITS { return .None }
+    let coefficient = (try std.num.parse_u64("$whole$fraction")).ok()?
+    let den = ten_to(fraction.len())
+    let divisor = common_divisor(coefficient, den)
+    .Some(Number { num: (coefficient / divisor).to_i64(), den: den / divisor })
+}
+
+/// Reads a cell's number: section 3.5's one way of writing it, with exactly
+/// `decimals` digits after the point.
+priv fn number_of_cell(text: str, decimals: u64) -> Option<Number> {
+    let negative = text.starts_with("-")
+    let digits: view str = if negative { text[1..] } else { text }
+    let point = digits.find(".") ?? digits.len()
+    // The point is there if and only if there are digits after it.
+    let after = if decimals == 0 { 0 } else { decimals + 1 }
+    let valid = digits.len() - point == after && (point == 1 || !digits.starts_with("0"))
+    if !valid { return .None }
+    let number = number_literal(digits)?
+    if !negative { return .Some(number) }
+    // Zero has no sign.
+    if number.num == 0 { .None } else { .Some(number_negated(number)) }
+}
+
+priv fn number_is_zero(number: Number) -> bool { number.num == 0 }
+
+priv fn number_negated(number: Number) -> Number { Number { num: -number.num, den: number.den } }
+
+priv fn number_abs(number: Number) -> Number {
+    if number.num < 0 { number_negated(number) } else { number }
+}
+
+priv fn number_add(a: Number, b: Number) -> Number fails { TooLarge } {
+    // What the denominators share is taken out before the products. The sum
+    // can then have a divisor in common with that part only.
+    let shared = common_divisor(a.den, b.den)
+    let left = a.num.unsigned_abs().mul_wide(b.den / shared)
+    let right = b.num.unsigned_abs().mul_wide(a.den / shared)
+    let negative = a.num < 0
+    let sum = if (a.num < 0) == (b.num < 0) {
+        let (lo, carry) = std.u64.add_carry(left.lo, right.lo, 0)
+        std.u64.Wide { hi: left.hi + right.hi + carry, lo }
+    } else if wide_is_below(left, right) {
+        negative = !negative
+        wide_difference(right, left)
+    } else {
+        wide_difference(left, right)
+    }
+    let (_, rest) = divide_wide(sum, shared)
+    let divisor = common_divisor(shared, rest)
+    let (num, _) = divide_wide(sum, divisor)
+    number_of_parts(negative, num, (a.den / shared).mul_wide(b.den / divisor))?
+}
+
+priv fn wide_is_below(a: std.u64.Wide, b: std.u64.Wide) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+/// `a - b`, where `b` is not the larger.
+priv fn wide_difference(a: std.u64.Wide, b: std.u64.Wide) -> std.u64.Wide {
+    let (lo, borrow) = std.u64.sub_borrow(a.lo, b.lo, 0)
+    std.u64.Wide { hi: a.hi - b.hi - borrow, lo }
+}
+
+priv fn number_sub(a: Number, b: Number) -> Number fails { TooLarge } {
+    number_add(a, number_negated(b))?
+}
+
+priv fn number_mul(a: Number, b: Number) -> Number fails { TooLarge } {
+    // Each numerator can share a divisor only with the other's denominator.
+    let one = common_divisor(a.num.unsigned_abs(), b.den)
+    let two = common_divisor(b.num.unsigned_abs(), a.den)
+    let num = (a.num.unsigned_abs() / one).mul_wide(b.num.unsigned_abs() / two)
+    let den = (a.den / two).mul_wide(b.den / one)
+    number_of_parts((a.num < 0) != (b.num < 0), num, den)?
+}
+
+/// `b` is not zero.
+priv fn number_div(a: Number, b: Number) -> Number fails { TooLarge } {
+    let top = b.den.to_i64()
+    let inverse = Number { num: if b.num < 0 { -top } else { top }, den: b.num.unsigned_abs() }
+    number_mul(a, inverse)?
+}
+
+priv fn number_less_than(a: Number, b: Number) -> bool {
+    if (a.num < 0) != (b.num < 0) { return a.num < 0 }
+    let left = a.num.unsigned_abs().mul_wide(b.den)
+    let right = b.num.unsigned_abs().mul_wide(a.den)
+    if a.num < 0 { wide_is_below(right, left) } else { wide_is_below(left, right) }
+}
+
+/// The nearest number with `decimals` digits after the point. A number half
+/// way between two goes to the one further from zero.
+priv fn number_round(number: Number, decimals: u64) -> Number fails { TooLarge } {
+    let coefficient = number_coefficient(number, decimals)
+    let den = ten_to(decimals)
+    let (_, rest) = divide_wide(coefficient, den)
+    let divisor = common_divisor(den, rest)
+    let (num, _) = divide_wide(coefficient, divisor)
+    number_of_parts(number.num < 0, num, std.u64.Wide { hi: 0, lo: den / divisor })?
+}
+
+/// The rounded number times ten to the `decimals`, which is whole, without
+/// its sign.
+priv fn number_coefficient(number: Number, decimals: u64) -> std.u64.Wide {
+    let scaled = number.num.unsigned_abs().mul_wide(ten_to(decimals))
+    let (quotient, rest) = divide_wide(scaled, number.den)
+    let up: u64 = if 2 * rest >= number.den { 1 } else { 0 }
+    let (lo, carry) = std.u64.add_carry(quotient.lo, up, 0)
+    std.u64.Wide { hi: quotient.hi + carry, lo }
+}
+
+/// Writes the number as a cell holds it, rounded to `decimals` digits after
+/// the point. Fails if that takes more digits than a cell may have.
+priv fn number_text(number: Number, decimals: u64) -> str fails { TooLarge } {
+    // What is below the limit has at most as many digits as a cell may have.
+    let coefficient = number_part(number_coefficient(number, decimals))?
+    let one = ten_to(decimals)
+    let text = if number.num < 0 && coefficient != 0 { "-" } else { "" }
+    text.push("${coefficient / one}")
+    if decimals > 0 {
+        text.push(".")
+        std.text.push_u64_pad_start(mut text, coefficient % one, decimals, std.text.Char('0'))
+    }
+    text
+}
