@@ -16,6 +16,8 @@ test "a sigma at the end of a word has a form of its own" {
         // An apostrophe, a period and an accent are passed over.
         ("ΑΣ'", "ας'"), ("ΑΣ'Β", "ασ'β"), ("Α.Σ.", "α.ς."), ("Α.Σ.Β", "α.σ.β"), ("'Σ", "'σ"), ("Α\u{301}Σ\u{301}", "α\u{301}ς\u{301}"),
         ("Α\u{301}Σ\u{301}Β", "α\u{301}σ\u{301}β"), ("ΑʰΣʰ中", "αʰςʰ中"),
+        // The last character of all has no case.
+        ("ΑΣ\u{10ffff}", "ας\u{10ffff}"),
     ] {
         assert lower_case(text) == expected
     }

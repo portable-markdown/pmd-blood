@@ -54,6 +54,19 @@ test "a value is what yaml says" {
     }
 }
 
+test "not every number is that of a character" {
+    for (number, expected) in [
+        ("\\x20", " "), ("\\x7e", "~"), ("\\xa0", "\u{a0}"), ("\\ud7ff", "\u{d7ff}"), ("\\ue000", "\u{e000}"),
+        ("\\uffff", "\u{ffff}"), ("\\U0010ffff", "\u{10ffff}"),
+    ] {
+        assert shown_value(read_value("\"a${number}b\"")) == "a${expected}b"
+    }
+    // With a control character or half of a pair, the value stays as it is.
+    for number in ["\\x1f", "\\x7f", "\\x9f", "\\ud800", "\\udfff", "\\U00110000"] {
+        assert shown_value(read_value("\"a${number}b\"")) == "\"a${number}b\""
+    }
+}
+
 test "a list ends with the bracket that closes it" {
     let cases: Vec<(str, u64, str)> = [
         ("[]", 2, ""), ("[a, b]", 6, "a|b"), ("[a,, b ,] c", 9, "a|b"), ("[a, {b: c, d}, [e, f]]", 22, "a|{b: c, d}|[e, f]"),

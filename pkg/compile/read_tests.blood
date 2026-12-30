@@ -255,6 +255,9 @@ test "the start of an a has names and a target" {
         ("<a name=x id=x>", "x -"), ("<a name=\"\" id=' '>", " -"), ("<a name>", " -"), ("<a name id=x>", "x -"), ("<a name=\"x>", "x -"),
         ("<a =name=x>", "x -"), ("<a/name=\"x\"/id=\"y\">", "x|y -"), ("<a\nname=x\u{a0}href=y>", "x y"), ("<a title=\"name=x\">", " -"),
         ("<a é=\"x\" name=é>", "é -"), ("<a href=x:y>", " x:y"), ("<a href=x:y href=x:z>", " x:z"), ("<a href='#x' name=y>", "y #x"),
+        ("<a name=>", " -"), ("<a name=\"x\"id=\"y\">", "x|y -"), ("<a name=\"x\"=id=\"y\">", "x|y -"), ("<a name=x =id=y>", "x|y -"),
+        // What a value holds gives no name.
+        ("<a title=\"a id=b\">", " -"), ("<a title=id=x>", " -"),
         // The place itself is no target.
         ("<a href='#x' name=x>", "x -"), ("<a id=x href=\"#x\">", "x -"),
         ("<a", "none"), ("</a>", "none"), ("<abbr id=x>", "none"), ("<b id=x>", "none"), ("a", "none"), ("", "none"),
@@ -297,6 +300,10 @@ test "the attributes that end a heading are taken out of it" {
         ("# A {#b} {.c}", "A {#b} {.c}", "A {#b} ", class.clone()), ("# A { {.c}", "A { {.c}", "A { ", class.clone()),
         ("# A {d=\"{.c}\"}", "A {d=\"{.c}\"}", "A ", pmd.Attrs { pairs: [pmd.Pair { key: "d", value: "{.c}" }] }),
         ("# A {d=\" {.c}\"}", "A {d=\" {.c}\"}", "A ", pmd.Attrs { pairs: [pmd.Pair { key: "d", value: " {.c}" }] }),
+        // The first line has only the second of the two braces, or is all of
+        // the text from there on.
+        ("d {.c}\"}\nA {d=\"x {.c}\"}\n===", "A {d=\"x {.c}\"}", "A ", pmd.Attrs { pairs: [pmd.Pair { key: "d", value: "x {.c}" }] }),
+        ("{.c}\"}\nA {d=\"x {.c}\"}\n===", "A {d=\"x {.c}\"}", "A ", pmd.Attrs { pairs: [pmd.Pair { key: "d", value: "x {.c}" }] }),
         // Text, in the Markdown or in PMD.
         ("# A \\{#b}", "A {#b}", "A {#b}", pmd.Attrs {}), ("# A &lbrace;#b}", "A {#b}", "A {#b}", pmd.Attrs {}),
         ("# A{#b}", "A{#b}", "A{#b}", pmd.Attrs {}), ("# A {#b} #", "A {#b}", "A {#b}", pmd.Attrs {}), ("# A {}", "A {}", "A {}", pmd.Attrs {}),
@@ -311,6 +318,24 @@ test "the attributes that end a heading are taken out of it" {
     let content: Vec<pmd.Inline> = [.Text("A {#b}"), .Code("a")]
     assert trailing_attrs(mut content, "# A {#b}`a`").is_empty()
     assert trailing_attrs(mut [], "#").is_empty()
+}
+
+test "a list in which no item has a box has none" {
+    let cases: Vec<(str, Vec<Option<bool>>)> = [
+        ("- a\n- b\n", []), ("- a\n- [x] b\n- [ ] c\n", [.None, .Some(true), .Some(false)]),
+        // The box is that of the list inside.
+        ("- a\n  - [x] b\n", []),
+    ]
+    for (source, expected) in cases {
+        let blocks = read_markdown(source).blocks
+        let boxes: Option<Vec<Option<bool>>> = if blocks[0].kind is .List { ticked, .. } { .Some(ticked.clone()) } else { .None }
+        assert boxes == .Some(expected.clone())
+    }
+}
+
+test "a name of an attribute block has no space and few signs" {
+    for name in ["a", "Z", "09", "a-b", "a_b", "a:b", "-", "_"] { assert is_md_name(name) }
+    for name in ["", " ", "a b", "a.b", "#a", "a/b", "é", "a\n"] { assert !is_md_name(name) }
 }
 
 test "the text of inlines has none of their markup" {

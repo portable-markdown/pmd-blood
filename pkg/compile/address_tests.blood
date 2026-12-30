@@ -119,6 +119,28 @@ test "a host has a period and no underscore in its last two parts" {
     for (text, expected) in cases { assert marked_addresses(text) == expected }
 }
 
+test "a semicolon takes the name before it along" {
+    let cases = [
+        ("https://a.example/&a;. https://a.example/&a;&b;", "<https://a.example/>&a;. <https://a.example/>&a;&b;"),
+        // No name, or not one of letters alone.
+        ("https://a.example/&; https://a.example/&a1;", "<https://a.example/&>; <https://a.example/&a1>;"),
+    ]
+    for (text, expected) in cases { assert marked_addresses(text) == expected }
+}
+
+/// A host of so many bytes.
+priv fn long_host(bytes: u64) -> str { "${"a".repeat(bytes - 2)}.b" }
+
+test "a host has no more than 253 bytes" {
+    for before in ["https://", "http://", "me@"] {
+        assert addresses("$before${long_host(253)}", true).len() == 1
+        assert addresses("$before${long_host(254)}", true).is_empty()
+    }
+    // `www.` is of the host.
+    assert addresses("www.${long_host(249)}", true).len() == 1
+    assert addresses("www.${long_host(250)}", true).is_empty()
+}
+
 test "long text is read in a time in line with its length" {
     for piece in ["www._", "_a", "a@", "@a.", "(www.a", "https://a.b_", "a.a@a.a"] {
         let _ = pmd.testing.in_line_with_length(
