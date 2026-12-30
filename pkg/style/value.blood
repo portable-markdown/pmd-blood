@@ -1,0 +1,279 @@
+/// The style language: its values, its rules and the cascade. `LAYOUT.md`
+/// specifies it.
+///
+/// A computed length is an `i64` in units: thousandths of a point.
+namespace pmd.style
+
+/// Units in one point.
+pub const PT: i64 = 1000
+
+/// Written numbers are kept as integers scaled by this, giving four decimal places.
+priv const SCALE: i64 = 10_000
+
+/// Divides `a * b` by `den`, rounding half up. `den` must be positive. The
+/// product may be larger than an `i64`; the result must not be.
+pub fn mul_div_round(a: i64, b: i64, den: i64) -> i64 {
+    let product = a.unsigned_abs().mul_wide(b.unsigned_abs())
+    let by = den.to_u64()
+    // The high half is reduced first, so the quotient fits in 64 bits
+    // whenever the result does.
+    let wide = std.u64.Wide { hi: product.hi % by, lo: product.lo }
+    let (quotient, rest) = std.u64.div_rem_wide(wide, by) ?? (0, 0)
+    // Half of `den`, without doubling the rest.
+    let gap = by - rest
+    if a < 0 == b < 0 || a == 0 || b == 0 {
+        let up: u64 = if rest >= gap { 1 } else { 0 }
+        return quotient.wrapping_add(up).to_i64()
+    }
+    // Below zero, half goes toward zero.
+    let up: u64 = if rest > gap { 1 } else { 0 }
+    quotient.wrapping_add(up).to_i64().wrapping_neg()
+}
+
+@derive(Copy, Eq, Show)
+priv enum Unit { Pt, In, Px, Mm, Cm, Em, Percent }
+
+/// A length as written: a number scaled by `SCALE`, and its unit.
+@derive(Copy, Eq, Show)
+priv struct Length {
+    scaled: i64
+    unit: Unit
+}
+
+/// Converts to units. `em` is the font size an `em` refers to, and `whole`
+/// the length a percentage is taken of.
+priv fn resolve_length(length: Length, em: i64, whole: i64) -> i64 {
+    match length.unit {
+        .Pt => mul_div_round(length.scaled, 1000, SCALE)
+        .In => mul_div_round(length.scaled, 72_000, SCALE)
+        .Px => mul_div_round(length.scaled, 750, SCALE)
+        .Mm => mul_div_round(length.scaled, 360_000, SCALE * 127)
+        .Cm => mul_div_round(length.scaled, 3_600_000, SCALE * 127)
+        .Em => mul_div_round(length.scaled, em, SCALE)
+        .Percent => mul_div_round(length.scaled, whole, SCALE * 100)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Ltr, Rtl }
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign { Start, End, Center, Justify }
+
+@derive(Copy, Eq, Show)
+pub enum ListStyle { Disc, Decimal, None }
+
+/// Whether a page or a column may end at a place. The later of two is the
+/// stronger.
+@derive(Copy, Eq, Ord, Show)
+pub enum Break {
+    Auto
+    Avoid
+    /// A cut between two columns. It asks for nothing outside a block with columns.
+    Column
+    Page
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineHeight {
+    /// A multiple of the element's font size, scaled by 10,000.
+    Number(i64)
+    Length(i64)
+}
+
+/// A `width` or `height`.
+@derive(Copy, Eq, Show)
+pub enum Size {
+    Auto
+    Length(i64)
+    /// A percentage of the container's content width, scaled by 10,000.
+    Percent(i64)
+}
+
+/// The size in units, or `None` for `auto`.
+pub fn Size.resolve(size: Size, container: i64) -> Option<i64> {
+    match size {
+        .Auto => .None
+        .Length(units) => .Some(units)
+        .Percent(scaled) => .Some(mul_div_round(scaled, container, 100 * SCALE))
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Border {
+    pub width: i64
+    pub color: pmd.Rgb
+}
+
+/// One value for each side of a box. Start and end are the horizontal sides.
+@derive(Copy, Eq, Show)
+pub struct Sides<T> {
+    pub top: T
+    pub bottom: T
+    pub start: T
+    pub end: T
+}
+
+/// The same value on every side.
+pub fn Sides.all<T: std.Copy>(value: T) -> Sides<T> {
+    Sides { top: value, bottom: value, start: value, end: value }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Side { Top, Bottom, Start, End }
+
+priv fn set_side<T: std.Copy>(mut sides: Sides<T>, side: Side, value: T) {
+    match side {
+        .Top => { sides.top = value }
+        .Bottom => { sides.bottom = value }
+        .Start => { sides.start = value }
+        .End => { sides.end = value }
+    }
+}
+
+/// The marks a number is shown with: section 7.3 of `LAYOUT.md`.
+@derive(Eq, Show)
+pub struct NumberMarks {
+    /// Stands where the number is written with a point.
+    pub decimal: str
+    /// Stands between groups of three digits before the decimal mark. Empty for none.
+    pub group: str
+    /// Stands before a number below zero.
+    pub minus: str
+}
+
+/// A number as it is shown. `number` is written as a cell of a number
+/// column writes it: `-1238.50`.
+pub fn NumberMarks.show(marks: NumberMarks, number: str) -> str {
+    let bytes: [u8] = number
+    let negative = bytes.len() > 0 && bytes[0] == '-'
+    let at: u64 = if negative { 1 } else { 0 }
+    let point = at
+    while point < bytes.len() && bytes[point] != '.' { point += 1 }
+    let out = std.text.Builder.with_capacity(bytes.len() + 8)
+    if negative { out.push_str(marks.minus) }
+    for index in at..point {
+        if index > at && (point - index) % 3 == 0 { out.push_str(marks.group) }
+        out.push_str(number[index..index + 1])
+    }
+    if point + 1 < bytes.len() {
+        out.push_str(marks.decimal)
+        out.push_str(number[point + 1..])
+    }
+    out.finish()
+}
+
+/// The computed style of one element. Lengths are in units.
+@derive(Eq, Show)
+pub struct Style {
+    // Inherited.
+    pub font_family: Vec<str>
+    pub font_size: i64
+    pub font_weight: u16
+    pub italic: bool
+    /// OpenType features and their values, in the order written.
+    pub features: Vec<pmd.Feature>
+    pub line_height: LineHeight
+    pub color: pmd.Rgb
+    pub direction: Direction
+    pub text_align: TextAlign
+    pub text_indent: i64
+    pub underline: bool
+    /// A line through the text.
+    pub line_through: bool
+    pub orphans: u32
+    pub widows: u32
+    pub list_style: ListStyle
+    /// How the numbers of a table's number columns are shown.
+    pub number_marks: NumberMarks
+    // Not inherited.
+    pub background: Option<pmd.Rgb>
+    /// Top and bottom are always lengths. `None` at start or end means `auto`.
+    pub margin: Sides<Option<i64>>
+    pub padding: Sides<i64>
+    pub border: Sides<Option<Border>>
+    pub width: Size
+    pub height: Size
+    pub break_before: Break
+    pub break_after: Break
+    pub break_inside_avoid: bool
+    pub page_label: Option<PageLabel>
+    /// How many columns the block's content is in. One is no columns.
+    pub column_count: u32
+    /// The room between two columns. `None` is `normal`: see [[pmd.style.Style.gap]].
+    pub column_gap: Option<i64>
+    /// Whether the columns are made equal where the block ends.
+    pub column_balance: bool
+    /// Whether the block takes all the columns of the block it is in.
+    pub column_span_all: bool
+}
+
+/// The style of the root's parent: CSS initial values.
+priv fn initial_style() -> Style {
+    Style {
+        font_family: []
+        font_size: 12 * PT
+        font_weight: 400
+        italic: false
+        features: []
+        line_height: .Number(12_000)
+        color: pmd.Rgb { r: 0, g: 0, b: 0 }
+        direction: .Ltr
+        text_align: .Start
+        text_indent: 0
+        underline: false
+        line_through: false
+        orphans: 2
+        widows: 2
+        list_style: .Disc
+        number_marks: NumberMarks { decimal: ".", group: "", minus: "-" }
+        background: .None
+        margin: Sides.all(Option<i64>.Some(0))
+        padding: Sides.all(0i64)
+        border: Sides.all(Option<Border>.None)
+        width: .Auto
+        height: .Auto
+        break_before: .Auto
+        break_after: .Auto
+        break_inside_avoid: false
+        page_label: .None
+        column_count: 1
+        column_gap: .None
+        column_balance: true
+        column_span_all: false
+    }
+}
+
+/// The style a child starts from: inherited properties kept, the rest reset.
+priv fn inherited_style(parent: Style) -> Style {
+    Style {
+        font_family: parent.font_family.clone()
+        font_size: parent.font_size
+        font_weight: parent.font_weight
+        italic: parent.italic
+        features: parent.features.clone()
+        line_height: parent.line_height
+        color: parent.color
+        direction: parent.direction
+        text_align: parent.text_align
+        text_indent: parent.text_indent
+        underline: parent.underline
+        line_through: parent.line_through
+        orphans: parent.orphans
+        widows: parent.widows
+        list_style: parent.list_style
+        number_marks: parent.number_marks.clone()
+        ..initial_style()
+    }
+}
+
+/// The room between two of the block's columns: `normal` is one em.
+pub fn Style.gap(style: Style) -> i64 { style.column_gap ?? style.font_size }
+
+/// The height of each line of this element's text.
+pub fn Style.line(style: Style) -> i64 {
+    match style.line_height {
+        .Length(units) => units
+        .Number(scaled) => mul_div_round(scaled, style.font_size, SCALE)
+    }
+}

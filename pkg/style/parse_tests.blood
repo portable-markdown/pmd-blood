@@ -1,0 +1,376 @@
+namespace pmd.style
+
+/// What is wrong with a style section, or nothing if it is right.
+priv fn sheet_problem(css: str) -> str {
+    match try sheet_of(css) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+/// The declarations that a rule with this text between its braces has.
+priv fn declared(text: str) -> Vec<Decl> fails { pmd.Error } {
+    let sheet = sheet_of("p { $text }")?
+    sheet.blocks[sheet.blocks.len() - 1].clone()
+}
+
+/// A length in points.
+priv fn points(scaled: i64) -> Length { Length { scaled, unit: .Pt } }
+
+test "a rule has a selector, braces and declarations" {
+    let cases: Vec<(str, str)> = [
+        ("/* a", "comment is never closed"),
+        ("p { /* a }", "comment is never closed"),
+        ("p", "expected a rule: `selector { ... }`"),
+        ("p; q { color: #000; }", "expected a rule: `selector { ... }`"),
+        ("} p { color: #000; }", "expected a rule: `selector { ... }`"),
+        ("@media print { }", "unknown rule `@media print`"),
+        ("@page :left { }", "unknown rule `@page :left`"),
+        ("p {", "rule is never closed"),
+        ("p { color: #000;", "rule is never closed"),
+        ("p { color: \"#000; }", "rule is never closed"),
+        ("p { color:", "rule is never closed"),
+        (r#"@page { @top-left { content: "a"; }"#, "rule is never closed"),
+        (r#"p { @top-left { content: "a"; } }"#, "only `@page` may hold another rule"),
+        ("@page { @top-left { @top-right { } } }", "only `@page` may hold another rule"),
+        ("@page { @top-left; }", "expected `@name { ... }`"),
+        ("p { color }", "expected `property: value;`"),
+        ("p { color; }", "expected `property: value;`"),
+        ("p { ; }", "expected `property: value;`"),
+        ("p { { } }", "expected `property: value;`"),
+        ("p { color: ; }", "`color` has no value"),
+        ("p { : #000; }", "unknown property ``"),
+    ]
+    for (css, message) in cases { assert sheet_problem(css) == message }
+}
+
+test "a selector has types, classes and ids" {
+    let selector = (try parse_selector("ul.a#b.c \n li")).ok() ?? []
+    assert selector == [
+        Compound { name: .Some("ul"), id: .Some("b"), classes: ["a", "c"] },
+        Compound { name: .Some("li") },
+    ]
+    let cases: Vec<(str, str)> = [
+        ("{ color: #000; }", "a rule needs a selector"),
+        ("p, { color: #000; }", "a rule needs a selector"),
+        ("P { color: #000; }", "`P` is not a supported selector"),
+        ("p > em { color: #000; }", "`>` is not a supported selector"),
+        ("p:first { color: #000; }", "`p:first` is not a supported selector"),
+        ("* { color: #000; }", "`*` is not a supported selector"),
+        ("p. { color: #000; }", "`p.` is not a supported selector"),
+        ("p.1-a#é { color: #000; }", "`p.1-a#é` is not a supported selector"),
+        ("p /* a */ { color: #000; }", "`/*` is not a supported selector"),
+        ("#a#b { color: #000; }", "`#a#b` has two ids"),
+    ]
+    for (css, message) in cases { assert sheet_problem(css) == message }
+}
+
+test "the selectors of a group have the same declarations" {
+    let sheet = sheet_of("h1.a, #b em ,\n.c.d { color: #000; } p { }")?
+    let added = sheet.rules.len() - 4
+    let own = sheet.rules[added].block
+    let blocks = [sheet.rules[i].block for i in added..sheet.rules.len()]
+    assert blocks == [own, own, own, own + 1]
+    assert sheet.blocks[own] == [Decl.Color(pmd.Rgb { r: 0, g: 0, b: 0 })]
+    assert sheet.blocks[own + 1] == []
+    assert sheet.rules[added].specificity == [0, 1, 1]
+    assert sheet.rules[added + 1].specificity == [1, 0, 1]
+    assert sheet.rules[added + 2].specificity == [0, 2, 0]
+}
+
+test "a value that a property does not accept is an error" {
+    let cases: Vec<(str, str)> = [
+        ("margin-top: a", "`a` is not a length"),
+        ("margin-top: 1", "`1` is not a length this property accepts"),
+        ("margin-top: 1%", "`1%` is not a length this property accepts"),
+        ("margin-top: 1pt 2pt", "`1pt 2pt` is not a length this property accepts"),
+        ("padding-top: -1pt", "`-1pt` may not be negative"),
+        ("width: -1pt", "`-1pt` may not be negative"),
+        ("height: 1%", "`1%` is not a length this property accepts"),
+        ("text-indent: 1.23456pt", "`1.23456pt` is not a length"),
+        ("text-indent: 1234567890pt", "`1234567890pt` is not a length"),
+        ("text-indent: .5pt", "`.5pt` is not a length"),
+        ("text-indent: 1.pt", "`1.pt` is not a length"),
+        ("text-indent: +1pt", "`+1pt` is not a length"),
+        ("line-height: -1", "`-1` is not a length this property accepts"),
+        ("color: red", "`red` is not a colour; write `#rgb` or `#rrggbb`"),
+        ("color: #12345", "`#12345` is not a colour; write `#rgb` or `#rrggbb`"),
+        ("color: #ggg", "`#ggg` is not a colour; write `#rgb` or `#rrggbb`"),
+        ("color: /* a */ #000", "`/* a */ #000` is not a colour; write `#rgb` or `#rrggbb`"),
+        ("background-color: none", "`none` is not a colour; write `#rgb` or `#rrggbb`"),
+        ("direction: up", "`direction` must be one of: ltr, rtl"),
+        ("text-align: left", "`text-align` must be one of: start, end, center, justify"),
+        ("font-style: oblique", "`font-style` must be one of: normal, italic"),
+        ("list-style-type: circle", "`list-style-type` must be one of: disc, decimal, none"),
+        ("break-before: left", "`break-before` must be one of: auto, page, column, avoid"),
+        ("break-inside: column", "`break-inside` must be one of: auto, avoid"),
+        ("column-fill: none", "`column-fill` must be one of: balance, auto"),
+        ("column-span: 2", "`column-span` must be one of: none, all"),
+        ("font-weight: 450", "`450` is not a font weight; use 100 to 900 in hundreds"),
+        ("font-weight: +400", "`+400` is not a font weight; use 100 to 900 in hundreds"),
+        ("border: 1pt dotted #000", "`1pt dotted #000` is not a border; write `none` or `<length> solid <colour>`"),
+        ("border-top: solid", "`solid` is not a border; write `none` or `<length> solid <colour>`"),
+        ("border-bottom: -1pt solid #000", "`-1pt` may not be negative"),
+        ("margin-top: auto", "only start and end margins may be `auto`"),
+        ("margin: auto", "only start and end margins may be `auto`"),
+        ("margin: 1pt 2pt 3pt", "`margin` takes one or two values: all sides, or top and bottom then start and end"),
+        ("padding: 1pt 2pt 3pt", "`padding` takes one or two values: all sides, or top and bottom then start and end"),
+        ("padding: auto", "`auto` is not a length"),
+        ("font-feature-settings: tnum", "`tnum` is not a feature; write a four-letter tag in quotes"),
+        (r#"font-feature-settings: "tnu""#, r#"`"tnu"` is not a feature; write a four-letter tag in quotes"#),
+        (r#"font-feature-settings: "tnum","#, "`` is not a feature; write a four-letter tag in quotes"),
+        (r#"font-feature-settings: "tnum" yes"#, "`yes` is not a feature value"),
+        (r#"font-feature-settings: "tnum" 4294967296"#, "`4294967296` is not a feature value"),
+        (r#"font-feature-settings: "tnum" on 1"#, r#"`"tnum" on 1` has too many parts"#),
+        ("orphans: 0", "`orphans` must be a whole number of at least 1"),
+        ("widows: 4294967296", "`widows` must be a whole number of at least 1"),
+        ("column-count: a", "`column-count` must be a whole number of at least 1"),
+        ("font-family: Plex", "`font-family` is a list of quoted names"),
+        (r#"font-family: "Plex","#, "`font-family` is a list of quoted names"),
+        (r#"font-family: """#, "`font-family` is a list of quoted names"),
+        ("text-decoration: overline", "`text-decoration` must be `none`, or `underline`, `line-through` or the two"),
+        (r#"number-group: "1""#, "`number-group` is a quoted mark with no digit in it"),
+        ("number-decimal: none", "`number-decimal` is a quoted mark with no digit in it"),
+        ("page-label: greek", "`page-label` must be one of: decimal, lower-roman, upper-roman"),
+        ("page-label: decimal 0", "`0` is not a page number from 1 to 999999"),
+        ("page-label: decimal 1000000", "`1000000` is not a page number from 1 to 999999"),
+        ("page-label: decimal 1 2", "`page-label` takes a style and at most one number"),
+        ("colour: #000", "unknown property `colour`"),
+        ("margin-left: 1pt", "unknown property `margin-left`"),
+        ("border-start: none", "unknown property `border-start`"),
+        ("outline-top: none", "unknown property `outline-top`"),
+    ]
+    for (text, message) in cases { assert sheet_problem("p { $text; }") == message }
+}
+
+test "a length is a number and a unit" {
+    let cases: Vec<(str, i64, Unit)> = [
+        ("1pt", 10_000, .Pt),
+        ("-1.5em", -15_000, .Em),
+        ("0.0001in", 1, .In),
+        ("12.34px", 123_400, .Px),
+        ("007mm", 70_000, .Mm),
+        ("999999999.9999cm", 9_999_999_999_999, .Cm),
+        ("-0.5pt", -5_000, .Pt),
+        // Zero needs no unit.
+        ("0", 0, .Pt),
+        ("-0.00", 0, .Pt),
+        ("0em", 0, .Em),
+    ]
+    for (text, scaled, unit) in cases {
+        assert declared("text-indent: $text")? == [Decl.TextIndent(Length { scaled, unit })]
+    }
+    assert declared("font-size: 80%")? == [Decl.FontSize(Length { scaled: 800_000, unit: .Percent })]
+    // A line height without a unit is a number.
+    assert declared("line-height: 1.4")? == [Decl.LineHeightNumber(14_000)]
+    assert declared("line-height: 1.4em")? == [Decl.LineHeightLength(Length { scaled: 14_000, unit: .Em })]
+}
+
+test "a colour has one digit or two for each part" {
+    assert declared("color: #1aF")? == [Decl.Color(pmd.Rgb { r: 0x11, g: 0xaa, b: 0xff })]
+    assert declared("color: #1a2B3c")? == [Decl.Color(pmd.Rgb { r: 0x1a, g: 0x2b, b: 0x3c })]
+    assert declared("background-color: transparent")? == [Decl.Background(.None)]
+}
+
+test "a feature is on, is off or has a value" {
+    let found = declared("font-feature-settings: \"tnum\" , \"liga\" 0,\"ss01\" +2, \"kern\"  off, \"zero\" on")?
+    let wanted: Vec<pmd.Feature> = [
+        pmd.Feature { tag: b"tnum", value: 1 },
+        pmd.Feature { tag: b"liga", value: 0 },
+        pmd.Feature { tag: b"ss01", value: 2 },
+        pmd.Feature { tag: b"kern", value: 0 },
+        pmd.Feature { tag: b"zero", value: 1 },
+    ]
+    assert found == [Decl.Features(wanted)]
+    assert declared("font-feature-settings: normal")? == [Decl.Features([])]
+}
+
+test "a mark of a number holds no digit" {
+    for mark in [" ", "'", "\u{a0}", "a", "ab", "\u{66c}", "\u{2212}", "\u{4e00}", "\u{10330}"] {
+        assert declared("number-minus: \"$mark\"")? == [Decl.NumberMinus(mark.clone())]
+    }
+    // Letters that stand for numbers, and fractions, are digits here too.
+    for mark in ["1", "\u{662}", "\u{2167}", "\u{bd}", "\u{3007}", "\u{12475}", "\\", "\t", "\u{7f}", "\u{9f}", ""] {
+        assert sheet_problem("p { number-minus: \"$mark\"; }") == "`number-minus` is a quoted mark with no digit in it"
+    }
+    assert declared("number-group: none")? == [Decl.NumberGroup("")]
+}
+
+test "a shorthand has a value for all sides or two" {
+    assert declared("margin: 1pt")? == [
+        Decl.Margin { side: .Top, length: .Some(points(10_000)) },
+        Decl.Margin { side: .Bottom, length: .Some(points(10_000)) },
+        Decl.Margin { side: .Start, length: .Some(points(10_000)) },
+        Decl.Margin { side: .End, length: .Some(points(10_000)) },
+    ]
+    assert declared("margin: 0 auto")? == [
+        Decl.Margin { side: .Top, length: .Some(points(0)) },
+        Decl.Margin { side: .Bottom, length: .Some(points(0)) },
+        Decl.Margin { side: .Start, length: .None },
+        Decl.Margin { side: .End, length: .None },
+    ]
+    assert declared("padding: 1pt 2pt")? == [
+        Decl.Padding { side: .Top, length: points(10_000) },
+        Decl.Padding { side: .Bottom, length: points(10_000) },
+        Decl.Padding { side: .Start, length: points(20_000) },
+        Decl.Padding { side: .End, length: points(20_000) },
+    ]
+    let border = BorderDecl { width: points(5_000), color: pmd.Rgb { r: 0, g: 0, b: 0 } }
+    assert declared("border: 0.5pt  solid #000")? == [Decl.Border { side, border: .Some(border) } for side in ALL_SIDES]
+    assert declared("border-inline-end: none")? == [Decl.Border { side: .End, border: .None }]
+}
+
+test "whitespace and comments may stand between the parts" {
+    let plain = declared("color: #000; font-family: \"A B\", \"C\"; text-decoration: underline line-through; margin: 1pt 2pt;")?
+    assert plain.len() == 7
+    let spaced = "/**/color\t:\n#000;/* ; } */\r\nfont-family:\"A B\"\u{c},\n\"C\"\n;text-decoration:underline\n\nline-through;margin:1pt\t2pt"
+    assert declared(spaced)? == plain
+    // Around a name or a value, any space of Unicode is whitespace.
+    assert declared("\u{2003}color\u{a0}:\u{2003}#000\u{a0};\u{2003}")? == [plain[0].clone()]
+    assert sheet_problem("/* p { */ @page\n:first{ } @page:first { } @ font-face { font-family: \"F\"; src: url(asset:f) } /* } */") == ""
+}
+
+test "a page has a size and margins" {
+    let sizes: Vec<(str, i64, i64)> = [
+        ("A4", 595_276, 841_890),
+        ("A5", 419_528, 595_276),
+        ("letter", 612_000, 792_000),
+        ("legal", 612_000, 1_008_000),
+        ("A5 landscape", 595_276, 419_528),
+        ("100pt 50mm", 100_000, 141_732),
+        ("100pt 50mm landscape", 141_732, 100_000),
+        ("0 999999999.9999pt", 0, 1_000_000_000_000),
+    ]
+    for (text, width, height) in sizes {
+        let page = sheet_of("@page { size: $text; }")?.page
+        assert (page.width, page.height) == (width, height)
+    }
+    // They are top, right, bottom and left. What is missing is as the side across from it.
+    let margins: Vec<(str, i64, i64, i64, i64)> = [
+        ("1pt", 1_000, 1_000, 1_000, 1_000),
+        ("1pt 2pt", 1_000, 2_000, 1_000, 2_000),
+        ("1pt 2pt 3pt", 1_000, 2_000, 3_000, 2_000),
+        ("1pt 2pt 3pt 4pt", 1_000, 2_000, 3_000, 4_000),
+        ("0.0005pt 0.0004pt 1px 1mm", 1, 0, 750, 2_835),
+    ]
+    for (text, top, right, bottom, left) in margins {
+        let page = sheet_of("@page { margin: $text; }")?.page
+        assert (page.margin_top, page.margin_right, page.margin_bottom, page.margin_left) == (top, right, bottom, left)
+    }
+}
+
+test "a page and its margin boxes have properties of their own" {
+    let cases: Vec<(str, str)> = [
+        (r#"@middle { content: "a"; }"#, "unknown margin box `@middle`"),
+        ("@top-left { margin: 0; }", "`margin` may not be set on a margin box"),
+        ("@top-left { color: #000; }", "`@top-left` needs `content`"),
+        (r#"@top-left { content: "a\"; }"#, "a string in `content` may not hold a backslash or a line end"),
+        ("@top-left { content: \"a\nb\"; }", "a string in `content` may not hold a backslash or a line end"),
+        (r#"@top-left { content: meta(") "; }"#, "a string in `content` is never closed"),
+        ("@top-left { content: meta(title; }", "`meta(` is never closed"),
+        ("@top-left { content: meta(); }", "`` is not a meta key"),
+        ("@top-left { content: meta(a b); }", "`a b` is not a meta key"),
+        ("@top-left { content: meta(a:b); }", "`a:b` is not a meta key"),
+        ("@top-left { content: counter(page; }", "`counter(` is never closed"),
+        ("@top-left { content: counter(chapter); }", "unknown counter `chapter`: use `page` or `pages`"),
+        ("@top-left { content: counter(page, greek); }", "`counter` must be one of: decimal, lower-roman, upper-roman"),
+        ("@top-left { content: page; }", "`content` is `none`, or strings, `counter(...)` and `meta(...)`, not `page`"),
+        (r#"@top-left { content: "a" none; }"#, "`content` is `none`, or strings, `counter(...)` and `meta(...)`, not `none`"),
+        (r#"@top-left { content: "a""b"; }"#, "the parts of `content` are separated by spaces"),
+        ("margin: 1em", "page lengths may not use `em`"),
+        ("margin: 1pt 2pt 3pt 4pt 5pt", "`margin` takes one to four lengths"),
+        ("size: A3", "`size` is `A4`, `A5`, `letter`, `legal` or two lengths"),
+        ("size: 1pt 2pt 3pt", "`size` is `A4`, `A5`, `letter`, `legal` or two lengths"),
+        ("size: landscape", "`size` is `A4`, `A5`, `letter`, `legal` or two lengths"),
+        ("color: #000", "unknown property `color` in `@page`"),
+    ]
+    for (text, message) in cases { assert sheet_problem("@page { $text }") == message }
+    assert sheet_problem("@page :first { size: A4; }") == "`@page :first` holds margin boxes only, not `size`"
+}
+
+test "a font face has a family, an asset, a weight and a style" {
+    let sheet = sheet_of("@font-face { src: url(asset:a b); font-family: \"F\"; font-weight: 300; font-style: italic }")?
+    assert sheet.fonts == [FontFace { line: 10, family: "F", asset: "a b", weight: 300, italic: true }]
+    let cases: Vec<(str, str)> = [
+        ("font-family: Plex", "`font-family` is one quoted name"),
+        ("src: url(plex)", "`src` must be `url(asset:<id>)`"),
+        ("src: url(asset:)", "`src` must be `url(asset:<id>)`"),
+        ("color: #000", "unknown property `color` in `@font-face`"),
+        (r#"font-family: "Plex""#, "`@font-face` needs `font-family` and `src`"),
+        ("src: url(asset:plex)", "`@font-face` needs `font-family` and `src`"),
+        ("font-weight: 350", "`350` is not a font weight; use 100 to 900 in hundreds"),
+        ("font-style: oblique", "`font-style` must be one of: normal, italic"),
+    ]
+    for (text, message) in cases { assert sheet_problem("@font-face { $text; }") == message }
+}
+
+test "an error is on the line where what is wrong starts" {
+    let cases: Vec<(str, u64)> = [
+        // A declaration.
+        ("p {\n  color: #000;\n  colour: #000;\n}", 12),
+        ("p {\n color:\n red; }", 11),
+        ("p { color: #000; }\r\n\r\np { colour: #000; }", 12),
+        ("@page :first {\n\n margin: 0; }", 12),
+        ("@page {\n @top-left {\n  content: \"a\";\n  margin: 0; } }", 13),
+        ("@font-face { font-family: \"F\"; src: url(asset:f); }\n@font-face { font-family: \"F\";\n src: url(f); }", 12),
+        // A rule, whichever of its selectors is wrong.
+        ("/* a\n b */\n\np >\nem { color: #000; }", 13),
+        ("p { }\n\n@media { }", 12),
+        ("p { color: #000; }\n\np", 12),
+        ("@font-face {\n  font-family: \"Plex\";\n}", 10),
+        // A margin box.
+        ("@page {\n  margin: 0;\n\n  @top-left { color: #000; }\n}", 13),
+        ("@page { }\n@page {\n @middle { content: \"a\"; } }", 12),
+        ("p {\n @top-left { content: \"a\"; } }", 11),
+        ("@page { @top-left { content: \"a\"; } }\n@page { @top-left { content: \"a\"; }\n @top-right { } }", 12),
+        // The end of the text, where a brace is missing, and an open comment.
+        ("p {\n color: #000;\n", 12),
+        ("p { }\n/* a\n b", 11),
+    ]
+    for (css, line) in cases { assert sheet_error(css) == ("bad-style", line) }
+
+    let boxes = sheet_of("@page { }\n@page { @top-left { content: \"a\"; }\n\n @top-right { content: \"b\"; } }")?
+    let places: Vec<(MarginPosition, u64)> = [(.TopLeft, 11), (.TopRight, 13)]
+    for (position, line) in places {
+        assert boxes.margin_box(position, false) is .Some(found) && found.line == line
+    }
+}
+
+test "a style section is read in a time in line with its length" {
+    let cases: Vec<(str, str, str)> = [
+        ("", "p { color: #000; }\n", ""),
+        ("", "/* a */ ", ""),
+        ("/*", " a", "*/"),
+        ("", "@font-face { font-family: \"F\"; src: url(asset:f); }\n", ""),
+        ("", "@page { margin: 0; @top-left { content: \"a\"; } }\n", ""),
+        ("@page { ", "@top-left { content: \"a\"; } ", "}"),
+        ("p { ", "color: #000; ", "}"),
+        ("p", ", p", " { color: #000; }"),
+        ("p", " p", " { color: #000; }"),
+        ("p", ".a", " { color: #000; }"),
+        ("p { font-family: \"F\"", ", \"F\"", "; }"),
+        ("p { font-feature-settings: \"tnum\"", ", \"tnum\"", "; }"),
+        ("@page { @top-left { content: \"a\"", " counter(page)", "; } }"),
+        ("p { color: #000", " ", "; }"),
+        // These are errors, at the start of the text or at its end.
+        ("p ", "} ", "{ }"),
+        ("p { color: \"", "a;", "\"; }"),
+        ("p { ", "color: #000; ", ""),
+    ]
+    for case in cases {
+        let head = case.0.clone()
+        let piece = case.1.clone()
+        let tail = case.2.clone()
+        let _ = pmd.testing.in_line_with_length(
+            50_000,
+            { n => "$head${piece.repeat(n / piece.len())}$tail" },
+            { text => (try sheet_of(text)).is_ok() },
+        )?
+    }
+    // The selectors of a group and its declarations grow together.
+    let _ = pmd.testing.in_line_with_length(
+        50_000,
+        { n => "p${", p".repeat(n / 16)} { ${"color: #000; ".repeat(n / 16)}}" },
+        { text => (try sheet_of(text)).is_ok() },
+    )?
+}

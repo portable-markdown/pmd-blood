@@ -1,0 +1,173 @@
+namespace pmd.style
+
+/// An embedded font, as declared by `@font-face`.
+@derive(Eq, Show)
+pub struct FontFace {
+    /// File line of the `@font-face` rule.
+    pub line: u64
+    pub family: str
+    /// Id of the asset that holds the font.
+    pub asset: str
+    pub weight: u16
+    pub italic: bool
+}
+
+/// Page size and margins, in units.
+@derive(Copy, Eq, Show, Default)
+pub struct Page {
+    pub width: i64 = 0
+    pub height: i64 = 0
+    pub margin_top: i64 = 0
+    pub margin_right: i64 = 0
+    pub margin_bottom: i64 = 0
+    pub margin_left: i64 = 0
+}
+
+/// How a page counter is written.
+@derive(Copy, Eq, Show)
+pub enum CounterStyle { Decimal, LowerRoman, UpperRoman }
+
+/// Writes `number` in this style. A roman numeral stops at 3999, and larger
+/// numbers are written in decimal.
+pub fn CounterStyle.format(style: CounterStyle, number: u64) -> str {
+    if style is .Decimal || number < 1 || number > 3999 { return "$number" }
+    let upper = style is .UpperRoman
+    let left = number
+    let out = ""
+    for i in 0..ROMAN.len() {
+        while left >= ROMAN[i].value {
+            out.push(if upper { ROMAN[i].upper } else { ROMAN[i].lower })
+            left -= ROMAN[i].value
+        }
+    }
+    out
+}
+
+priv struct Roman { value: u64, lower: str, upper: str }
+
+priv const ROMAN: [Roman; 13] = [
+    Roman { value: 1000, lower: "m", upper: "M" },
+    Roman { value: 900, lower: "cm", upper: "CM" },
+    Roman { value: 500, lower: "d", upper: "D" },
+    Roman { value: 400, lower: "cd", upper: "CD" },
+    Roman { value: 100, lower: "c", upper: "C" },
+    Roman { value: 90, lower: "xc", upper: "XC" },
+    Roman { value: 50, lower: "l", upper: "L" },
+    Roman { value: 40, lower: "xl", upper: "XL" },
+    Roman { value: 10, lower: "x", upper: "X" },
+    Roman { value: 9, lower: "ix", upper: "IX" },
+    Roman { value: 5, lower: "v", upper: "V" },
+    Roman { value: 4, lower: "iv", upper: "IV" },
+    Roman { value: 1, lower: "i", upper: "I" },
+]
+
+/// The `page-label` of a block: the pages from the one it starts on are
+/// numbered from `start` and labelled in `style`.
+@derive(Copy, Eq, Show)
+pub struct PageLabel {
+    pub style: CounterStyle
+    pub start: u64
+}
+
+/// One part of a margin box's content.
+@derive(Eq, Show)
+pub enum ContentPart {
+    Text(str)
+    /// The number of the page. Without a style, it is written as the page's label is.
+    Page(Option<CounterStyle>)
+    /// The number of the last page numbered in one run with the page.
+    Pages(Option<CounterStyle>)
+    /// The first value of a key in the meta section.
+    Meta(str)
+}
+
+/// Where a margin box sits on the page.
+@derive(Copy, Eq, Show)
+pub enum MarginPosition { TopLeft, TopCenter, TopRight, BottomLeft, BottomCenter, BottomRight }
+
+pub const MARGIN_POSITIONS: [MarginPosition; 6] = [
+    .TopLeft, .TopCenter, .TopRight, .BottomLeft, .BottomCenter, .BottomRight,
+]
+
+/// The place of the position in [[pmd.style.MARGIN_POSITIONS]].
+priv fn margin_index(position: MarginPosition) -> u64 {
+    match position {
+        .TopLeft => 0
+        .TopCenter => 1
+        .TopRight => 2
+        .BottomLeft => 3
+        .BottomCenter => 4
+        .BottomRight => 5
+    }
+}
+
+/// The place of the position that `@page` calls `name`.
+priv fn margin_named(name: str) -> Option<u64> {
+    match name {
+        "top-left" => .Some(0)
+        "top-center" => .Some(1)
+        "top-right" => .Some(2)
+        "bottom-left" => .Some(3)
+        "bottom-center" => .Some(4)
+        "bottom-right" => .Some(5)
+        _ => .None
+    }
+}
+
+/// Whether the box is in the top margin, not the bottom one.
+pub fn MarginPosition.is_top(position: MarginPosition) -> bool { margin_index(position) < 3 }
+
+/// The side the box is on: its line starts at the left edge of the content
+/// area, is centred on it, or ends at its right edge.
+pub fn MarginPosition.align(position: MarginPosition) -> TextAlign {
+    match position {
+        .TopLeft | .BottomLeft => .Start
+        .TopCenter | .BottomCenter => .Center
+        .TopRight | .BottomRight => .End
+    }
+}
+
+/// One line of text in a page margin, as declared inside `@page`.
+pub struct MarginBox {
+    /// File line of the box's rule.
+    pub line: u64
+    /// The parts of its text, in order. Empty for `content: none`.
+    pub content: Vec<ContentPart>
+    priv decls: Vec<Decl>
+}
+
+/// The default stylesheet followed by a document's own style.
+pub struct Stylesheet {
+    pub fonts: Vec<FontFace>
+    pub page: Page
+    /// The margin boxes of every page, by [[pmd.style.MarginPosition]].
+    priv margin_boxes: Vec<Option<MarginBox>>
+    /// The margin boxes that `@page :first` declares.
+    priv first_page_boxes: Vec<Option<MarginBox>>
+    priv rules: Vec<Rule>
+    /// The declarations of the rules.
+    priv blocks: Vec<Vec<Decl>>
+}
+
+/// Builds the stylesheet for a document from its style section, if it has one.
+pub fn Stylesheet.new(document: Option<view pmd.Raw>) -> Stylesheet fails { pmd.Error } {
+    let sheet = Stylesheet {
+        fonts: []
+        page: Page {}
+        margin_boxes: [.None, .None, .None, .None, .None, .None]
+        first_page_boxes: [.None, .None, .None, .None, .None, .None]
+        rules: []
+        blocks: []
+    }
+    parse_into(mut sheet, DEFAULT_STYLESHEET, 1)?
+    if document is .Some(raw) { parse_into(mut sheet, raw.text, raw.line + 1)? }
+    sheet
+}
+
+/// The margin box at `position` on a page. On the first page, a box that
+/// `@page :first` declares is used in place of the general one.
+pub fn Stylesheet.margin_box(sheet: Stylesheet, position: MarginPosition, first_page: bool) -> Option<view MarginBox> {
+    let index = margin_index(position)
+    if first_page && sheet.first_page_boxes[index] is .Some(found) { return .Some(found) }
+    if sheet.margin_boxes[index] is .Some(found) { .Some(found) } else { .None }
+}

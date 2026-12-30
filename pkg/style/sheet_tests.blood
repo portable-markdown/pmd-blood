@@ -1,0 +1,95 @@
+namespace pmd.style
+
+/// The stylesheet of a style section whose marker is on line 9.
+priv fn sheet_of(css: str) -> Stylesheet fails { pmd.Error } {
+    let raw = pmd.Raw { line: 9, text: css.clone() }
+    Stylesheet.new(.Some(raw))?
+}
+
+/// The code and the line of the error in a style section, or a code that no error has.
+priv fn sheet_error(css: str) -> (str, u64) {
+    match try sheet_of(css) {
+        .Ok(_) => ("none", 0)
+        .Err(e) => (e.code.clone(), e.line)
+    }
+}
+
+test "default stylesheet matches the spec" {
+    provide { std.sys.SystemFs } {
+        // Section 9 of `LAYOUT.md` holds the same text.
+        assert pmd.testing.read_text("spec/LAYOUT.md")?.contains(DEFAULT_STYLESHEET)
+    }
+}
+
+test "default page is A4 with 25mm margins" {
+    let sheet = Stylesheet.new(.None)?
+    assert sheet.page.width == 595_276
+    assert sheet.page.height == 841_890
+    assert sheet.page.margin_top == 70_866
+    assert sheet.page.margin_left == 70_866
+}
+
+test "anything outside the subset is an error" {
+    assert sheet_error("p { colour: #000; }") == ("bad-style", 10)
+    assert sheet_error("\n\np { margin-left: 1em; }") == ("bad-style", 12)
+    assert sheet_error("p { text-align: left; }") == ("bad-style", 10)
+    assert sheet_error("p { margin: 1pt 2pt 3pt 4pt; }") == ("bad-style", 10)
+    assert sheet_error("p { font-size: 12; }") == ("bad-style", 10)
+    assert sheet_error("p { font-size: 1.23456pt; }") == ("bad-style", 10)
+    assert sheet_error("p { color: red; }") == ("bad-style", 10)
+    assert sheet_error("p > em { color: #000; }") == ("bad-style", 10)
+    assert sheet_error("p:first-child { color: #000; }") == ("bad-style", 10)
+    assert sheet_error("p { color: #000;") == ("bad-style", 10)
+    assert sheet_error("@media print { p { color: #000; } }") == ("bad-style", 10)
+    assert sheet_error("@font-face { font-family: \"X\"; }") == ("bad-style", 10)
+    assert sheet_error("p { @top-left { content: \"x\"; } }") == ("bad-style", 10)
+}
+
+test "the first page and later rules replace margin boxes" {
+    let sheet = sheet_of("@page { @top-left { content: \"a\"; } @top-right { content: \"b\"; } }\n@page { @top-left { content: \"c\"; } }\n@page :first { @top-right { content: none; } }")?
+    assert box_content(sheet, .TopLeft, false) == [ContentPart.Text("c")]
+    assert box_content(sheet, .TopLeft, true) == [ContentPart.Text("c")]
+    assert box_content(sheet, .TopRight, false) == [ContentPart.Text("b")]
+    assert box_content(sheet, .TopRight, true) == []
+}
+
+/// The content of a margin box that the stylesheet must have.
+priv fn box_content(sheet: Stylesheet, position: MarginPosition, first_page: bool) -> Vec<ContentPart> {
+    let found = sheet.margin_box(position, first_page)
+    assert found.is_some()
+    if found is .Some(margin_box) { margin_box.content.clone() } else { [] }
+}
+
+test "margin boxes are checked" {
+    for inner in [
+        "@top-middle { content: \"x\"; }",
+        "@top-left { color: #000; }",
+        "@top-left { content: \"x\"; margin-top: 1pt; }",
+        "@top-left { content: \"x\"; text-align: end; }",
+        "@top-left { content: counter(chapter); }",
+        "@top-left { content: counter(page, greek); }",
+        "@top-left { content: \"a\"counter(page); }",
+        "@top-left { content: \"a\\\\b\"; }",
+        "@top-left { content: meta(); }",
+        "@top-left { content: page; }",
+        "@top-left { @top-right { content: \"x\"; } }",
+    ] {
+        assert sheet_error("@page { $inner }") == ("bad-style", 10)
+    }
+    assert sheet_error("@page :first { size: A5; }") == ("bad-style", 10)
+    assert sheet_error("@page :left { @top-left { content: \"x\"; } }") == ("bad-style", 10)
+}
+
+test "counters are written in their style" {
+    assert CounterStyle.Decimal.format(12) == "12"
+    assert CounterStyle.LowerRoman.format(1) == "i"
+    assert CounterStyle.LowerRoman.format(4) == "iv"
+    assert CounterStyle.LowerRoman.format(9) == "ix"
+    assert CounterStyle.LowerRoman.format(14) == "xiv"
+    assert CounterStyle.LowerRoman.format(1994) == "mcmxciv"
+    assert CounterStyle.UpperRoman.format(3999) == "MMMCMXCIX"
+    // Roman numerals stop at 3999.
+    assert CounterStyle.LowerRoman.format(4000) == "4000"
+    assert CounterStyle.UpperRoman.format(4000) == "4000"
+    assert CounterStyle.LowerRoman.format(0) == "0"
+}

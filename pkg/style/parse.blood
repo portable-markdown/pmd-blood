@@ -1,0 +1,842 @@
+namespace pmd.style
+
+/// One declaration, validated but not yet resolved against an element.
+@derive(Eq, Show)
+priv enum Decl {
+    FontFamily(Vec<str>)
+    FontSize(Length)
+    FontWeight(u16)
+    Italic(bool)
+    Features(Vec<pmd.Feature>)
+    LineHeightNumber(i64)
+    LineHeightLength(Length)
+    Color(pmd.Rgb)
+    Direction(Direction)
+    TextAlign(TextAlign)
+    TextIndent(Length)
+    /// The lines of `text-decoration`: under the text, and through it.
+    Decoration { under: bool, through: bool }
+    Orphans(u32)
+    Widows(u32)
+    ListStyle(ListStyle)
+    NumberDecimal(str)
+    NumberGroup(str)
+    NumberMinus(str)
+    Background(Option<pmd.Rgb>)
+    /// `None` is `auto`.
+    Margin { side: Side, length: Option<Length> }
+    Padding { side: Side, length: Length }
+    /// `None` is `none`.
+    Border { side: Side, border: Option<BorderDecl> }
+    /// `None` is `auto`.
+    Width(Option<Length>)
+    Height(Option<Length>)
+    BreakBefore(Break)
+    BreakAfter(Break)
+    BreakInsideAvoid(bool)
+    PageLabel(PageLabel)
+    ColumnCount(u32)
+    /// `None` is `normal`.
+    ColumnGap(Option<Length>)
+    ColumnBalance(bool)
+    ColumnSpanAll(bool)
+}
+
+/// A border as written.
+@derive(Copy, Eq, Show)
+priv struct BorderDecl { width: Length, color: pmd.Rgb }
+
+/// One simple selector: `h1`, `.cover`, `#top` or a combination such as `h1.cover`.
+@derive(Eq, Show, Default)
+priv struct Compound {
+    name: Option<str> = .None
+    id: Option<str> = .None
+    classes: Vec<str> = []
+}
+
+priv struct Rule {
+    /// Compounds joined by the descendant combinator, outermost first.
+    selector: Vec<Compound>
+    /// Counts of ids, classes and types.
+    specificity: [u32; 3]
+    /// The place of its declarations in the stylesheet's `blocks`. The
+    /// selectors of a group share one block.
+    block: u64
+}
+
+priv const ALL_SIDES: [Side; 4] = [.Top, .Bottom, .Start, .End]
+
+/// What is wrong with a selector or a value.
+priv struct BadValue { message: str }
+
+/// What is wrong, and the offset in the source at which it starts.
+priv struct BadStyle { at: u64, message: str }
+
+/// A declaration as written, and where it starts.
+@derive(Copy)
+priv struct Written { property: view str, value: view str, at: u64 }
+
+/// A rule inside another rule: its name, where it starts and its declarations.
+priv struct Nested { name: view str, at: u64, decls: Vec<Written> }
+
+/// What is between the braces of a rule.
+priv struct Block { decls: Vec<Written>, nested: Vec<Nested> }
+
+/// The file line of an offset. Each count goes on from the one before, so
+/// the offsets must be asked for in order.
+@derive(Copy)
+priv struct LineCount { line: u64, at: u64 }
+
+priv fn LineCount.line_at(mut count: LineCount, src: str, at: u64) -> u64 {
+    let bytes: [u8] = src
+    count.line += std.bytes.count_byte(bytes[count.at..at], '\n')
+    count.at = at
+    count.line
+}
+
+/// Parses `src` into `sheet`. `first_line` is the file line of the first line of `src`.
+priv fn parse_into(mut sheet: Stylesheet, src: str, first_line: u64) fails { pmd.Error } {
+    parse_rules(mut sheet, src, first_line) catch {
+        e => {
+            let count = LineCount { line: first_line, at: 0 }
+            fail pmd.Error.new(count.line_at(src, e.at), "bad-style", e.message)
+        }
+    }
+}
+
+/// The first place from `from` on that holds no whitespace.
+priv fn whitespace_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let found = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(found.c) { break }
+        at += found.len
+    }
+    at
+}
+
+/// `s` without the whitespace around it.
+priv fn trimmed(s: str) -> view str {
+    let from = whitespace_end(s, 0)
+    let to = s.len()
+    while to > from {
+        let start = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, start).c) { break }
+        to = start
+    }
+    s[from..to]
+}
+
+/// The words of `s` with one space between them.
+priv fn joined_words(s: str) -> str {
+    let out = ""
+    for word in std.text.words_views(s) {
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    out
+}
+
+/// The first `mark` from `from` on, if no brace and no semicolon is before it.
+priv fn mark_from(src: str, from: u64, mark: u8) -> Option<u64> {
+    let bytes: [u8] = src
+    for i in from..bytes.len() {
+        if bytes[i] == mark { return .Some(i) }
+        if bytes[i] == '{' || bytes[i] == '}' || bytes[i] == ';' { return .None }
+    }
+    .None
+}
+
+/// The parts of `s` between its commas.
+priv fn comma_parts(s: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let from: u64 = 0
+    while (try s.find_from(",", from)).ok() is .Some(at) {
+        out.push(s[from..at])
+        from = at + 1
+    }
+    out.push(s[from..])
+    out
+}
+
+/// Skips whitespace and comments.
+priv fn skip_space(src: str, mut pos: u64) fails { BadStyle } {
+    loop {
+        pos = whitespace_end(src, pos)
+        if !src.matches_at(pos, "/*") { return }
+        pos = 2 + (src.find_from("*/", pos) ?? fail BadStyle { at: pos, message: "comment is never closed" })
+    }
+}
+
+priv fn parse_rules(mut sheet: Stylesheet, src: str, first_line: u64) fails { BadStyle } {
+    let pos: u64 = 0
+    let count = LineCount { line: first_line, at: 0 }
+    loop {
+        skip_space(src, mut pos)?
+        if pos == src.len() { return }
+        let start = pos
+        let open = src.find_from("{", start)
+            ?? fail BadStyle { at: start, message: "expected a rule: `selector { ... }`" }
+        let prelude = trimmed(src[start..open])
+        if prelude.contains("}") || prelude.contains(";") {
+            fail BadStyle { at: start, message: "expected a rule: `selector { ... }`" }
+        }
+        pos = open + 1
+        if prelude.starts_with("@") {
+            let rule = joined_words(prelude[1..])
+            // Only `@page` may hold other rules: its margin boxes.
+            let is_page = rule == "page" || rule.starts_with("page ") || rule == "page:first"
+            let block = parse_block(src, mut pos, is_page)?
+            match rule {
+                "font-face" => sheet.fonts.push(parse_font_face(block.decls, count.line_at(src, start), start)?)
+                "page" => {
+                    parse_page(mut sheet.page, block.decls)?
+                    parse_margin_boxes(mut sheet.margin_boxes, block.nested, src, mut count)?
+                }
+                "page :first" | "page:first" => {
+                    if !block.decls.is_empty() {
+                        let first = block.decls[0]
+                        let message = "`@page :first` holds margin boxes only, not `${first.property}`"
+                        fail BadStyle { at: first.at, message }
+                    }
+                    parse_margin_boxes(mut sheet.first_page_boxes, block.nested, src, mut count)?
+                }
+                _ => fail BadStyle { at: start, message: "unknown rule `$prelude`" }
+            }
+            continue
+        }
+        let block = parse_block(src, mut pos, false)?
+        let decls: Vec<Decl> = []
+        for decl in block.decls {
+            parse_declaration(mut decls, decl.property, decl.value) catch {
+                e => fail BadStyle { at: decl.at, message: e.message }
+            }
+        }
+        for part in comma_parts(prelude) {
+            let selector = parse_selector(part) catch { e => fail BadStyle { at: start, message: e.message } }
+            let specificity: [u32; 3] = [0, 0, 0]
+            for compound in selector {
+                if compound.id.is_some() { specificity[0] += 1 }
+                specificity[1] += compound.classes.len().to_u32()
+                if compound.name.is_some() { specificity[2] += 1 }
+            }
+            sheet.rules.push(Rule { selector, specificity, block: sheet.blocks.len() })
+        }
+        sheet.blocks.push(decls)
+    }
+}
+
+/// Parses the declarations after `{`, up to and including `}`. The rules
+/// found among them are `nested`, if the block may hold any.
+priv fn parse_block(src: str, mut pos: u64, may_nest: bool) -> Block from { src } fails { BadStyle } {
+    let block = Block { decls: [], nested: [] }
+    let bytes: [u8] = src
+    // Whether the declarations read now are those of the last nested rule.
+    let inside = false
+    loop {
+        skip_space(src, mut pos)?
+        let at = pos
+        if at == bytes.len() { fail BadStyle { at, message: "rule is never closed" } }
+        if bytes[at] == '}' {
+            pos += 1
+            if !inside { return block }
+            inside = false
+            continue
+        }
+        if bytes[at] == '@' {
+            if inside || !may_nest { fail BadStyle { at, message: "only `@page` may hold another rule" } }
+            let open = mark_from(src, at, '{') ?? fail BadStyle { at, message: "expected `@name { ... }`" }
+            pos = open + 1
+            block.nested.push(Nested { name: trimmed(src[at + 1..open]), at, decls: [] })
+            inside = true
+            continue
+        }
+        let colon = mark_from(src, at, ':') ?? fail BadStyle { at, message: "expected `property: value;`" }
+        let property = trimmed(src[at..colon])
+        // The value runs to the next `;` or `}` outside quotes.
+        let quoted = false
+        let end = colon + 1
+        while end < bytes.len() && (quoted || (bytes[end] != ';' && bytes[end] != '}')) {
+            if bytes[end] == '"' { quoted = !quoted }
+            end += 1
+        }
+        if end == bytes.len() { fail BadStyle { at, message: "rule is never closed" } }
+        let value = trimmed(src[colon + 1..end])
+        if value.is_empty() { fail BadStyle { at, message: "`$property` has no value" } }
+        let written = Written { property, value, at }
+        if inside {
+            block.nested[block.nested.len() - 1].decls.push(written)
+        } else {
+            block.decls.push(written)
+        }
+        pos = if bytes[end] == ';' { end + 1 } else { end }
+    }
+}
+
+priv fn is_name(s: str, first_lower: bool) -> bool {
+    let bytes: [u8] = s
+    if bytes.is_empty() { return false }
+    let first = bytes[0]
+    let ok_first = if first_lower { std.text.is_ascii_lower(first) } else { std.text.is_ascii_alnum(first) || first == '_' }
+    ok_first && bytes.all { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }
+}
+
+priv fn parse_selector(text: str) -> Vec<Compound> fails { BadValue } {
+    let out: Vec<Compound> = []
+    for part in std.text.words_views(trimmed(text)) {
+        let compound = Compound {}
+        let bytes: [u8] = part
+        let at: u64 = 0
+        while at < bytes.len() {
+            // A piece is a name, or a class or an id with its mark before it.
+            let marked = bytes[at] == '.' || bytes[at] == '#'
+            let from = if marked { at + 1 } else { at }
+            let end = from
+            while end < bytes.len() && bytes[end] != '.' && bytes[end] != '#' { end += 1 }
+            let name: view str = part[from..end]
+            if !is_name(name, !marked) { fail BadValue { message: "`$part` is not a supported selector" } }
+            if !marked {
+                compound.name = .Some(name.to_owned())
+            } else if bytes[at] == '.' {
+                compound.classes.push(name.to_owned())
+            } else {
+                if compound.id.is_some() { fail BadValue { message: "`$part` has two ids" } }
+                compound.id = .Some(name.to_owned())
+            }
+            at = end
+        }
+        out.push(compound)
+    }
+    if out.is_empty() { fail BadValue { message: "a rule needs a selector" } }
+    out
+}
+
+/// A decimal number scaled by [[pmd.style.SCALE]], and whatever follows it.
+@derive(Copy)
+priv struct Number { scaled: i64, rest: view str }
+
+/// Parses a decimal number with at most four decimal places.
+priv fn parse_number(s: str) -> Option<Number> {
+    let bytes: [u8] = s
+    let negative = s.starts_with("-")
+    let from: u64 = if negative { 1 } else { 0 }
+    let scaled: i64 = 0
+    let at = from
+    while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) {
+        // More than nine digits are refused below, so the sum stays small.
+        if at - from < 9 { scaled = scaled * 10 + (bytes[at] - '0').to_i64() }
+        at += 1
+    }
+    if at == from || at - from > 9 { return .None }
+    let places: u64 = 0
+    if at < bytes.len() && bytes[at] == '.' {
+        at += 1
+        while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) {
+            if places < 4 { scaled = scaled * 10 + (bytes[at] - '0').to_i64() }
+            places += 1
+            at += 1
+        }
+        if places == 0 || places > 4 { return .None }
+    }
+    for _ in places..4 { scaled *= 10 }
+    .Some(Number { scaled: if negative { -scaled } else { scaled }, rest: s[at..] })
+}
+
+priv fn parse_length(s: str, percent: bool) -> Length fails { BadValue } {
+    let number = parse_number(s) ?? fail BadValue { message: "`$s` is not a length" }
+    let unit: Unit = match number.rest {
+        "pt" => .Pt
+        "in" => .In
+        "px" => .Px
+        "mm" => .Mm
+        "cm" => .Cm
+        "em" => .Em
+        "%" if percent => .Percent
+        "" if number.scaled == 0 => .Pt
+        _ => fail BadValue { message: "`$s` is not a length this property accepts" }
+    }
+    Length { scaled: number.scaled, unit }
+}
+
+priv fn parse_positive(s: str, percent: bool) -> Length fails { BadValue } {
+    let length = parse_length(s, percent)?
+    if length.scaled < 0 { fail BadValue { message: "`$s` may not be negative" } }
+    length
+}
+
+priv fn parse_color(s: str) -> pmd.Rgb fails { BadValue } {
+    let hex: [u8] = s
+    let len = hex.len()
+    if (len != 4 && len != 7) || hex[0] != '#' || !hex[1..].all({ b => std.text.is_ascii_hexdigit(b) }) {
+        fail BadValue { message: "`$s` is not a colour; write `#rgb` or `#rrggbb`" }
+    }
+    if len == 4 {
+        return pmd.Rgb { r: 17 * hex_value(hex[1]), g: 17 * hex_value(hex[2]), b: 17 * hex_value(hex[3]) }
+    }
+    pmd.Rgb {
+        r: 16 * hex_value(hex[1]) + hex_value(hex[2])
+        g: 16 * hex_value(hex[3]) + hex_value(hex[4])
+        b: 16 * hex_value(hex[5]) + hex_value(hex[6])
+    }
+}
+
+/// The value of a hexadecimal digit.
+priv fn hex_value(digit: u8) -> u8 {
+    if std.text.is_ascii_digit(digit) { digit - '0' } else { std.text.ascii_lower(digit) - 'a' + 10 }
+}
+
+priv fn quoted(s: str) -> Option<view str> {
+    if s.len() < 3 || !s.starts_with("\"") || !s.ends_with("\"") { return .None }
+    let inner: view str = s[1..s.len() - 1]
+    if inner.contains("\"") || inner.contains("\\") { .None } else { .Some(inner) }
+}
+
+/// The numbers of Unicode that are letters as well, such as `Ⅷ`: its
+/// category `Nl`, in Unicode 18.0.0.
+priv const LETTER_NUMBERS: [(u32, u32); 15] = [
+    (0x16ee, 0x16f0), (0x2160, 0x2182), (0x2185, 0x2188), (0x3007, 0x3007), (0x3021, 0x3029),
+    (0x3038, 0x303a), (0xa6e6, 0xa6ef), (0x10140, 0x10174), (0x10341, 0x10341), (0x1034a, 0x1034a),
+    (0x103d1, 0x103d5), (0x12400, 0x1246f), (0x12475, 0x1247f), (0x12550, 0x12686), (0x16ff4, 0x16ff6),
+]
+
+/// Whether a character stands for a number: a digit of any script, a
+/// letter such as `Ⅷ`, or another sign such as `½`.
+priv fn is_numeric(ch: std.text.Char) -> bool {
+    if !std.text.is_alphanumeric(ch) { return false }
+    if !std.text.is_alphabetic(ch) { return true }
+    let code: u32 = ch
+    LETTER_NUMBERS.any { run => run.0 <= code && code <= run.1 }
+}
+
+/// A mark that a number is shown with: section 7.3 of `LAYOUT.md`.
+priv fn number_mark(s: str) -> Option<view str> {
+    let mark = quoted(s)?
+    for ch in std.text.chars(mark) {
+        let control = ch < 0x20 || (ch >= 0x7f && ch < 0xa0)
+        if control || is_numeric(ch) { return .None }
+    }
+    .Some(mark)
+}
+
+priv fn keyword<T: std.Copy>(s: str, property: str, options: [(str, T)]) -> T fails { BadValue } {
+    for i in 0..options.len() {
+        if options[i].0 == s { return options[i].1 }
+    }
+    let names = ""
+    for i in 0..options.len() {
+        if i > 0 { names.push(", ") }
+        names.push(options[i].0)
+    }
+    fail BadValue { message: "`$property` must be one of: $names" }
+}
+
+priv fn parse_weight(s: str) -> u16 fails { BadValue } {
+    match s {
+        "normal" => 400
+        "bold" => 700
+        "100" => 100
+        "200" => 200
+        "300" => 300
+        "400" => 400
+        "500" => 500
+        "600" => 600
+        "700" => 700
+        "800" => 800
+        "900" => 900
+        _ => fail BadValue { message: "`$s` is not a font weight; use 100 to 900 in hundreds" }
+    }
+}
+
+priv fn parse_border(s: str) -> Option<BorderDecl> fails { BadValue } {
+    if s == "none" { return .None }
+    let parts = std.text.words_views(s)
+    if parts.len() != 3 || parts[1] != "solid" {
+        fail BadValue { message: "`$s` is not a border; write `none` or `<length> solid <colour>`" }
+    }
+    let width = parse_positive(parts[0], false)?
+    .Some(BorderDecl { width, color: parse_color(parts[2])? })
+}
+
+priv fn side_of(suffix: str) -> Option<Side> {
+    match suffix {
+        "top" => .Some(.Top)
+        "bottom" => .Some(.Bottom)
+        "inline-start" => .Some(.Start)
+        "inline-end" => .Some(.End)
+        _ => .None
+    }
+}
+
+priv fn margin_value(s: str, side: Side) -> Option<Length> fails { BadValue } {
+    if s != "auto" { return .Some(parse_length(s, false)?) }
+    if side is .Top | .Bottom { fail BadValue { message: "only start and end margins may be `auto`" } }
+    .None
+}
+
+/// A shorthand has one value for all sides, or two: for top and bottom, then
+/// for start and end. Gives the place of the one for start and end.
+priv fn second_of_pair(parts: u64, property: str) -> u64 fails { BadValue } {
+    if parts == 0 || parts > 2 {
+        fail BadValue { message: "`$property` takes one or two values: all sides, or top and bottom then start and end" }
+    }
+    parts - 1
+}
+
+/// A whole number of up to `max`. A plus sign may stand before it.
+priv fn whole_number(s: str, max: u64) -> Option<u64> {
+    let bytes: [u8] = s
+    let from: u64 = if s.starts_with("+") { 1 } else { 0 }
+    if from == bytes.len() { return .None }
+    let value: u64 = 0
+    for i in from..bytes.len() {
+        if !std.text.is_ascii_digit(bytes[i]) { return .None }
+        value = value * 10 + (bytes[i] - '0').to_u64()
+        if value > max { return .None }
+    }
+    .Some(value)
+}
+
+priv fn parse_features(s: str) -> Vec<pmd.Feature> fails { BadValue } {
+    let out: Vec<pmd.Feature> = []
+    if s == "normal" { return out }
+    for item in comma_parts(s) {
+        let parts = std.text.words_views(item)
+        let tag: view str = if parts.is_empty() { "" } else { quoted(parts[0]) ?? "" }
+        if tag.len() != 4 || !tag.is_ascii() {
+            fail BadValue { message: "`${trimmed(item)}` is not a feature; write a four-letter tag in quotes" }
+        }
+        let value: u32 = 1
+        if parts.len() > 1 && parts[1] == "off" {
+            value = 0
+        } else if parts.len() > 1 && parts[1] != "on" {
+            let written = whole_number(parts[1], std.u32.MAX.to_u64())
+            value = (written ?? fail BadValue { message: "`${parts[1]}` is not a feature value" }).to_u32()
+        }
+        if parts.len() > 2 { fail BadValue { message: "`${trimmed(item)}` has too many parts" } }
+        let bytes: [u8] = tag
+        out.push(pmd.Feature { tag: [bytes[0], bytes[1], bytes[2], bytes[3]], value })
+    }
+    out
+}
+
+priv fn parse_family(value: str) -> Vec<str> fails { BadValue } {
+    let names: Vec<str> = []
+    for part in comma_parts(value) {
+        let name = quoted(trimmed(part)) ?? fail BadValue { message: "`font-family` is a list of quoted names" }
+        names.push(name.to_owned())
+    }
+    names
+}
+
+priv fn parse_count(value: str, property: str) -> u32 fails { BadValue } {
+    let count = whole_number(value, std.u32.MAX.to_u64()) ?? 0
+    if count == 0 { fail BadValue { message: "`$property` must be a whole number of at least 1" } }
+    count.to_u32()
+}
+
+priv fn parse_mark(value: str, property: str) -> str fails { BadValue } {
+    let mark = number_mark(value) ?? fail BadValue { message: "`$property` is a quoted mark with no digit in it" }
+    mark.to_owned()
+}
+
+priv const FONT_STYLES: [(str, bool); 2] = [("normal", false), ("italic", true)]
+
+priv const BREAKS: [(str, Break); 4] = [
+    ("auto", .Auto), ("page", .Page), ("column", .Column), ("avoid", .Avoid),
+]
+
+/// Validates one declaration and adds it to `decls`. Shorthands expand to several.
+priv fn parse_declaration(mut decls: Vec<Decl>, property: str, value: str) fails { BadValue } {
+    let decl: Decl = match property {
+        "font-family" => .FontFamily(parse_family(value)?)
+        "font-size" => .FontSize(parse_positive(value, true)?)
+        "font-weight" => .FontWeight(parse_weight(value)?)
+        "font-style" => .Italic(keyword(value, property, FONT_STYLES)?)
+        "font-feature-settings" => .Features(parse_features(value)?)
+        "line-height" => parse_line_height(value)?
+        "color" => .Color(parse_color(value)?)
+        "direction" => .Direction(keyword<Direction>(value, property, [("ltr", .Ltr), ("rtl", .Rtl)])?)
+        "text-align" => .TextAlign(keyword<TextAlign>(value, property, [
+            ("start", .Start), ("end", .End), ("center", .Center), ("justify", .Justify),
+        ])?)
+        "text-indent" => .TextIndent(parse_length(value, false)?)
+        // `none`, or one of the two lines, or both in either order.
+        "text-decoration" => match joined_words(value) {
+            "none" => .Decoration { under: false, through: false }
+            "underline" => .Decoration { under: true, through: false }
+            "line-through" => .Decoration { under: false, through: true }
+            "underline line-through" | "line-through underline" => .Decoration { under: true, through: true }
+            _ => fail BadValue {
+                message: "`text-decoration` must be `none`, or `underline`, `line-through` or the two"
+            }
+        }
+        "orphans" => .Orphans(parse_count(value, property)?)
+        "widows" => .Widows(parse_count(value, property)?)
+        "list-style-type" => .ListStyle(keyword<ListStyle>(value, property, [
+            ("disc", .Disc), ("decimal", .Decimal), ("none", .None),
+        ])?)
+        "number-decimal" => .NumberDecimal(parse_mark(value, property)?)
+        "number-minus" => .NumberMinus(parse_mark(value, property)?)
+        "number-group" => .NumberGroup(if value == "none" { "" } else { parse_mark(value, property)? })
+        "background-color" => .Background(if value == "transparent" { .None } else { .Some(parse_color(value)?) })
+        "width" => .Width(if value == "auto" { .None } else { .Some(parse_positive(value, true)?) })
+        "height" => .Height(if value == "auto" { .None } else { .Some(parse_positive(value, false)?) })
+        "page-label" => .PageLabel(parse_page_label(value)?)
+        "column-count" => .ColumnCount(parse_count(value, property)?)
+        "column-gap" => .ColumnGap(if value == "normal" { .None } else { .Some(parse_positive(value, false)?) })
+        "column-fill" => .ColumnBalance(keyword(value, property, [("balance", true), ("auto", false)])?)
+        "column-span" => .ColumnSpanAll(keyword(value, property, [("none", false), ("all", true)])?)
+        "break-before" => .BreakBefore(keyword(value, property, BREAKS)?)
+        "break-after" => .BreakAfter(keyword(value, property, BREAKS)?)
+        "break-inside" => .BreakInsideAvoid(keyword(value, property, [("auto", false), ("avoid", true)])?)
+        "margin" => {
+            let parts = std.text.words_views(value)
+            let second = second_of_pair(parts.len(), property)?
+            decls.push(.Margin { side: .Top, length: margin_value(parts[0], .Top)? })
+            decls.push(.Margin { side: .Bottom, length: margin_value(parts[0], .Bottom)? })
+            decls.push(.Margin { side: .Start, length: margin_value(parts[second], .Start)? })
+            decls.push(.Margin { side: .End, length: margin_value(parts[second], .End)? })
+            return
+        }
+        "padding" => {
+            let parts = std.text.words_views(value)
+            let second = second_of_pair(parts.len(), property)?
+            let vertical = parse_positive(parts[0], false)?
+            let horizontal = parse_positive(parts[second], false)?
+            decls.push(.Padding { side: .Top, length: vertical })
+            decls.push(.Padding { side: .Bottom, length: vertical })
+            decls.push(.Padding { side: .Start, length: horizontal })
+            decls.push(.Padding { side: .End, length: horizontal })
+            return
+        }
+        "border" => {
+            let border = parse_border(value)?
+            for side in ALL_SIDES { decls.push(.Border { side, border }) }
+            return
+        }
+        _ => parse_side(property, value)?
+    }
+    decls.push(decl)
+}
+
+/// A `line-height`: a number, or a length.
+priv fn parse_line_height(value: str) -> Decl fails { BadValue } {
+    if parse_number(value) is .Some(number) && number.rest.is_empty() && number.scaled >= 0 {
+        return .LineHeightNumber(number.scaled)
+    }
+    .LineHeightLength(parse_positive(value, false)?)
+}
+
+/// The property of one side, such as `margin-top` or `border-inline-end`.
+priv fn parse_side(property: str, value: str) -> Decl fails { BadValue } {
+    if (try property.find("-")).ok() is .Some(dash) && side_of(property[dash + 1..]) is .Some(side) {
+        match property[..dash] {
+            "margin" => return .Margin { side, length: margin_value(value, side)? }
+            "padding" => return .Padding { side, length: parse_positive(value, false)? }
+            "border" => return .Border { side, border: parse_border(value)? }
+            _ => {}
+        }
+    }
+    fail BadValue { message: "unknown property `$property`" }
+}
+
+priv fn parse_counter_style(name: str, property: str) -> CounterStyle fails { BadValue } {
+    keyword<CounterStyle>(name, property, [
+        ("decimal", .Decimal), ("lower-roman", .LowerRoman), ("upper-roman", .UpperRoman),
+    ])?
+}
+
+/// `page-label`: a counter style, then the number the first page takes.
+priv fn parse_page_label(value: str) -> PageLabel fails { BadValue } {
+    let words = std.text.words_views(value)
+    let style = parse_counter_style(words[0], "page-label")?
+    let start: u64 = 1
+    if words.len() > 1 {
+        start = if words[1].starts_with("+") { 0 } else { whole_number(words[1], 999_999) ?? 0 }
+        if start == 0 { fail BadValue { message: "`${words[1]}` is not a page number from 1 to 999999" } }
+    }
+    if words.len() > 2 { fail BadValue { message: "`page-label` takes a style and at most one number" } }
+    PageLabel { style, start }
+}
+
+/// The parts of a margin box's `content`.
+priv fn parse_content(value: str) -> Vec<ContentPart> fails { BadValue } {
+    let parts: Vec<ContentPart> = []
+    if value == "none" { return parts }
+    let at: u64 = 0
+    while at < value.len() {
+        if value.matches_at(at, "\"") {
+            let end = value.find_from("\"", at + 1)
+                ?? fail BadValue { message: "a string in `content` is never closed" }
+            let text: view str = value[at + 1..end]
+            if text.contains("\\") || text.contains("\n") {
+                fail BadValue { message: "a string in `content` may not hold a backslash or a line end" }
+            }
+            parts.push(.Text(text.to_owned()))
+            at = end + 1
+        } else if value.matches_at(at, "counter(") {
+            let end = value.find_from(")", at) ?? fail BadValue { message: "`counter(` is never closed" }
+            parts.push(parse_counter(value[at + 8..end])?)
+            at = end + 1
+        } else if value.matches_at(at, "meta(") {
+            let end = value.find_from(")", at) ?? fail BadValue { message: "`meta(` is never closed" }
+            let key = trimmed(value[at + 5..end])
+            if key.is_empty() || key.contains(":") || holds_whitespace(key) {
+                fail BadValue { message: "`$key` is not a meta key" }
+            }
+            parts.push(.Meta(key.to_owned()))
+            at = end + 1
+        } else {
+            let rest: view str = value[at..]
+            let message = "`content` is `none`, or strings, `counter(...)` and `meta(...)`, not `$rest`"
+            fail BadValue { message }
+        }
+        if at < value.len() && !std.text.is_ascii_space(value.byte(at)) {
+            fail BadValue { message: "the parts of `content` are separated by spaces" }
+        }
+        at = whitespace_end(value, at)
+    }
+    parts
+}
+
+/// What `counter(...)` stands for: the counter, and the style if one is named.
+priv fn parse_counter(arguments: str) -> ContentPart fails { BadValue } {
+    let comma = arguments.find(",") ?? arguments.len()
+    let style: Option<CounterStyle> = .None
+    if comma < arguments.len() {
+        style = .Some(parse_counter_style(trimmed(arguments[comma + 1..]), "counter")?)
+    }
+    let name = trimmed(arguments[..comma])
+    match name {
+        "page" => .Page(style)
+        "pages" => .Pages(style)
+        _ => fail BadValue { message: "unknown counter `$name`: use `page` or `pages`" }
+    }
+}
+
+priv fn holds_whitespace(s: str) -> bool {
+    for ch in std.text.chars(s) {
+        if std.text.is_whitespace(ch) { return true }
+    }
+    false
+}
+
+/// The margin boxes of an `@page` rule, such as
+/// `@bottom-center { content: counter(page); }`.
+priv fn parse_margin_boxes(
+    mut into: Vec<Option<MarginBox>>, boxes: [Nested], src: str, mut count: LineCount,
+) fails { BadStyle } {
+    for nested in boxes {
+        let line = count.line_at(src, nested.at)
+        let index = margin_named(nested.name)
+            ?? fail BadStyle { at: nested.at, message: "unknown margin box `@${nested.name}`" }
+        into[index] = .Some(parse_margin_box(nested, line)?)
+    }
+}
+
+priv fn parse_margin_box(nested: Nested, line: u64) -> MarginBox fails { BadStyle } {
+    let margin_box = MarginBox { line, content: [], decls: [] }
+    let has_content = false
+    for decl in nested.decls {
+        set_margin_box(mut margin_box, decl.property, decl.value) catch {
+            e => fail BadStyle { at: decl.at, message: e.message }
+        }
+        if decl.property == "content" { has_content = true }
+    }
+    if !has_content { fail BadStyle { at: nested.at, message: "`@${nested.name}` needs `content`" } }
+    margin_box
+}
+
+priv fn set_margin_box(mut margin_box: MarginBox, property: str, value: str) fails { BadValue } {
+    match property {
+        "content" => { margin_box.content = parse_content(value)? }
+        "font-family" | "font-size" | "font-weight" | "font-style" | "font-feature-settings" | "line-height" | "color"
+        | "text-decoration" => parse_declaration(mut margin_box.decls, property, value)?
+        _ => fail BadValue { message: "`$property` may not be set on a margin box" }
+    }
+}
+
+priv fn parse_font_face(decls: [Written], line: u64, at: u64) -> FontFace fails { BadStyle } {
+    let face = FontFace { line, family: "", asset: "", weight: 400, italic: false }
+    for decl in decls {
+        set_font_face(mut face, decl.property, decl.value) catch {
+            e => fail BadStyle { at: decl.at, message: e.message }
+        }
+    }
+    if face.family.is_empty() || face.asset.is_empty() {
+        fail BadStyle { at, message: "`@font-face` needs `font-family` and `src`" }
+    }
+    face
+}
+
+priv fn set_font_face(mut face: FontFace, property: str, value: str) fails { BadValue } {
+    match property {
+        "font-family" => {
+            let family = quoted(value) ?? fail BadValue { message: "`font-family` is one quoted name" }
+            face.family = family.to_owned()
+        }
+        "src" => {
+            let start: view str = "url(asset:"
+            if !value.starts_with(start) || !value.ends_with(")") || value.len() < start.len() + 2 {
+                fail BadValue { message: "`src` must be `url(asset:<id>)`" }
+            }
+            face.asset = value[start.len()..value.len() - 1].clone()
+        }
+        "font-weight" => { face.weight = parse_weight(value)? }
+        "font-style" => { face.italic = keyword(value, property, FONT_STYLES)? }
+        _ => fail BadValue { message: "unknown property `$property` in `@font-face`" }
+    }
+}
+
+priv fn parse_page(mut page: Page, decls: [Written]) fails { BadStyle } {
+    for decl in decls {
+        set_page(mut page, decl.property, decl.value) catch {
+            e => fail BadStyle { at: decl.at, message: e.message }
+        }
+    }
+}
+
+/// A length of a page, in units.
+priv fn page_length(s: str) -> i64 fails { BadValue } {
+    let length = parse_positive(s, false)?
+    if length.unit is .Em { fail BadValue { message: "page lengths may not use `em`" } }
+    resolve_length(length, 0, 0)
+}
+
+priv fn set_page(mut page: Page, property: str, value: str) fails { BadValue } {
+    let parts = std.text.words_views(value)
+    match property {
+        "size" => {
+            let landscape = parts.len() > 1 && parts[parts.len() - 1] == "landscape"
+            if landscape { parts.truncate(parts.len() - 1) }
+            if parts.len() == 1 {
+                parts = match parts[0] {
+                    "A4" => ["210mm", "297mm"]
+                    "A5" => ["148mm", "210mm"]
+                    "letter" => ["8.5in", "11in"]
+                    "legal" => ["8.5in", "14in"]
+                    _ => []
+                }
+            }
+            if parts.len() != 2 {
+                fail BadValue { message: "`size` is `A4`, `A5`, `letter`, `legal` or two lengths" }
+            }
+            let across = page_length(parts[0])?
+            let down = page_length(parts[1])?
+            page.width = if landscape { down } else { across }
+            page.height = if landscape { across } else { down }
+        }
+        "margin" => {
+            let v = [page_length(part)? for part in parts]
+            if v.is_empty() || v.len() > 4 { fail BadValue { message: "`margin` takes one to four lengths" } }
+            // CSS order: top, right, bottom, left. What is not written is as
+            // the side across from it, and one length is for all four.
+            let count = v.len()
+            page.margin_top = v[0]
+            page.margin_right = v[if count > 1 { 1 } else { 0 }]
+            page.margin_bottom = v[if count > 2 { 2 } else { 0 }]
+            page.margin_left = v[if count > 3 { 3 } else if count > 1 { 1 } else { 0 }]
+        }
+        _ => fail BadValue { message: "unknown property `$property` in `@page`" }
+    }
+}
