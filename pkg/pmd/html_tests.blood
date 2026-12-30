@@ -1,0 +1,109 @@
+namespace pmd
+
+/// The length of the HTML that `s` starts with.
+priv fn html_len(s: str) -> Option<u64> {
+    let missing = HtmlMissing {}
+    inline_html(s, 0, mut missing)
+}
+
+test "a tag is found whole" {
+    for tag in [
+        "<a>",
+        "<b2/>",
+        "<a  />",
+        "<b2\ndata=\"foo\" >",
+        "<a foo=\"bar\" bam = 'baz <em>\"</em>'\n_boolean zoop:33=zoop:33 />",
+        "<responsive-image src=\"foo.jpg\" />",
+        "</a>",
+        "</foo >",
+        "<a href=\"\\*\">",
+    ] {
+        assert html_len(tag) == .Some(tag.len())
+        assert html_len("$tag and more") == .Some(tag.len())
+    }
+    for text in [
+        "<33>",
+        "<__>",
+        "<a h*#ref=\"hi\">",
+        "<a href=\"hi'>",
+        "<a href=hi'>",
+        "< a>",
+        "<foo bar=baz\nbim!bop />",
+        "<a href='bar'title=title>",
+        "</a href=\"foo\">",
+        "<a href=\"",
+        "<a\n\nb>",
+        "<",
+        "</>",
+    ] {
+        assert html_len(text) == .None
+    }
+}
+
+test "a comment and its kind end where their last characters are" {
+    assert html_len("<!-- a -- b -->c") == .Some(15)
+    assert html_len("<!-->a -->") == .Some(5)
+    assert html_len("<!--->a -->") == .Some(6)
+    assert html_len("<!---->") == .Some(7)
+    assert html_len("<?php echo $$a; ?>b ?>") == .Some(17)
+    assert html_len("<!ELEMENT br EMPTY>b>") == .Some(19)
+    assert html_len("<![CDATA[>&<]]>]]>") == .Some(15)
+    for text in ["<!-- a", "<? a >", "<!a", "<![CDATA[ a ]>", "<!1>", "<!>"] {
+        assert html_len(text) == .None
+    }
+}
+
+test "an end that is not there is looked for once" {
+    let text = "<!-- <!-- <? <? <!a <!a <![CDATA[ <![CDATA["
+    let missing = HtmlMissing {}
+    for (at, c) in std.text.char_indices(text) {
+        if c == '<' { assert inline_html(text, at, mut missing) == .None }
+    }
+    assert missing.comment && missing.instruction && missing.declaration && missing.cdata
+    // The two comments that need no end are found all the same.
+    assert inline_html("<!-- <!-->", 5, mut missing) == .Some(5)
+}
+
+test "a line starts a block of HTML as its tag says" {
+    assert html_block_start("<pre>") == .Some(.Verbatim)
+    assert html_block_start("<SCRIPT type=\"a\">") == .Some(.Verbatim)
+    assert html_block_start("<style") == .Some(.Verbatim)
+    assert html_block_start("<textarea\tx") == .Some(.Verbatim)
+    assert html_block_start("<!-- a") == .Some(.Comment)
+    assert html_block_start("<?php") == .Some(.Instruction)
+    assert html_block_start("<!DOCTYPE html>") == .Some(.Declaration)
+    assert html_block_start("<![CDATA[") == .Some(.Cdata)
+    for line in ["<div", "</DIV>", "<table><tr>", "<hr/>", "<h1 class=x>text"] {
+        assert html_block_start(line) == .Some(.Blank(false))
+    }
+    for line in ["<a href=\"foo\">", "</ins>  ", "<del />\t", "</pre>"] {
+        assert html_block_start(line) == .Some(.Blank(true))
+    }
+    for line in [
+        "<a> text",
+        "<del>text</del>",
+        "<pre/>",
+        "<prex>x",
+        "<divx",
+        "<",
+        "< div>",
+        "text <div>",
+        "<a href=\"foo",
+        "<http://a.b>",
+    ] {
+        assert html_block_start(line) == .None
+    }
+}
+
+test "a block of HTML ends with the line that holds its end" {
+    assert html_block_ends(.Verbatim, "a </PRE> b")
+    assert html_block_ends(.Verbatim, "</pre </style>")
+    assert !html_block_ends(.Verbatim, "</pre </div>")
+    assert html_block_ends(.Comment, "<!-->")
+    assert !html_block_ends(.Comment, "<!-- a")
+    assert html_block_ends(.Instruction, "a ?> b")
+    assert html_block_ends(.Declaration, "a>")
+    assert html_block_ends(.Cdata, "]]>")
+    assert !html_block_ends(.Cdata, "]] >")
+    assert !html_block_ends(.Blank(false), "</div>")
+}

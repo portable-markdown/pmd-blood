@@ -1,0 +1,203 @@
+/// Raw HTML, found where CommonMark 0.31.2 finds it (its sections 4.6 and
+/// 6.6). Nothing here reads what a tag means: this file says where HTML
+/// starts and where it ends, so that the blocks and the text around it are
+/// the ones a Markdown reader sees. A valid file holds none: see
+/// [[pmd.check]].
+namespace pmd
+
+/// The tags that start an HTML block which ends with its closing tag.
+priv const VERBATIM_TAGS: [str; 4] = ["pre", "script", "style", "textarea"]
+
+/// The tags that start an HTML block which ends at a blank line, in the
+/// order of the alphabet.
+priv const BLOCK_TAGS: [str; 62] = [
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center",
+    "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset",
+    "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu",
+    "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section",
+    "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+]
+
+/// How an HTML block ends, which is what CommonMark numbers from 1 to 7.
+@derive(Copy, Eq, Show)
+priv enum HtmlEnds {
+    /// With a line that holds the closing tag of `pre`, `script`, `style` or
+    /// `textarea`.
+    Verbatim
+    /// With a line that holds `-->`.
+    Comment
+    /// With a line that holds `?>`.
+    Instruction
+    /// With a line that holds `>`.
+    Declaration
+    /// With a line that holds `]]>`.
+    Cdata
+    /// Before a blank line. `true` if a paragraph does not end for it: the
+    /// block starts with a tag that is not one of a known list.
+    Blank(bool)
+}
+
+/// What kind of HTML block starts with `t`, a line without what indents it.
+priv fn html_block_start(t: str) -> Option<HtmlEnds> {
+    let b: [u8] = t
+    if !has_byte(b, 0, '<') { return .None }
+    if t.starts_with("<!--") { return .Some(.Comment) }
+    if t.starts_with("<?") { return .Some(.Instruction) }
+    if t.starts_with("<![CDATA[") { return .Some(.Cdata) }
+    if has_byte(b, 1, '!') && b.len() > 2 && std.text.is_ascii_alpha(b[2]) { return .Some(.Declaration) }
+    let closing = has_byte(b, 1, '/')
+    let from: u64 = if closing { 2 } else { 1 }
+    let to = t.skip_bytes(from, { c => std.text.is_ascii_alnum(c) })
+    let ended = to == b.len() || is_blank_byte(b[to]) || b[to] == '>'
+    if !closing && ended && is_tag_of(VERBATIM_TAGS, t[from..to]) { return .Some(.Verbatim) }
+    if (ended || t.matches_at(to, "/>")) && is_tag_of(BLOCK_TAGS, t[from..to]) { return .Some(.Blank(false)) }
+    // Any other tag, whole and alone on its line. A tag that opens is not one
+    // of the four above, with whatever follows its name.
+    let end = if closing { closing_tag(t)? } else { open_tag(t)? }
+    let alone = skip_blanks(t, end) == b.len()
+    let verbatim = !closing && is_tag_of(VERBATIM_TAGS, t[from..tag_name_end(t, from)])
+    if alone && !verbatim { .Some(.Blank(true)) } else { .None }
+}
+
+/// Whether `line` is the last of an HTML block that does not end at a blank
+/// line.
+priv fn html_block_ends(ends: HtmlEnds, line: str) -> bool {
+    match ends {
+        .Verbatim => {
+            let b: [u8] = line
+            let at: u64 = 0
+            while line.find_sub_in(at, b.len(), "</") is .Some(found) {
+                let from = found + 2
+                at = line.skip_bytes(from, { c => std.text.is_ascii_alpha(c) })
+                if has_byte(b, at, '>') && is_tag_of(VERBATIM_TAGS, line[from..at]) { return true }
+            }
+            false
+        }
+        .Comment => line.contains("-->")
+        .Instruction => line.contains("?>")
+        .Declaration => line.contains(">")
+        .Cdata => line.contains("]]>")
+        .Blank(_) => false
+    }
+}
+
+/// What has been looked for in a text and is not there, so that it is looked
+/// for once: the end of a comment, of a processing instruction, of a
+/// declaration and of a CDATA section.
+@derive(Copy)
+priv struct HtmlMissing {
+    comment: bool = false
+    instruction: bool = false
+    declaration: bool = false
+    cdata: bool = false
+}
+
+/// The length of the HTML that `src` has at `pos`, where a `<` is: a tag that
+/// opens or closes, a comment, a processing instruction, a declaration or a
+/// CDATA section.
+priv fn inline_html(src: str, pos: u64, mut missing: HtmlMissing) -> Option<u64> {
+    let s: view str = src[pos..]
+    let b: [u8] = s
+    if s.starts_with("<!--") {
+        if s.matches_at(4, ">") { return .Some(5) }
+        if s.matches_at(4, "->") { return .Some(6) }
+        return html_until(s, 4, "-->", mut missing.comment)
+    }
+    if s.starts_with("<?") { return html_until(s, 2, "?>", mut missing.instruction) }
+    if s.starts_with("<![CDATA[") { return html_until(s, 9, "]]>", mut missing.cdata) }
+    if s.starts_with("<!") {
+        if b.len() < 3 || !std.text.is_ascii_alpha(b[2]) { return .None }
+        return html_until(s, 2, ">", mut missing.declaration)
+    }
+    if s.starts_with("</") { closing_tag(s) } else { open_tag(s) }
+}
+
+/// The length of `s` up to and with the first `end` after `from`, if it has
+/// one. If it has none, `missing` says so from then on.
+priv fn html_until(s: str, from: u64, end: str, mut missing: bool) -> Option<u64> {
+    if missing { return .None }
+    let found = s.find_sub_in(from, s.len(), end)
+    missing = found.is_none()
+    .Some(found? + end.len())
+}
+
+/// Whether `name` is one of these tags, in letters of any case.
+priv fn is_tag_of(tags: [str], name: str) -> bool {
+    for tag in tags {
+        if tag.eq_ignore_ascii_case(name) { return true }
+    }
+    false
+}
+
+/// Where the tag name that starts at `at` ends: a letter, then letters,
+/// digits and hyphens. With no name there, it ends where it starts.
+priv fn tag_name_end(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    if at >= b.len() || !std.text.is_ascii_alpha(b[at]) { return at }
+    s.skip_bytes(at, { c => std.text.is_ascii_alnum(c) || c == '-' })
+}
+
+/// The length of the closing tag that `s` starts with: `</`, a name, white
+/// space if any, and `>`.
+priv fn closing_tag(s: str) -> Option<u64> {
+    let name = tag_name_end(s, 2)
+    let end = skip_gap(s, name)
+    if name > 2 && has_byte(s, end, '>') { .Some(end + 1) } else { .None }
+}
+
+/// The length of the open tag that `s` starts with: `<`, a name, attributes
+/// with white space before each, white space if any, a `/` if any, and `>`.
+priv fn open_tag(s: str) -> Option<u64> {
+    let b: [u8] = s
+    let at = tag_name_end(s, 1)
+    if at == 1 { return .None }
+    loop {
+        let start = skip_gap(s, at)
+        if start == at || start == b.len() || !(std.text.is_ascii_alpha(b[start]) || b[start] == '_' || b[start] == ':') {
+            at = start
+            break
+        }
+        at = s.skip_bytes(start, { c => std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == ':' || c == '-' })
+        // A value, after an equals sign: between quotes of one kind, or with
+        // no white space and none of a few characters.
+        let equals = skip_gap(s, at)
+        if !has_byte(b, equals, '=') { continue }
+        let value = skip_gap(s, equals + 1)
+        if value == b.len() { return .None }
+        if b[value] == '"' || b[value] == '\'' {
+            let close = s.find_byte_in(value + 1, b.len(), b[value])
+            if close == b.len() { return .None }
+            at = close + 1
+        } else {
+            at = s.skip_bytes(value, { c => !is_unquoted_end(c) })
+            if at == value { return .None }
+        }
+    }
+    if has_byte(b, at, '/') { at += 1 }
+    if has_byte(b, at, '>') { .Some(at + 1) } else { .None }
+}
+
+/// Whether the value of an attribute that is written with no quotes ends
+/// before `b`.
+priv fn is_unquoted_end(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | '\n' | '"' | '\'' | '=' | '<' | '>' | '`' => true
+        _ => false
+    }
+}
+
+/// Whether `b` has the byte `c` at `at`, which can be past its end.
+priv fn has_byte(b: [u8], at: u64, c: u8) -> bool { at < b.len() && b[at] == c }
+
+/// Whether `b` is a space or a tab.
+priv fn is_blank_byte(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Where the spaces and the tabs that start at `at` end.
+priv fn skip_blanks(s: str, at: u64) -> u64 { s.skip_bytes(at, { c => is_blank_byte(c) }) }
+
+/// Where the spaces, the tabs and the one line end that start at `at` end.
+priv fn skip_gap(s: str, at: u64) -> u64 {
+    let end = skip_blanks(s, at)
+    if has_byte(s, end, '\n') { skip_blanks(s, end + 1) } else { end }
+}
