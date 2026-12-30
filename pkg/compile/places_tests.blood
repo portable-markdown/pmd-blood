@@ -1,0 +1,154 @@
+namespace pmd.compile
+
+test "a path is what its percent signs stand for" {
+    for (path, expected) in [
+        ("", ""), ("a b", "a b"), ("a%20b", "a b"), ("%C3%BC", "ü"), ("%c3%bc%2F", "ü/"), ("a%", "a%"), ("a%2", "a%2"),
+        ("%zz%41", "%zzA"), ("%%41", "%A"), ("%4é", "%4é"), ("é%2é", "é%2é"), ("%+41", "\u{4}1"), ("%-1", "%-1"),
+        // Bytes that are no text leave the path as it is.
+        ("%ff", "%ff"), ("%41%C3", "%41%C3"),
+    ] {
+        assert decoded_path(path) == expected
+    }
+}
+
+test "an id holds what a name has of ascii" {
+    for (name, expected) in [
+        ("install", "install"), ("a b", "a-b"), ("--a.--b", "a-b"), ("a_b 1!", "a_b-1"), ("über uns", "ber-uns"), ("中文", ""),
+        ("Größe", "Gr-e"), ("", ""),
+    ] {
+        assert ascii_name(name) == expected
+    }
+    let taken: Set<str> = ["b-2"]
+    let counts: Map<str, u64> = []
+    let ids: Vec<str> = [unique_id(stem, mut taken, mut counts) for stem in ["a", "a", "b", "a", "b", "b", "a-2"]]
+    assert ids == ["a", "a-2", "b", "a-3", "b-3", "b-4", "a-2-2"]
+}
+
+test "a heading has the name that github gives it" {
+    let gathered = Gathered {}
+    for (text, expected) in [
+        ("Hello, World!", "hello-world"), ("Hello World", "hello-world-1"), ("hello-world", "hello-world-2"),
+        ("  A  b\t_c_ - 1.2 ", "a--b_c_---12"), ("Größe & Maß", "größe--maß"), ("ΟΔΟΣ", "οδος"), ("İ", "i"), ("🎉 Neu", "-neu"),
+        ("!", ""), ("?", "-1"), ("中文", "中文"), ("\u{a0}a\u{a0}b", "ab"),
+    ] {
+        assert heading_name(mut gathered, [.Text(text.clone())]) == expected
+    }
+    let content: Vec<pmd.Inline> = [
+        .Text("Use "), .Code("A::b"), .SoftBreak, .Strong([.Emph([.Text("It")]), .Strike([.Text("!")])]), .Html("<b>"),
+        .Image { target: "x.png", title: "", alt: "Alt" }, .Text(" "), .Link { target: "x:y", title: "", content: [.Text("Now")] },
+    ]
+    assert heading_name(mut gathered, content) == "use-ab-it-now"
+}
+
+/// A paragraph on a line.
+priv fn paragraph_at(line: u64, move content: Vec<pmd.Inline>) -> pmd.Block { pmd.Block { line, kind: .Paragraph(content) } }
+
+/// A heading with an id, or with none.
+priv fn heading_at(line: u64, id: str, move content: Vec<pmd.Inline>) -> pmd.Block {
+    let attrs = pmd.Attrs { id: if id.is_empty() { .None } else { .Some(id.clone()) } }
+    pmd.Block { line, kind: .Heading { level: 2, attrs, content } }
+}
+
+/// A block with nothing but an id, for a place with no text.
+priv fn place_at(line: u64, id: str) -> pmd.Block {
+    pmd.Block { line, kind: .Directive { name: "place", attrs: pmd.Attrs { id: .Some(id.clone()) }, children: [] } }
+}
+
+priv fn link_to(target: str) -> pmd.Inline { .Link { target: target.clone(), title: "", content: [.Text("x")] } }
+
+test "a heading has an id if a link points to it" {
+    let blocks: Vec<pmd.Block> = [
+        paragraph_at(1, [link_to("#b"), link_to("#A-B"), link_to("#gr%C3%B6%C3%9Fe"), link_to("#own"), link_to("#none"), link_to("b")]),
+        heading_at(2, "", [.Text("A b")]), heading_at(3, "", [.Text("B")]), heading_at(4, "", [.Text("B")]),
+        heading_at(5, "", [.Text("Größe")]), heading_at(6, "own", [.Text("C")]), heading_at(7, "", [.Text("D")]),
+    ]
+    let first = blocks[0].clone()
+    let notes: Vec<Note> = []
+    let ids = settle_places(mut blocks, mut notes)
+    assert notes.is_empty()
+    assert blocks == [
+        first, heading_at(2, "A-B", [.Text("A b")]), heading_at(3, "b", [.Text("B")]), heading_at(4, "", [.Text("B")]),
+        heading_at(5, "gr-e", [.Text("Größe")]), heading_at(6, "own", [.Text("C")]), heading_at(7, "", [.Text("D")]),
+    ]
+    assert ids.len() == 4
+    for (target, id) in [("#A-B", "A-B"), ("#b", "b"), ("#gr%C3%B6%C3%9Fe", "gr-e"), ("#own", "own")] {
+        assert (ids.get_cloned(target) ?? "") == id
+    }
+}
+
+test "a name in html is at the start of its text or of the heading under it" {
+    let blocks: Vec<pmd.Block> = [
+        paragraph_at(1, [named_place("top", 1)]),
+        heading_at(2, "", [named_place("a", 2), .Text(" Title "), .Emph([named_place("b", 2), .Text("c")])]),
+        paragraph_at(3, [.Text("text "), .Strong([named_place("c", 3)]), .Text(" more")]),
+        paragraph_at(4, [named_place("d", 4), .SoftBreak, .Text(" \tlast")]),
+        paragraph_at(6, [named_place("e", 6)]),
+        pmd.Block { line: 7, kind: .Quote([paragraph_at(7, [link_to("#e"), link_to("#top"), link_to("#c"), link_to("#d")])]) },
+        paragraph_at(9, [named_place("f g", 9), named_place("d", 9)]),
+    ]
+    let notes: Vec<Note> = []
+    let ids = settle_places(mut blocks, mut notes)
+    assert ids.len() == 4
+    assert blocks == [
+        heading_at(2, "top", [.Text("Title "), .Emph([.Text("c")])]),
+        paragraph_at(3, [place_mark("c"), .Text("text "), .Strong([]), .Text(" more")]),
+        paragraph_at(4, [place_mark("d"), .Text("last")]),
+        place_at(7, "e"),
+        pmd.Block { line: 7, kind: .Quote([paragraph_at(7, [link_to("#e"), link_to("#top"), link_to("#c"), link_to("#d")])]) },
+    ]
+    let left: Vec<str> = ["${note.line} ${note.text}" for note in notes]
+    assert left == [
+        "2 the name `a`, which no link points to, is left out", "2 the name `b`, which no link points to, is left out",
+        "9 the name `f g`, which no link points to, is left out", "9 the name `d`, which no link points to, is left out",
+    ]
+}
+
+test "a name in a list, a table or a directive is a place too" {
+    let item: Vec<pmd.Block> = [paragraph_at(2, [named_place("i", 2), .Text("item")])]
+    let cell = pmd.Cell { content: [named_place("Zelle 1", 5), .Text("cell")], plain: false, join: .None }
+    let row = pmd.TableRow { line: 5, attrs: pmd.Attrs {}, cells: [cell], written: .None, bare: false }
+    let note = pmd.Attrs { id: .Some("fn-1") }
+    let blocks: Vec<pmd.Block> = [
+        pmd.Block { line: 1, kind: .List { start: .None, items: [[paragraph_at(1, [link_to("#I"), link_to("#zelle%201")])], item], ticked: [] } },
+        pmd.Block { line: 5, kind: .Table { align: [.None], head: [row.clone()], rows: [row], bare: false } },
+        pmd.Block { line: 9, kind: .Directive { name: "footnote", attrs: note, children: [paragraph_at(9, [link_to("#fn-1")])] } },
+    ]
+    let notes: Vec<Note> = []
+    let ids = settle_places(mut blocks, mut notes)
+    for (target, id) in [("#I", "I"), ("#zelle%201", "Zelle-1"), ("#fn-1", "fn-1")] { assert (ids.get_cloned(target) ?? "") == id }
+    let .List { items, .. } = blocks[0].kind else { assert false; return }
+    assert items[1] == [paragraph_at(2, [place_mark("I"), .Text("item")])]
+    let .Table { head, rows, .. } = blocks[1].kind else { assert false; return }
+    assert head[0].cells[0].content == [place_mark("Zelle-1"), .Text("cell")]
+    // Of two places with one name, a link points to the first.
+    assert rows[0].cells[0].content == [.Text("cell")]
+    assert notes == [Note { line: 5, text: "the name `Zelle 1`, which no link points to, is left out" }]
+}
+
+test "a link finds the name it writes before one like it" {
+    let names = PlaceNames {}
+    let written: Vec<str> = ["", "A", "a", "%62", "B", "Über", "✅-ü", "c✅", "a"]
+    for at in 0..written.len() { add_place_name(mut names, written[at], at) }
+    let cases: Vec<(str, u64, str)> = [
+        ("A", 1, "A"), ("a", 2, "a"), ("%61", 2, "a"), ("%41", 1, "A"), ("a\u{fe0f}", 1, "A"), ("%62", 3, "%62"), ("b", 4, "B"),
+        ("%C3%BCber", 5, "Über"), ("ÜBER", 5, "Über"), ("-Ü", 6, "✅-ü"), ("C", 7, "c✅"),
+    ]
+    for (called, at, name) in cases {
+        let found = find_place(names, called) ?? FoundPlace { at: 0, name: "" }
+        assert found.at == at && found.name == name
+    }
+    for called in ["", "%", "über-", "c-"] { assert find_place(names, called).is_none() }
+}
+
+test "a place keeps the id that it has" {
+    let blocks: Vec<pmd.Block> = [
+        paragraph_at(1, [link_to("#a"), link_to("#c"), link_to("#own-2")]),
+        heading_at(2, "own", [named_place("a", 2), .Text("B")]), heading_at(3, "", [named_place("own", 3), named_place("c", 3), .Text("D")]),
+        heading_at(4, "", [.Text("Own 2")]),
+    ]
+    let notes: Vec<Note> = []
+    let ids = settle_places(mut blocks, mut notes)
+    for (target, id) in [("#a", "own"), ("#c", "c"), ("#own-2", "own-2")] { assert (ids.get_cloned(target) ?? "") == id }
+    assert blocks[1..] == [heading_at(2, "own", [.Text("B")]), heading_at(3, "c", [.Text("D")]), heading_at(4, "own-2", [.Text("Own 2")])]
+    assert notes == [Note { line: 3, text: "the name `own`, which no link points to, is left out" }]
+}

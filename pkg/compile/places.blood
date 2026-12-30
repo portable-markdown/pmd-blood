@@ -1,0 +1,506 @@
+/// The places of a document that a link in it can point to.
+///
+/// Markdown has no syntax for them. A heading has the name that GitHub gives
+/// it, and HTML names any other place, as in `<a name="install"></a>`. In a
+/// PMD file a place has an id.
+namespace pmd.compile
+
+/// A place that HTML names, as the reader hands it on: a directive with no
+/// content, whose id is the name as it is written, with its line. Markdown
+/// has no inline directives, so there is no other in what was read.
+priv fn named_place(move name: str, line: u64) -> pmd.Inline {
+    .Directive {
+        name: "span"
+        attrs: pmd.Attrs { id: .Some(name), pairs: [pmd.Pair { key: "line", value: "$line" }] }
+        content: []
+    }
+}
+
+/// What a link can point to: a heading, a directive with an id, or a text
+/// that has a name in HTML.
+priv struct Place {
+    /// The id it has, or is given.
+    id: Option<str> = .None
+    /// What the first link to it calls it.
+    called: Option<Called> = .None
+    /// The name that a heading with no id has on GitHub.
+    heading: Option<str> = .None
+    /// The names that HTML gives it.
+    names: Vec<HtmlName> = []
+}
+
+/// What a link calls a place, and the name of the place that this is.
+priv struct Called { by: str, name: str }
+
+/// A name that HTML gives, and its line.
+priv struct HtmlName { name: str, line: u64 }
+
+/// Gives an id to each place that a link points to, and gives the id for
+/// each target that points to one, such as `#install`. The id is what the
+/// link calls the place, or one like it if an id cannot be that.
+///
+/// A name in a heading, or alone above one, is the heading's. Any other is
+/// put at the start of the text that it is in or above. A name that no link
+/// points to is left out, with a note.
+priv fn settle_places(mut blocks: Vec<pmd.Block>, mut notes: Vec<Note>) -> Map<str, str> {
+    let gathered = Gathered {}
+    let marked = gather_blocks(mut gathered, std.mem.take(mut blocks))
+    let places = move gathered.places
+
+    let names = PlaceNames {}
+    for at in 0..places.len() {
+        if places[at].id is .Some(id) { add_place_name(mut names, id, at) }
+    }
+    for at in 0..places.len() {
+        for named in places[at].names { add_place_name(mut names, named.name, at) }
+    }
+    for at in 0..places.len() {
+        if places[at].heading is .Some(name) { add_place_name(mut names, name, at) }
+    }
+    let targets = PlaceTargets {}
+    add_place_targets(marked, mut targets)
+    let found: Vec<(str, u64)> = []
+    let used: Set<str> = []
+    for target in move targets.list {
+        let called = target[1..].clone()
+        if find_place(names, called) is .Some(place) {
+            used.insert(place.name.clone())
+            if places[place.at].called.is_none() {
+                places[place.at].called = .Some(Called { by: called, name: place.name.clone() })
+            }
+            found.push((target, place.at))
+        }
+    }
+
+    give_ids(mut places)
+    for place in places {
+        for named in place.names {
+            // Of two places with one name, the first is what a link points to.
+            if !used.remove(named.name) {
+                let text = "the name `${named.name}`, which no link points to, is left out"
+                notes.push(Note { line: named.line, text })
+            }
+        }
+    }
+    blocks = write_ids(marked, places)
+    let ids: Map<str, str> = []
+    for (target, at) in found {
+        if places[at].id is .Some(id) { ids.insert(target.clone(), id.clone()) }
+    }
+    ids
+}
+
+/// The places of the blocks, in the order that they come in. A heading has
+/// the number of its place for an id until [[write_ids]] gives it its own,
+/// and so has the mark at the start of a text with a name.
+priv struct Gathered {
+    places: Vec<Place> = []
+    /// How many headings have had a name.
+    seen: Map<str, u64> = []
+}
+
+/// Adds a place, and gives its number.
+priv fn add_place(mut gathered: Gathered, move place: Place) -> str {
+    gathered.places.push(place)
+    "${gathered.places.len() - 1}"
+}
+
+/// The mark of a text with names, if it has any.
+priv fn names_mark(mut gathered: Gathered, move names: Vec<HtmlName>) -> Option<pmd.Inline> {
+    if names.is_empty() { return .None }
+    .Some(place_mark(add_place(mut gathered, Place { names })))
+}
+
+priv fn place_mark(move id: str) -> pmd.Inline {
+    .Directive { name: "span", attrs: pmd.Attrs { id: .Some(id) }, content: [] }
+}
+
+priv fn gather_blocks(mut gathered: Gathered, move blocks: Vec<pmd.Block>) -> Vec<pmd.Block> {
+    let out: Vec<pmd.Block> = Vec.with_capacity(blocks.len())
+    // The names that stand alone above the next block.
+    let above: Vec<HtmlName> = []
+    for block in move blocks {
+        let line = block.line
+        let kind: pmd.BlockKind = match move block.kind {
+            .Heading { level, attrs, content } => {
+                let names = std.mem.take(mut above)
+                let kept = take_names(content, mut names)
+                let heading: Option<str> = if attrs.id.is_none() { .Some(heading_name(mut gathered, kept)) } else { .None }
+                let place = Place { id: attrs.id.clone(), heading, names }
+                attrs.id = .Some(add_place(mut gathered, place))
+                pmd.BlockKind.Heading { level, attrs, content: kept }
+            }
+            .Paragraph(content) => {
+                let kept = take_names(content, mut above)
+                if kept.is_empty() && !above.is_empty() { continue }
+                .Paragraph(with_mark(names_mark(mut gathered, std.mem.take(mut above)), kept))
+            }
+            other => {
+                add_alone(names_mark(mut gathered, std.mem.take(mut above)), line, mut out)
+                gather_within(mut gathered, other)
+            }
+        }
+        out.push(pmd.Block { line, kind })
+    }
+    let line = if above.is_empty() { 0 } else { above[0].line }
+    add_alone(names_mark(mut gathered, above), line, mut out)
+    out
+}
+
+/// Inlines with their mark before them, if they have one.
+priv fn with_mark(move mark: Option<pmd.Inline>, move content: Vec<pmd.Inline>) -> Vec<pmd.Inline> {
+    if mark.is_none() { return content }
+    let out: Vec<pmd.Inline> = Vec.with_capacity(content.len() + 1)
+    match move mark {
+        .Some(first) => out.push(first)
+        .None => {}
+    }
+    out.append_move(content)
+    out
+}
+
+/// Adds the mark of a name with no text to be put in, as a block.
+priv fn add_alone(move mark: Option<pmd.Inline>, line: u64, mut out: Vec<pmd.Block>) {
+    if mark.is_some() { out.push(pmd.Block { line, kind: .Paragraph(with_mark(mark, [])) }) }
+}
+
+priv fn gather_within(mut gathered: Gathered, move kind: pmd.BlockKind) -> pmd.BlockKind {
+    match move kind {
+        .Quote(children) => .Quote(gather_blocks(mut gathered, children))
+        .Directive { name, attrs, children } => {
+            if attrs.id is .Some(id) { let _ = add_place(mut gathered, Place { id: .Some(id.clone()) }) }
+            pmd.BlockKind.Directive { name, attrs, children: gather_blocks(mut gathered, children) }
+        }
+        .List { start, items, ticked } => {
+            let out: Vec<Vec<pmd.Block>> = Vec.with_capacity(items.len())
+            for item in move items { out.push(gather_blocks(mut gathered, item)) }
+            pmd.BlockKind.List { start, items: out, ticked }
+        }
+        .Table { align, head, rows, bare } => {
+            let marked = gather_rows(mut gathered, head)
+            pmd.BlockKind.Table { align, head: marked, rows: gather_rows(mut gathered, rows), bare }
+        }
+        other => other
+    }
+}
+
+priv fn gather_rows(mut gathered: Gathered, move rows: Vec<pmd.TableRow>) -> Vec<pmd.TableRow> {
+    let out: Vec<pmd.TableRow> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let cells: Vec<pmd.Cell> = Vec.with_capacity(row.cells.len())
+        for cell in move row.cells {
+            let plain = cell.plain
+            let join = cell.join
+            let names: Vec<HtmlName> = []
+            let kept = take_names(move cell.content, mut names)
+            cells.push(pmd.Cell { content: with_mark(names_mark(mut gathered, names), kept), plain, join })
+        }
+        out.push(pmd.TableRow { cells, ..row })
+    }
+    out
+}
+
+/// The name that GitHub gives a heading: its text in lower case, with
+/// hyphens for spaces and no punctuation, and a number after a name that
+/// an earlier heading has. Neither a tag nor an image is of the text.
+priv fn heading_name(mut gathered: Gathered, inlines: [pmd.Inline]) -> str {
+    let text = std.text.Builder.new()
+    add_heading_text(inlines, mut text)
+    let whole = lower_case(text.finish())
+    let name = std.text.Builder.new()
+    for c in std.text.chars(trim_space(whole)) {
+        if c == ' ' {
+            name.push_byte('-')
+        } else if c == '-' || c == '_' || std.text.is_alphanumeric(c) {
+            let _ = name.push_scalar(c)
+        }
+    }
+    let name = name.finish()
+    let count = gathered.seen.get_cloned(name) ?? 0
+    gathered.seen.insert(name.clone(), count + 1)
+    if count == 0 { name } else { "$name-$count" }
+}
+
+priv fn add_heading_text(inlines: [pmd.Inline], mut out: std.text.Builder) {
+    for inline in inlines {
+        match inline {
+            .Text(part) | .Code(part) => out.push_str(part)
+            .Emph(content) | .Strong(content) | .Strike(content) | .Link { content, .. } | .Directive { content, .. } => {
+                add_heading_text(content, mut out)
+            }
+            .SoftBreak | .HardBreak => out.push_byte(' ')
+            .Image { .. } | .Html(_) => {}
+        }
+    }
+}
+
+/// Takes the names that HTML gives out of inlines, and the space that they
+/// leave at the start.
+priv fn take_names(move inlines: Vec<pmd.Inline>, mut names: Vec<HtmlName>) -> Vec<pmd.Inline> {
+    if !has_names(inlines) { return inlines }
+    let kept = without_names(inlines, mut names)
+    let lead: u64 = 0
+    while lead < kept.len() && is_space_or_break(kept[lead]) { lead += 1 }
+    kept.drop_front(lead)
+    if !kept.is_empty() && kept[0] is .Text(text) {
+        let start = text.skip_bytes(0, { b => b == ' ' || b == '\t' })
+        if start > 0 { kept[0] = .Text(text[start..].clone()) }
+    }
+    kept
+}
+
+priv fn has_names(inlines: [pmd.Inline]) -> bool {
+    inlines.any { inline => match inline {
+        .Directive { .. } => true
+        .Emph(content) | .Strong(content) | .Strike(content) | .Link { content, .. } => has_names(content)
+        _ => false
+    } }
+}
+
+priv fn without_names(move inlines: Vec<pmd.Inline>, mut names: Vec<HtmlName>) -> Vec<pmd.Inline> {
+    let out: Vec<pmd.Inline> = Vec.with_capacity(inlines.len())
+    for inline in move inlines {
+        match move inline {
+            .Directive { attrs, .. } => {
+                if attrs.id is .Some(name) && attrs.value("line") is .Some(line) {
+                    names.push(HtmlName { name: name.clone(), line: std.num.parse_u64(line) ?? 0 })
+                }
+            }
+            .Emph(content) => out.push(.Emph(without_names(content, mut names)))
+            .Strong(content) => out.push(.Strong(without_names(content, mut names)))
+            .Strike(content) => out.push(.Strike(without_names(content, mut names)))
+            .Link { target, title, content } => {
+                out.push(.Link { target, title, content: without_names(content, mut names) })
+            }
+            other => out.push(other)
+        }
+    }
+    out
+}
+
+/// Whether an inline is a line break, or text with nothing but spaces in it.
+priv fn is_space_or_break(inline: pmd.Inline) -> bool {
+    match inline {
+        .Text(text) => text.skip_bytes(0, { b => b == ' ' || b == '\t' }) == text.len()
+        .SoftBreak | .HardBreak => true
+        _ => false
+    }
+}
+
+/// The targets of links that start with `#`, each once, in the order that
+/// the first link to each comes in.
+priv struct PlaceTargets {
+    list: Vec<str> = []
+    seen: Set<str> = []
+}
+
+/// Adds the targets of the links of the blocks.
+priv fn add_place_targets(blocks: [pmd.Block], mut targets: PlaceTargets) {
+    for block in blocks {
+        match block.kind {
+            .Heading { content, .. } | .Paragraph(content) => add_link_targets(content, mut targets)
+            .Quote(children) | .Directive { children, .. } => add_place_targets(children, mut targets)
+            .List { items, .. } => {
+                for item in items { add_place_targets(item, mut targets) }
+            }
+            .Table { head, rows, .. } => {
+                for row in head {
+                    for cell in row.cells { add_link_targets(cell.content, mut targets) }
+                }
+                for row in rows {
+                    for cell in row.cells { add_link_targets(cell.content, mut targets) }
+                }
+            }
+            .Code { .. } | .Rule | .Html(_) => {}
+        }
+    }
+}
+
+priv fn add_link_targets(inlines: [pmd.Inline], mut targets: PlaceTargets) {
+    for inline in inlines {
+        match inline {
+            .Link { target, content, .. } => {
+                if target.starts_with("#") && targets.seen.insert(target.clone()) { targets.list.push(target.clone()) }
+                add_link_targets(content, mut targets)
+            }
+            .Emph(content) | .Strong(content) | .Strike(content) => add_link_targets(content, mut targets)
+            _ => {}
+        }
+    }
+}
+
+/// The names of places, each with the number of its place. Where two places
+/// have one name, it is that of the first.
+priv struct PlaceNames {
+    exact: Map<str, u64> = []
+    /// By the name as [[loose_name]] has it.
+    loose: Map<str, FoundPlace> = []
+}
+
+/// The number of a place, and the name that it was found by.
+priv struct FoundPlace { at: u64, name: str }
+
+priv fn add_place_name(mut names: PlaceNames, name: str, at: u64) {
+    if name.is_empty() { return }
+    if !names.exact.contains(name) { names.exact.insert(name.clone(), at) }
+    let loose = loose_name(name)
+    if !names.loose.contains(loose) { names.loose.insert(loose, FoundPlace { at, name: name.clone() }) }
+}
+
+/// The place that a link calls `called`, and its name: that very name, or
+/// the one that `called` is once `%C3%BC` is `ü`, or the one that differs
+/// in the case of its letters or in an emoji.
+priv fn find_place(names: PlaceNames, called: str) -> Option<FoundPlace> {
+    if names.exact.get_cloned(called) is .Some(at) { return .Some(FoundPlace { at, name: called.clone() }) }
+    let whole = decoded_path(called)
+    if names.exact.get_cloned(whole) is .Some(at) { return .Some(FoundPlace { at, name: whole }) }
+    names.loose.get_cloned(loose_name(whole))
+}
+
+/// A name in lower case, without the characters that are neither ASCII nor
+/// letters nor digits.
+priv fn loose_name(name: str) -> str {
+    let out = std.text.Builder.new()
+    for c in std.text.chars(lower_case(name)) {
+        if c < 128 || std.text.is_alphanumeric(c) { let _ = out.push_scalar(c) }
+    }
+    out.finish()
+}
+
+/// Gives an id to each place that a link points to and that has none.
+priv fn give_ids(mut places: Vec<Place>) {
+    let taken: Set<str> = []
+    for place in places {
+        if place.id is .Some(id) { taken.insert(id.clone()) }
+    }
+    // First the names that an id can be, so that no other place has one.
+    for at in 0..places.len() {
+        if places[at].id.is_some() { continue }
+        if places[at].called is .Some(called) {
+            let id = if is_md_name(called.by) { called.by.clone() } else { called.name.clone() }
+            if is_md_name(id) && taken.insert(id.clone()) { places[at].id = .Some(id) }
+        }
+    }
+    let counts: Map<str, u64> = []
+    for at in 0..places.len() {
+        if places[at].id.is_some() { continue }
+        let stem = if places[at].called is .Some(called) { ascii_name(called.name) } else { continue }
+        if stem.is_empty() { stem = "place" }
+        places[at].id = .Some(unique_id(stem, mut taken, mut counts))
+    }
+}
+
+/// What an id can hold of a name, letters, digits and underscores of ASCII,
+/// with a hyphen for whatever is between two parts of it.
+priv fn ascii_name(name: str) -> str {
+    let b: [u8] = name
+    let out = std.text.Builder.new()
+    for at in 0..b.len() {
+        if !std.text.is_ascii_alnum(b[at]) && b[at] != '_' { continue }
+        if at > 0 && out.len() > 0 && !std.text.is_ascii_alnum(b[at - 1]) && b[at - 1] != '_' { out.push_byte('-') }
+        out.push_byte(b[at])
+    }
+    out.finish()
+}
+
+/// An id that nothing has: `stem`, or `stem` with a number after it.
+/// `counts` has the last number that was tried after each stem.
+priv fn unique_id(stem: str, mut taken: Set<str>, mut counts: Map<str, u64>) -> str {
+    let count = counts.get_cloned(stem) ?? 1
+    let id = stem.clone()
+    while !taken.insert(id.clone()) {
+        count += 1
+        id = "$stem-$count"
+    }
+    counts.insert(stem.clone(), count)
+    id
+}
+
+/// Puts the ids of the places where their numbers are.
+priv fn write_ids(move blocks: Vec<pmd.Block>, places: [Place]) -> Vec<pmd.Block> {
+    let out: Vec<pmd.Block> = Vec.with_capacity(blocks.len())
+    for block in move blocks {
+        let line = block.line
+        let kind: pmd.BlockKind = match move block.kind {
+            .Heading { level, attrs, content } => {
+                attrs.id = id_of_place(attrs.id, places)
+                pmd.BlockKind.Heading { level, attrs, content }
+            }
+            .Paragraph(content) => {
+                let written = write_mark(content, places)
+                if written.is_empty() { continue }
+                if written.len() == 1 && written[0] is .Directive { attrs, .. } {
+                    pmd.BlockKind.Directive { name: "place", attrs: attrs.clone(), children: [] }
+                } else {
+                    .Paragraph(written)
+                }
+            }
+            .Quote(children) => .Quote(write_ids(children, places))
+            .Directive { name, attrs, children } => {
+                pmd.BlockKind.Directive { name, attrs, children: write_ids(children, places) }
+            }
+            .List { start, items, ticked } => {
+                let written: Vec<Vec<pmd.Block>> = Vec.with_capacity(items.len())
+                for item in move items { written.push(write_ids(item, places)) }
+                pmd.BlockKind.List { start, items: written, ticked }
+            }
+            .Table { align, head, rows, bare } => {
+                pmd.BlockKind.Table { align, head: write_row_marks(head, places), rows: write_row_marks(rows, places), bare }
+            }
+            other => other
+        }
+        out.push(pmd.Block { line, kind })
+    }
+    out
+}
+
+priv fn write_row_marks(move rows: Vec<pmd.TableRow>, places: [Place]) -> Vec<pmd.TableRow> {
+    let out: Vec<pmd.TableRow> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let cells: Vec<pmd.Cell> = Vec.with_capacity(row.cells.len())
+        for cell in move row.cells {
+            let plain = cell.plain
+            let join = cell.join
+            cells.push(pmd.Cell { content: write_mark(move cell.content, places), plain, join })
+        }
+        out.push(pmd.TableRow { cells, ..row })
+    }
+    out
+}
+
+/// Inlines with the id of its place for the number in their mark, which
+/// comes first. A mark whose place has no id is left out.
+priv fn write_mark(move content: Vec<pmd.Inline>, places: [Place]) -> Vec<pmd.Inline> {
+    if !content.is_empty() && content[0] is .Directive { attrs, .. } {
+        match id_of_place(attrs.id, places) {
+            .Some(id) => { content[0] = place_mark(id.clone()) }
+            .None => content.drop_front(1)
+        }
+    }
+    content
+}
+
+/// The id of the place whose number is `number`.
+priv fn id_of_place(number: Option<str>, places: [Place]) -> Option<str> {
+    let at = (try std.num.parse_u64(number?)).ok()?
+    if at < places.len() { places[at].id.clone() } else { .None }
+}
+
+/// A path or a name as it is without the `%20` that a URL has for a space,
+/// and likewise for any other byte.
+priv fn decoded_path(path: str) -> str {
+    if !path.contains("%") { return path.clone() }
+    let b: [u8] = path
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let at: u64 = 0
+    while at < b.len() {
+        let byte: Option<u64> = if b[at] == '%' && at + 2 < b.len() && b[at + 1] < 128 && b[at + 2] < 128 {
+            (try std.num.parse_u64_radix(path[at + 1..at + 3], 16)).ok()
+        } else {
+            .None
+        }
+        out.push(if byte is .Some(byte) { byte.to_u8() } else { b[at] })
+        at += if byte.is_some() { 3 } else { 1 }
+    }
+    std.bytes.to_str(out) ?? path.clone()
+}

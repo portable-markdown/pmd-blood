@@ -8,3 +8,9 @@ pub struct Note {
     pub line: u64
     pub text: str
 }
+
+/// Whether `name` can be an id or a class, as an attribute block writes it.
+priv fn is_md_name(name: str) -> bool {
+    let b: [u8] = name
+    !b.is_empty() && b.all { c => std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == ':' }
+}
