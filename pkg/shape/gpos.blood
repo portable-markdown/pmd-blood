@@ -77,7 +77,8 @@ priv fn adjust_listed_pair(
 ) -> bool {
     let table = source.table
     let .Some(second) = second_of_pair(source, mut b, mut state) else { return false }
-    let .Some(list) = place_in_list(table, at, at + 8, index) else { return false }
+    let lists = number_list(table, at + 8)
+    let .Some(list) = place_in_list(table, at, lists, index) else { return false }
     let first_format = std.bytes.load_u16_be(table, at + 4).to_u64()
     let second_format = std.bytes.load_u16_be(table, at + 6).to_u64()
     let len = 2 + value_len(first_format) + value_len(second_format)
@@ -305,7 +306,9 @@ priv fn put_mark_on_ligature(
     let .Some(ligature) = coverage_index(table, ligatures, info.glyph) else { return false }
     let .Some(list) = place_at(table, at, at + 10) else { return false }
     // Each ligature has a row of anchors for each of its letters.
-    let .Some(rows) = place_in_list(table, list, list, ligature) else { return false }
+    let .Some(rows) = place_in_list(table, list, number_list(table, list), ligature) else {
+        return false
+    }
     let letter = number_at(table, rows) ?? 0
     if letter == 0 { return false }
     let own = b.info[b.idx]

@@ -1,8 +1,8 @@
 /// The lookups of the table `GSUB`, which put other glyphs in place of some.
 ///
-/// Each function here uses the subtable at `at` for the current glyph, which
-/// has the number `index` in the coverage of the subtable. It gives whether the
-/// subtable has something for that glyph, and leaves the text alone if not.
+/// Each function here uses a subtable for the current glyph, which has the
+/// number `index` in the coverage of the subtable. It gives whether the subtable
+/// has something for that glyph, and leaves the text alone if not.
 namespace pmd.shape
 
 /// What the lookups have done to a glyph.
@@ -53,23 +53,31 @@ priv fn replace_by_difference(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
 ) -> bool {
-    let difference = std.bytes.load_u16_be(source.table, at + 4).to_u32()
-    substitute(source, mut b, mut state, b.info[b.idx].glyph + difference & 0xffff)
+    let difference = number_of_size(source.table, fields_at(subtable), size_in(subtable))
+    let last: u32 = if subtable.is_wide { 0xff_ffff } else { 0xffff }
+    substitute(source, mut b, mut state, b.info[b.idx].glyph + difference & last)
 }
 
 priv fn replace_by_list(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
 ) -> bool {
-    let glyphs = number_list(source.table, at + 4)
+    let glyphs = list_for_glyphs(source.table, subtable, fields_at(subtable))
     if index >= glyphs.count { return false }
-    let glyph = std.bytes.load_u16_be(source.table, glyphs.at + 2 * index).to_u32()
-    substitute(source, mut b, mut state, glyph)
+    substitute(source, mut b, mut state, number_in_list(source.table, glyphs, index))
+}
+
+/// The place of what a subtable has for the glyph with this number, by the list
+/// of offsets that makes up its fields.
+@inline
+priv fn part_for_glyph(table: [u8], subtable: Subtable, index: u64) -> Option<u64> {
+    let offsets = list_for_glyphs(table, subtable, fields_at(subtable))
+    place_in_list(table, subtable.at.to_u64(), offsets, index)
 }
 
 /// Puts several glyphs in place of one, or none.
@@ -77,26 +85,27 @@ priv fn replace_by_several(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
 ) -> bool {
     let table = source.table
-    let .Some(list) = place_in_list(table, at, at + 4, index) else { return false }
-    if !is_whole_list(table, list) { return false }
-    let glyphs = number_list(table, list)
+    let size = size_in(subtable)
+    let .Some(list) = part_for_glyph(table, subtable, index) else { return false }
+    if !is_whole_list(table, list, 2, size) { return false }
+    let glyphs = list_of_size(table, list, 2, size)
     if glyphs.count == 0 {
         delete_glyph(mut b)
         return true
     }
     if glyphs.count == 1 {
-        return substitute(source, mut b, mut state, std.bytes.load_u16_be(table, glyphs.at).to_u32())
+        return substitute(source, mut b, mut state, number_in_list(table, glyphs, 0))
     }
     let info = b.info[b.idx]
     let guess = if info.glyph_flags & GLYPH_LIGATURE != 0 { GLYPH_BASE } else { 0 }
     for i in 0..glyphs.count {
         // The parts are numbered. A glyph on a ligature stays where it is.
         if ligature_id(info) == 0 { b.info[b.idx].ligature = ligature_part_props(0, i) }
-        let glyph = std.bytes.load_u16_be(table, glyphs.at + 2 * i).to_u32()
+        let glyph = number_in_list(table, glyphs, i)
         note_change(source, mut b, mut state, glyph, GLYPH_MULTIPLIED, guess)
         output_glyph(mut b, glyph)
     }
@@ -109,12 +118,12 @@ priv fn replace_by_alternate(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
 ) -> bool {
     let table = source.table
-    let .Some(list) = place_in_list(table, at, at + 4, index) else { return false }
-    let glyphs = number_list(table, list)
+    let .Some(list) = part_for_glyph(table, subtable, index) else { return false }
+    let glyphs = list_of_size(table, list, 2, size_in(subtable))
     if glyphs.count == 0 { return false }
     let value = (state.mask & b.info[b.idx].mask) >> state.mask.trailing_zeros()
     if value == ANY_ALTERNATE && state.is_random {
@@ -123,8 +132,7 @@ priv fn replace_by_alternate(
         value = state.random % glyphs.count.to_u32() + 1
     }
     if value == 0 || value > glyphs.count { return false }
-    let glyph = std.bytes.load_u16_be(table, glyphs.at + 2 * (value.to_u64() - 1)).to_u32()
-    substitute(source, mut b, mut state, glyph)
+    substitute(source, mut b, mut state, number_in_list(table, glyphs, value.to_u64() - 1))
 }
 
 /// The value of the feature `rand` that leaves the choice to chance.
@@ -136,12 +144,13 @@ priv fn replace_by_ligature(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
 ) -> bool {
     let table = source.table
-    let .Some(set) = place_in_list(table, at, at + 4, index) else { return false }
-    let offsets = number_list(table, set)
+    let size = size_in(subtable)
+    let .Some(set) = part_for_glyph(table, subtable, index) else { return false }
+    let offsets = list_of_size(table, set, 2, size)
     // With the next glyph at hand, most ligatures need no search. One that may
     // be passed over is no help, since the ligature can be about a later one.
     let second: Option<u32> = .None
@@ -154,16 +163,17 @@ priv fn replace_by_ligature(
     for i in 0..offsets.count {
         // A ligature is its glyph, how many glyphs it is made of, and those
         // after the first.
-        let .Some(place) = place_at(table, set, offsets.at + 2 * i) else { continue }
-        let .Some(count) = number_at(table, place + 2) else { continue }
-        let row = GlyphRow { kind: .Glyphs, at: place + 4, count: count.saturating_sub(1) }
-        if row.at + 2 * row.count > table.len() { continue }
-        if second is .Some(glyph) && row.count > 0 && std.bytes.load_u16_be(table, row.at) != glyph {
+        let .Some(place) = place_in_list(table, set, offsets, i) else { continue }
+        let .Some(stated_count) = number_at(table, place + size) else { continue }
+        let count = stated_count.saturating_sub(1)
+        let row = GlyphRow { kind: .Glyphs, at: place + size + 2, size, count }
+        if row.at + size * count > table.len() { continue }
+        if second is .Some(glyph) && count > 0 && number_of_size(table, row.at, size) != glyph {
             continue
         }
         if !b.ok { return false }
-        let glyph = std.bytes.load_u16_be(table, place).to_u32()
-        if row.count == 0 { return substitute(source, mut b, mut state, glyph) }
+        let glyph = number_of_size(table, place, size)
+        if count == 0 { return substitute(source, mut b, mut state, glyph) }
         let bottom = state.places.len()
         let .Some(found) = find_glyphs(source, mut b, mut state, row) else { continue }
         let is_made = make_ligature(source, mut b, mut state, bottom, found, glyph)
@@ -256,28 +266,31 @@ priv fn replace_between(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
 ) -> bool {
     // It cannot be used by another lookup.
     if state.nesting_left != MOST_NESTED { return false }
     let table = source.table
-    let after = list_end(table, at + 4)
-    let glyphs = number_list(table, list_end(table, after))
+    let at = subtable.at.to_u64()
+    let size = size_in(subtable)
+    let before = fields_at(subtable)
+    let after = list_end(table, before, size)
+    let glyphs = list_for_glyphs(table, subtable, list_end(table, after, size))
     if index >= glyphs.count { return false }
-    let rows = [coverage_row(table, at, at + 4), coverage_row(table, at, after)]
+    let rows = [coverage_row(table, at, before, size), coverage_row(table, at, after, size)]
     let .Some(start) = find_before(source, mut b, state, rows[0]) else { return false }
     let .Some(end) = find_after(source, mut b, state, rows[1], b.idx + 1) else { return false }
     count_joined_to_output(mut b, start, end)
-    let glyph = std.bytes.load_u16_be(table, glyphs.at + 2 * index).to_u32()
+    let glyph = number_in_list(table, glyphs, index)
     note_change(source, mut b, mut state, glyph, 0, 0)
     b.info[b.idx].glyph = glyph
     true
 }
 
-/// The row of coverages whose count is at `at`. Their offsets count from
-/// `from`.
-priv fn coverage_row(table: [u8], from: u64, at: u64) -> GlyphRow {
-    let offsets = number_list(table, at)
-    GlyphRow { kind: .Coverages, at: offsets.at, count: offsets.count, from }
+/// The row of coverages whose count is at `at`. Their offsets have `size` bytes
+/// and count from `from`.
+priv fn coverage_row(table: [u8], from: u64, at: u64, size: u64) -> GlyphRow {
+    let offsets = list_of_size(table, at, 2, size)
+    GlyphRow { kind: .Coverages, at: offsets.at, size, count: offsets.count, from }
 }

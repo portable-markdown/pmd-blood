@@ -46,11 +46,38 @@ priv enum SubtableKind {
 @derive(Copy)
 priv struct Subtable {
     kind: SubtableKind
+    /// Whether its numbers are longer than usual.
+    is_wide: bool
     /// Where it starts in the table.
     at: u32
     /// The glyphs that it is about.
-    coverage: Coverage
-    note: GlyphNote
+    coverage: Coverage = Coverage {}
+    note: GlyphNote = GlyphNote {}
+}
+
+/// How many bytes a glyph, a count of glyphs and an offset in a list have in a
+/// subtable.
+@inline
+priv fn size_in(subtable: Subtable) -> u64 {
+    if subtable.is_wide { WIDE_SIZE } else { NARROW_SIZE }
+}
+
+/// How many bytes the other offsets have, which lead to coverages and classes.
+@inline
+priv fn offset_size(subtable: Subtable) -> u64 { if subtable.is_wide { 4 } else { 2 } }
+
+/// Where the fields of a subtable are, after its format and the offset of its
+/// coverage.
+@inline
+priv fn fields_at(subtable: Subtable) -> u64 {
+    subtable.at.to_u64() + 2 + offset_size(subtable)
+}
+
+/// A list that has a part for each glyph of the coverage. Its count is as long
+/// as its numbers.
+@inline
+priv fn list_for_glyphs(table: [u8], subtable: Subtable, at: u64) -> NumberList {
+    list_of_size(table, at, size_in(subtable), size_in(subtable))
 }
 
 @derive(Copy, Default)
@@ -87,7 +114,13 @@ priv fn read_lookups(
     }
 }
 
-priv fn read_lookup(mut subtables: Vec<Subtable>, table: [u8], at: u64, is_gsub: bool, mut work: u64) -> Lookup {
+priv fn read_lookup(
+    mut subtables: Vec<Subtable>,
+    table: [u8],
+    at: u64,
+    is_gsub: bool,
+    mut work: u64,
+) -> Lookup {
     let lookup = Lookup.default()
     if at + 6 > table.len() { return lookup }
     let lookup_type = std.bytes.load_u16_be(table, at).to_u64()
@@ -129,12 +162,22 @@ priv fn read_lookup(mut subtables: Vec<Subtable>, table: [u8], at: u64, is_gsub:
 /// The subtable at `at` of a lookup of this type, or `None` if it cannot be
 /// used.
 priv fn read_subtable(table: [u8], at: u64, lookup_type: u64, is_gsub: bool) -> Option<Subtable> {
-    let kind = subtable_kind(number_at(table, at)?, lookup_type, is_gsub)?
-    if at + least_len(kind) > table.len() { return .None }
+    let format = number_at(table, at)?
+    let usual = usual_formats(lookup_type, is_gsub)
+    let is_wide = format > usual
+    let kind = subtable_kind(if is_wide { format - usual } else { format }, lookup_type, is_gsub)?
+    if is_wide && !has_wide_form(kind) { return .None }
+    let subtable = Subtable { kind, is_wide, at: at.to_u32() }
+    if at + least_len(subtable) > table.len() { return .None }
+    let size = size_in(subtable)
+    let fields = fields_at(subtable)
     let coverage_offset = at + 2
     let is_whole = match kind {
-        .SingleList => is_whole_list(table, at + 4)
-        .ReverseChain => is_whole_list(table, list_end(table, list_end(table, at + 4)))
+        .SingleList => is_whole_list(table, fields, size, size)
+        .ReverseChain => {
+            let after = list_end(table, fields, size)
+            is_whole_list(table, list_end(table, after, size), size, size)
+        }
         .PairClasses => {
             let first_len = value_len(std.bytes.load_u16_be(table, at + 4).to_u64())
             let second_len = value_len(std.bytes.load_u16_be(table, at + 6).to_u64())
@@ -148,32 +191,50 @@ priv fn read_subtable(table: [u8], at: u64, lookup_type: u64, is_gsub: bool) -> 
             count != 0 && coverage_offset + 2 * count <= table.len()
         }
         .ChainCoverages => {
-            let input = list_end(table, at + 2)
+            let input = list_end(table, at + 2, size)
             coverage_offset = input + 2
             number_list(table, input).count != 0
         }
         _ => true
     }
     if !is_whole { return .None }
-    let coverage = coverage_of_offset(table, at, coverage_offset, 2)
-    if coverage.kind is .Missing { return .None }
-    .Some(Subtable { kind, at: at.to_u32(), coverage, note: GlyphNote.default() })
+    subtable.coverage = coverage_of_offset(table, at, coverage_offset, offset_size(subtable))
+    if subtable.coverage.kind is .Missing { return .None }
+    .Some(subtable)
 }
 
-/// Where a list ends that has its count at `at`, also if the table ends before.
-/// What follows in a subtable is found from it.
-priv fn list_end(table: [u8], at: u64) -> u64 {
-    at + 2 + 2 * (number_at(table, at) ?? 0)
+/// Where a list of numbers of `size` bytes ends that has its count at `at`, also
+/// if the table ends before. What follows in a subtable is found from it.
+priv fn list_end(table: [u8], at: u64, size: u64) -> u64 {
+    at + 2 + size * (number_at(table, at) ?? 0)
 }
 
-priv fn is_whole_list(table: [u8], at: u64) -> bool {
-    at + 2 <= table.len() && list_end(table, at) <= table.len()
+/// Whether the table has all of the list whose count is at `at`. The count has
+/// `count_size` bytes and each number `size`.
+priv fn is_whole_list(table: [u8], at: u64, count_size: u64, size: u64) -> bool {
+    let start = at + count_size
+    if start > table.len() { return false }
+    start + size * number_of_size(table, at, count_size).to_u64() <= table.len()
 }
 
 /// How many bytes a value of this format has: two for each of its bits. Those
 /// of the upper half have no meaning.
 @inline
 priv fn value_len(format: u64) -> u64 { 2 * (format & 0xff).popcount() }
+
+/// How many formats the subtables of a lookup type have. After them come the
+/// same formats again for wide subtables.
+priv fn usual_formats(lookup_type: u64, is_gsub: bool) -> u64 {
+    match (is_gsub, lookup_type) {
+        (true, 1) | (false, 1) | (false, 2) => 2
+        (true, 5) | (true, 6) | (false, 7) | (false, 8) => 3
+        _ => 1
+    }
+}
+
+priv fn has_wide_form(kind: SubtableKind) -> bool {
+    kind is .SingleDelta | .SingleList | .Multiple | .Alternate | .Ligature | .ReverseChain
+}
 
 priv fn subtable_kind(format: u64, lookup_type: u64, is_gsub: bool) -> Option<SubtableKind> {
     match (is_gsub, lookup_type, format) {
@@ -202,12 +263,19 @@ priv fn subtable_kind(format: u64, lookup_type: u64, is_gsub: bool) -> Option<Su
 }
 
 /// How many bytes a subtable has at least.
-priv fn least_len(kind: SubtableKind) -> u64 {
-    match kind {
-        .AdjustEach | .ContextClasses => 8
-        .ReverseChain | .PairList | .ChainCoverages => 10
-        .MarkToBase | .MarkToLigature | .MarkToMark | .ChainClasses => 12
-        .PairClasses => 16
-        _ => 6
+priv fn least_len(subtable: Subtable) -> u64 {
+    let size = size_in(subtable)
+    let far = offset_size(subtable)
+    2 + far + match subtable.kind {
+        .AdjustAll => 2
+        .AdjustEach => 2 + size
+        .PairList | .ReverseChain => 4 + size
+        .PairClasses => 8 + 2 * far
+        .MarkToBase | .MarkToLigature | .MarkToMark | .ChainClasses => 2 + 3 * far
+        .ContextClasses => far + size
+        // These start with counts, and not with the offset of a coverage.
+        .ContextCoverages => 4 - far
+        .ChainCoverages => 8 - far
+        _ => size
     }
 }

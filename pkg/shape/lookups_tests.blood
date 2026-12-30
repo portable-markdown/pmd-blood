@@ -67,6 +67,19 @@ test "subtables that are not whole are left out" {
     assert parts_of_lookup(chain, 0) == [(.ChainCoverages, 12)]
 }
 
+test "a wide subtable has a format after the usual ones" {
+    let formats: [u64; 3] = [3, 4, 5]
+    let kinds: Vec<SubtableKind> = []
+    for format in formats {
+        let subtable = with_parts("$format @0:4 1:3 1:3", [wide_coverage([5])])
+        let layout = layout_of_lookups("GSUB", "1 4 | 1 0 1 8 | $subtable")?
+        for found in layout.subtables { if found.is_wide { kinds.push(found.kind) } }
+    }
+    assert kinds == [.SingleDelta, .SingleList]
+    // This one ends before its count.
+    assert layout_of_lookups("GSUB", "1 4 | 1 0 1 8 | 4 6:4 0")?.subtables.len() == 0
+}
+
 test "lookups that are too much work do nothing" {
     let list = "2 6 6 | 1 0 1 8 | 1 6 1 $COVERS_FIVE"
     let table = made_layout(["", "", list])

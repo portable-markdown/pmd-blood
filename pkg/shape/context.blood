@@ -69,7 +69,8 @@ priv fn apply_context_of_glyphs(
     index: u64,
     is_chained: bool,
 ) -> bool {
-    let .Some(set) = place_in_list(source.table, at, at + 4, index) else { return false }
+    let sets = number_list(source.table, at + 4)
+    let .Some(set) = place_in_list(source.table, at, sets, index) else { return false }
     apply_rules(source, mut b, mut state, set, ContextNumbers { kind: .Glyphs }, is_chained)
 }
 
@@ -94,7 +95,8 @@ priv fn apply_context_of_classes(
         numbers.input = classes_of_offset(table, at, at + 4, 2)
     }
     let class = class_of_glyph(table, numbers.input, b.info[b.idx].glyph)
-    let .Some(set) = place_in_list(table, at, sets, class.to_u64()) else { return false }
+    let offsets = number_list(table, sets)
+    let .Some(set) = place_in_list(table, at, offsets, class.to_u64()) else { return false }
     apply_rules(source, mut b, mut state, set, numbers, is_chained)
 }
 
@@ -231,12 +233,12 @@ priv fn apply_context_of_coverages(
     let rows = ContextRows { before: none, input: none, after: none }
     let records = NumberList.default()
     if is_chained {
-        let input = list_end(table, at + 2)
-        let after = list_end(table, input)
-        rows.before = coverage_row(table, at, at + 2)
-        rows.input = coverage_row(table, at, input)
-        rows.after = coverage_row(table, at, after)
-        records.at = list_end(table, after) + 2
+        let input = list_end(table, at + 2, 2)
+        let after = list_end(table, input, 2)
+        rows.before = coverage_row(table, at, at + 2, 2)
+        rows.input = coverage_row(table, at, input, 2)
+        rows.after = coverage_row(table, at, after, 2)
+        records.at = list_end(table, after, 2) + 2
         records.count = number_at(table, records.at - 2) ?? 0
     } else {
         let count = std.bytes.load_u16_be(table, at + 2).to_u64()

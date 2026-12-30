@@ -172,12 +172,12 @@ priv fn apply_subtable(
 ) -> bool {
     let at = subtable.at.to_u64()
     match subtable.kind {
-        .SingleDelta => replace_by_difference(source, mut b, mut state, at)
-        .SingleList => replace_by_list(source, mut b, mut state, at, index)
-        .Multiple => replace_by_several(source, mut b, mut state, at, index)
-        .Alternate => replace_by_alternate(source, mut b, mut state, at, index)
-        .Ligature => replace_by_ligature(source, mut b, mut state, at, index)
-        .ReverseChain => replace_between(source, mut b, mut state, at, index)
+        .SingleDelta => replace_by_difference(source, mut b, mut state, subtable)
+        .SingleList => replace_by_list(source, mut b, mut state, subtable, index)
+        .Multiple => replace_by_several(source, mut b, mut state, subtable, index)
+        .Alternate => replace_by_alternate(source, mut b, mut state, subtable, index)
+        .Ligature => replace_by_ligature(source, mut b, mut state, subtable, index)
+        .ReverseChain => replace_between(source, mut b, mut state, subtable, index)
         .AdjustAll => adjust_all(source, mut b, at)
         .AdjustEach => adjust_each(source, mut b, at, index)
         .PairList => adjust_listed_pair(source, mut b, mut state, at, index)
@@ -195,12 +195,11 @@ priv fn apply_subtable(
     }
 }
 
-/// The place that the offset with this number gives, in the list whose count is
-/// at `list`. Offsets count from `from`.
-priv fn place_in_list(table: [u8], from: u64, list: u64, index: u64) -> Option<u64> {
-    let offsets = number_list(table, list)
+/// The place that the offset with this number gives. Offsets count from `from`.
+@inline
+priv fn place_in_list(table: [u8], from: u64, offsets: NumberList, index: u64) -> Option<u64> {
     if index >= offsets.count { return .None }
-    place_at(table, from, offsets.at + 2 * index)
+    place_by_offset(table, from, offsets.at + offsets.size * index, offsets.size)
 }
 
 /// What the numbers in a rule tell about the glyphs that it is for.
@@ -220,8 +219,9 @@ priv enum RowKind {
 @derive(Copy)
 priv struct GlyphRow {
     kind: RowKind
-    /// Where the numbers are, of two bytes each.
+    /// Where the numbers are, and how many bytes each has.
     at: u64 = 0
+    size: u64 = 2
     count: u64 = 0
     /// Where the offsets of coverages count from.
     from: u64 = 0
@@ -230,12 +230,12 @@ priv struct GlyphRow {
 
 /// Whether the number `i` of the row fits a glyph.
 priv fn fits_glyph(table: [u8], row: GlyphRow, i: u64, glyph: u32) -> bool {
-    let at = row.at + 2 * i
+    let at = row.at + row.size * i
     match row.kind {
         .Any | .Seen => true
-        .Glyphs => std.bytes.load_u16_be(table, at) == glyph
+        .Glyphs => number_of_size(table, at, row.size) == glyph
         .Classes => std.bytes.load_u16_be(table, at) == class_of_glyph(table, row.classes, glyph)
-        .Coverages => covers(table, coverage_of_offset(table, row.from, at, 2), glyph)
+        .Coverages => covers(table, coverage_of_offset(table, row.from, at, row.size), glyph)
     }
 }
 
