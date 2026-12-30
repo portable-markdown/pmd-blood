@@ -1,0 +1,50 @@
+namespace pmd
+
+test "a joined place says which cell it joins" {
+    let src = with_body("::: table\n| a | < |\n|--|--|\n| b | c |\n| ^ | \\^ |\n:::")
+    let json = to_json(parse(src)?)
+    assert json.contains(r#""cells":[[{"type":"text","text":"a"}],{"join":"before"}]"#)
+    assert json.contains(r#""cells":[{"join":"above"},[{"type":"text","text":"^"}]]"#)
+}
+
+test "a list says which items have a box" {
+    let json = to_json(parse(with_body("- a\n- [ ] b\n- [x] c\n\n1. d"))?)
+    let boxed = std.text.join([
+        r#"{"line":4,"type":"list","ordered":false,"items":["#,
+        r#"[{"line":4,"type":"paragraph","content":[{"type":"text","text":"a"}]}],"#,
+        r#"[{"line":5,"type":"paragraph","content":[{"type":"text","text":"b"}]}],"#,
+        r#"[{"line":6,"type":"paragraph","content":[{"type":"text","text":"c"}]}]],"#,
+        r#""ticked":[null,false,true]}"#,
+    ], "")
+    assert json.contains(boxed)
+    // A list with no box says nothing of boxes.
+    assert json.count("\"ticked\"") == 1
+}
+
+test "HTML is given as the text it is" {
+    assert to_json(parse(with_body("a <b>\n\n<div>\n\"c\""))?) == std.text.join([
+        r#"{"pmd":"0.1","meta":[],"body":["#,
+        r#"{"line":4,"type":"paragraph","content":[{"type":"text","text":"a "},{"type":"html","text":"<b>"}]},"#,
+        r#"{"line":6,"type":"html","text":"<div>\n\"c\""}"#,
+        r#"],"assets":[],"#,
+        r#""hasStyle":false,"hasLayout":false,"hasSignature":false}"#,
+    ], "")
+}
+
+test "serializes structure and escapes strings" {
+    let src = "%PMD-0.1\n%PMD:meta\ntitle: A \"B\"\n%PMD:body\n# T {#t .c k=v}\n\na\\\n`b\\c`\n%PMD:asset p text/plain utf8\nx\n%PMD:form\nn: v\n%PMD:end\n"
+    assert to_json(parse(src)?) == std.text.join([
+        r#"{"pmd":"0.1","meta":[["title","A \"B\""]],"body":["#,
+        r#"{"line":5,"type":"heading","level":1,"id":"t","classes":["c"],"attrs":{"k":"v"},"content":[{"type":"text","text":"T"}]},"#,
+        r#"{"line":7,"type":"paragraph","content":[{"type":"text","text":"a"},{"type":"hardbreak"},{"type":"code","text":"b\\c"}]}"#,
+        r#"],"assets":[{"id":"p","mediaType":"text/plain","encoding":"utf8","line":9}],"#,
+        r#""form":[["n","v"]],"#,
+        r#""hasStyle":false,"hasLayout":false,"hasSignature":false}"#,
+    ], "")
+}
+
+test "a control character is escaped by its number" {
+    let s = std.text.Builder.new()
+    json_string(mut s, "a\tb\u{1}\u{1f}\u{7f}é\\\"\n")
+    assert s.finish() == "\"a\\tb\\u0001\\u001f\u{7f}é\\\\\\\"\\n\""
+}

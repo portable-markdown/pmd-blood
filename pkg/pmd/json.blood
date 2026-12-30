@@ -1,0 +1,243 @@
+namespace pmd
+
+/// A document as compact JSON. Assets are listed without their data.
+pub fn to_json(doc: Document) -> str {
+    let s = std.text.Builder.new()
+    s.push_str("{\"pmd\":\"${doc.major}.${doc.minor}\",\"meta\":")
+    json_list(mut s, doc.meta, json_pair)
+    s.push_str(",\"body\":")
+    json_list(mut s, doc.body, json_block)
+    s.push_str(",\"assets\":")
+    json_list(mut s, doc.assets) { s, asset =>
+        s.push_str("{\"id\":")
+        json_string(mut s, asset.id)
+        s.push_str(",\"mediaType\":")
+        json_string(mut s, asset.media_type)
+        let encoding = match asset.encoding {
+            .Utf8 => "utf8"
+            .Base64 => "base64"
+        }
+        s.push_str(",\"encoding\":\"$encoding\",\"line\":${asset.line}}")
+    }
+    if doc.form is .Some(form) {
+        s.push_str(",\"form\":")
+        json_list(mut s, form.entries, json_pair)
+    }
+    if doc.comments is .Some(comments) {
+        s.push_str(",\"comments\":")
+        json_list(mut s, comments.blocks, json_block)
+    }
+    s.push_str(",\"hasStyle\":${doc.style.is_some()},\"hasLayout\":${doc.layout.is_some()}")
+    s.push_str(",\"hasSignature\":${doc.signature.is_some()}}")
+    s.finish()
+}
+
+priv fn json_list<T>(mut s: std.text.Builder, items: [T], each: (mut std.text.Builder, T) -> ()) {
+    s.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { s.push_byte(',') }
+        each(mut s, items[i])
+    }
+    s.push_byte(']')
+}
+
+priv fn json_string(mut s: std.text.Builder, value: str) {
+    s.push_byte('"')
+    let bytes: [u8] = value
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= ' ' && b != '"' && b != '\\' { continue }
+        s.push_str(value[from..i])
+        from = i + 1
+        match b {
+            '"' => s.push_str("\\\"")
+            '\\' => s.push_str("\\\\")
+            '\n' => s.push_str("\\n")
+            '\t' => s.push_str("\\t")
+            _ => {
+                s.push_str("\\u")
+                s.push_hex(b.to_u64(), 4, .Lower)
+            }
+        }
+    }
+    s.push_str(value[from..])
+    s.push_byte('"')
+}
+
+/// An entry of the meta section or of the form section.
+priv fn json_pair(mut s: std.text.Builder, pair: Pair) {
+    s.push_byte('[')
+    json_string(mut s, pair.key)
+    s.push_byte(',')
+    json_string(mut s, pair.value)
+    s.push_byte(']')
+}
+
+priv fn json_attributes(mut s: std.text.Builder, attrs: Attrs) {
+    if attrs.id is .Some(id) {
+        s.push_str(",\"id\":")
+        json_string(mut s, id)
+    }
+    if !attrs.classes.is_empty() {
+        s.push_str(",\"classes\":")
+        json_list(mut s, attrs.classes, json_string)
+    }
+    if !attrs.pairs.is_empty() {
+        s.push_str(",\"attrs\":{")
+        for i in 0..attrs.pairs.len() {
+            if i > 0 { s.push_byte(',') }
+            json_string(mut s, attrs.pairs[i].key)
+            s.push_byte(':')
+            json_string(mut s, attrs.pairs[i].value)
+        }
+        s.push_byte('}')
+    }
+}
+
+priv fn json_block(mut s: std.text.Builder, block: Block) {
+    s.push_str("{\"line\":${block.line},\"type\":")
+    match block.kind {
+        .Heading { level, attrs, content } => {
+            s.push_str("\"heading\",\"level\":$level")
+            json_attributes(mut s, attrs)
+            s.push_str(",\"content\":")
+            json_list(mut s, content, json_inline)
+        }
+        .Paragraph(content) => {
+            s.push_str("\"paragraph\",\"content\":")
+            json_list(mut s, content, json_inline)
+        }
+        .Code { info, text, .. } => {
+            s.push_str("\"code\",\"info\":")
+            json_string(mut s, info)
+            s.push_str(",\"text\":")
+            json_string(mut s, text)
+        }
+        .Quote(children) => {
+            s.push_str("\"quote\",\"children\":")
+            json_list(mut s, children, json_block)
+        }
+        .List { start, items, ticked: boxes } => {
+            s.push_str("\"list\",\"ordered\":${start.is_some()}")
+            if start is .Some(n) { s.push_str(",\"start\":$n") }
+            s.push_str(",\"items\":")
+            json_list(mut s, items) { s, item => json_list(mut s, item, json_block) }
+            // For a list with a box, what each item's box is: `null` for
+            // an item that has none.
+            if boxes.any({ box => box.is_some() }) {
+                s.push_str(",\"ticked\":")
+                json_list(mut s, [i for i in 0..items.len()]) { s, i =>
+                    s.push_str(match ticked(boxes, i) {
+                        .None => "null"
+                        .Some(true) => "true"
+                        .Some(false) => "false"
+                    })
+                }
+            }
+        }
+        .Table { align, head, rows, .. } => {
+            s.push_str("\"table\",\"align\":")
+            json_list(mut s, align) { s, align =>
+                json_string(mut s, match align {
+                    .None => "none"
+                    .Left => "left"
+                    .Center => "center"
+                    .Right => "right"
+                })
+            }
+            s.push_str(",\"head\":")
+            json_list(mut s, head, json_table_row)
+            s.push_str(",\"rows\":")
+            json_list(mut s, rows, json_table_row)
+        }
+        .Rule => s.push_str("\"rule\"")
+        .Html(text) => {
+            s.push_str("\"html\",\"text\":")
+            json_string(mut s, text)
+        }
+        .Directive { name, attrs, children } => {
+            s.push_str("\"directive\",\"name\":")
+            json_string(mut s, name)
+            json_attributes(mut s, attrs)
+            s.push_str(",\"children\":")
+            json_list(mut s, children, json_block)
+        }
+    }
+    s.push_byte('}')
+}
+
+priv fn json_table_row(mut s: std.text.Builder, row: TableRow) {
+    s.push_str("{\"line\":${row.line}")
+    json_attributes(mut s, row.attrs)
+    s.push_str(",\"cells\":")
+    json_list(mut s, row.cells) { s, cell =>
+        match cell.join {
+            .Some(.Before) => s.push_str("{\"join\":\"before\"}")
+            .Some(.Above) => s.push_str("{\"join\":\"above\"}")
+            .None => json_list(mut s, cell.content, json_inline)
+        }
+    }
+    s.push_byte('}')
+}
+
+priv fn json_inline(mut s: std.text.Builder, inline: Inline) {
+    s.push_str("{\"type\":")
+    match inline {
+        .Text(text) => {
+            s.push_str("\"text\",\"text\":")
+            json_string(mut s, text)
+        }
+        .Emph(content) => {
+            s.push_str("\"emph\",\"content\":")
+            json_list(mut s, content, json_inline)
+        }
+        .Strong(content) => {
+            s.push_str("\"strong\",\"content\":")
+            json_list(mut s, content, json_inline)
+        }
+        .Strike(content) => {
+            s.push_str("\"strike\",\"content\":")
+            json_list(mut s, content, json_inline)
+        }
+        .Code(text) => {
+            s.push_str("\"code\",\"text\":")
+            json_string(mut s, text)
+        }
+        .Link { target, title, content } => {
+            s.push_str("\"link\",\"target\":")
+            json_string(mut s, target)
+            json_title(mut s, title)
+            s.push_str(",\"content\":")
+            json_list(mut s, content, json_inline)
+        }
+        .Image { target, title, alt } => {
+            s.push_str("\"image\",\"target\":")
+            json_string(mut s, target)
+            json_title(mut s, title)
+            s.push_str(",\"alt\":")
+            json_string(mut s, alt)
+        }
+        .Directive { name, attrs, content } => {
+            s.push_str("\"directive\",\"name\":")
+            json_string(mut s, name)
+            json_attributes(mut s, attrs)
+            s.push_str(",\"content\":")
+            json_list(mut s, content, json_inline)
+        }
+        .Html(text) => {
+            s.push_str("\"html\",\"text\":")
+            json_string(mut s, text)
+        }
+        .SoftBreak => s.push_str("\"softbreak\"")
+        .HardBreak => s.push_str("\"hardbreak\"")
+    }
+    s.push_byte('}')
+}
+
+/// The title of a link or an image, if it has one.
+priv fn json_title(mut s: std.text.Builder, title: str) {
+    if title.is_empty() { return }
+    s.push_str(",\"title\":")
+    json_string(mut s, title)
+}
