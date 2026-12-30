@@ -1,0 +1,190 @@
+/// Makes the syllables of Hangul ready for a font.
+///
+/// A syllable has a letter to start with, a vowel and maybe a letter to end
+/// with. Most syllables also have a character of their own. A font may have
+/// that one, or features which shape the letters to fit together.
+namespace pmd.shape
+
+/// The first syllable that has its own character. From there on they are in
+/// order: by the start, then by the vowel, and then by the end.
+priv const FIRST_SYLLABLE: u32 = 0xac00
+priv const LAST_SYLLABLE: u32 = 0xd7a3
+
+/// How many ends there are with none among them, and how many syllables with the
+/// same start.
+priv const SYLLABLE_ENDS: u32 = 28
+priv const SYLLABLES_OF_START: u32 = 21 * 28
+
+/// The circle that marks stand on when they are shown alone.
+priv const DOTTED_CIRCLE: u32 = 0x25cc
+
+priv fn is_start_letter(ch: u32) -> bool {
+    ch >= 0x1100 && ch <= 0x115f || ch >= 0xa960 && ch <= 0xa97c
+}
+
+priv fn is_vowel_letter(ch: u32) -> bool {
+    ch >= 0x1160 && ch <= 0x11a7 || ch >= 0xd7b0 && ch <= 0xd7c6
+}
+
+priv fn is_end_letter(ch: u32) -> bool {
+    ch >= 0x11a8 && ch <= 0x11ff || ch >= 0xd7cb && ch <= 0xd7fb
+}
+
+/// Writes each syllable as one character if the font has it, and otherwise as
+/// letters. Puts the marks for tones in front of their syllables.
+priv fn prepare_syllables(mut b: ShapeBuffer, font: Font) {
+    start_output(mut b)
+    // Where the last syllable is in the output, if there is one before a tone.
+    let start: u64 = 0
+    let end: u64 = 0
+    while b.ok && b.idx < b.info.len() {
+        let ch = b.info[b.idx].ch
+        if ch == 0x302e || ch == 0x302f {
+            if start < end && end == b.out_len {
+                put_tone(mut b, font, start)
+            } else {
+                put_lone_tone(mut b, font)
+            }
+            start = b.out_len
+            end = start
+        } else {
+            start = b.out_len
+            end = start + put_syllable(mut b, font)
+        }
+    }
+    end_output(mut b)
+}
+
+/// Puts out the syllable that starts here, or just one character if none does.
+/// Gives how many characters the syllable has then.
+priv fn put_syllable(mut b: ShapeBuffer, font: Font) -> u64 {
+    let ch = b.info[b.idx].ch
+    let next = char_ahead(b, 1)
+    if is_start_letter(ch) && is_vowel_letter(next) { return put_letters(mut b, font) }
+    if ch >= FIRST_SYLLABLE && ch <= LAST_SYLLABLE {
+        if composed_char(ch, next) is .Some(whole) {
+            if font.glyph(whole) is .Some(_) {
+                replace_chars(mut b, 2, [whole])
+                return 1
+            }
+            count_joined(mut b, b.idx, b.idx + 2)
+        }
+        let is_there = font.glyph(ch) is .Some(_)
+        // An end that does not go with the syllable goes with its letters.
+        let has_end = (ch - FIRST_SYLLABLE) % SYLLABLE_ENDS != 0
+        if !is_there || !has_end && is_end_letter(next) {
+            let len = split_syllable(mut b, font, ch, is_there)
+            if len > 0 { return len }
+        }
+        next_glyph(mut b)
+        return if is_there { 1 } else { 0 }
+    }
+    next_glyph(mut b)
+    // The circle is there for a mark to stand on.
+    if ch == DOTTED_CIRCLE { 1 } else { 0 }
+}
+
+/// The character `distance` after the current one, or 0 if the text ends before.
+priv fn char_ahead(b: ShapeBuffer, distance: u64) -> u32 {
+    let at = b.idx + distance
+    if at < b.info.len() { b.info[at].ch } else { 0 }
+}
+
+/// Puts out a syllable that is written as letters.
+priv fn put_letters(mut b: ShapeBuffer, font: Font) -> u64 {
+    let end = char_ahead(b, 2)
+    let len: u64 = if is_end_letter(end) { 3 } else { 2 }
+    count_joined(mut b, b.idx, b.idx + len)
+    let whole = composed_char(b.info[b.idx].ch, char_ahead(b, 1))
+    if len == 3 { whole = if whole is .Some(open) { composed_char(open, end) } else { .None } }
+    if whole is .Some(ch) && font.glyph(ch) is .Some(_) {
+        replace_chars(mut b, len, [ch])
+        return 1
+    }
+    next_glyphs(mut b, len)
+    mark_letters(mut b, len)
+    len
+}
+
+/// Puts out the letters of the syllable `ch`, if the font has them all. If it
+/// has the syllable too, an end after it belongs to the letters.
+priv fn split_syllable(mut b: ShapeBuffer, font: Font, ch: u32, is_there: bool) -> u64 {
+    let i = ch - FIRST_SYLLABLE
+    let end = i % SYLLABLE_ENDS
+    let letters: Vec<u32> = [
+        0x1100 + i / SYLLABLES_OF_START
+        0x1161 + i % SYLLABLES_OF_START / SYLLABLE_ENDS
+    ]
+    if end != 0 { letters.push(0x11a7 + end) }
+    for letter in letters {
+        if font.glyph(letter) is .None { return 0 }
+    }
+    replace_chars(mut b, 1, letters)
+    let len = letters.len()
+    if is_there && end == 0 {
+        next_glyph(mut b)
+        len += 1
+    }
+    mark_letters(mut b, len)
+    len
+}
+
+/// Makes one syllable of the last `len` letters that were put out.
+priv fn mark_letters(mut b: ShapeBuffer, len: u64) {
+    if !b.ok { return }
+    let start = b.out_len - len
+    for i in 0..len {
+        let info = output_at(b, start + i)
+        info.jamo = (i + 1).to_u8()
+        set_output(mut b, start + i, info)
+    }
+    merge_output_clusters(mut b, start, b.out_len)
+}
+
+/// Puts a tone before the syllable that starts at `start` in the output. One
+/// without a width stays after it: the font has drawn it to go over there.
+priv fn put_tone(mut b: ShapeBuffer, font: Font, start: u64) {
+    let has_room = has_width(font, b.info[b.idx].ch)
+    count_joined_to_output(mut b, start, b.idx)
+    next_glyph(mut b)
+    if !has_room || !b.ok { return }
+    merge_output_clusters(mut b, start, b.out_len)
+    let tone = output_at(b, b.out_len - 1)
+    let i = b.out_len - 1
+    while i > start {
+        set_output(mut b, i, output_at(b, i - 1))
+        i -= 1
+    }
+    set_output(mut b, start, tone)
+}
+
+/// Puts out a tone without a syllable, on a dotted circle if the font has one.
+priv fn put_lone_tone(mut b: ShapeBuffer, font: Font) {
+    if font.glyph(DOTTED_CIRCLE) is .None { return next_glyph(mut b) }
+    let tone = b.info[b.idx].ch
+    let is_first = has_width(font, tone)
+    replace_chars(mut b, 1, if is_first { [tone, DOTTED_CIRCLE] } else { [DOTTED_CIRCLE, tone] })
+    if !b.ok { return }
+    let at = b.out_len - if is_first { 1 } else { 2 }
+    let circle = output_at(b, at)
+    set_output(mut b, at, read_char(mut b, circle))
+}
+
+/// Whether the glyph of a character moves the pen, or there is no glyph.
+priv fn has_width(font: Font, ch: u32) -> bool {
+    if font.glyph(ch) is .Some(glyph) { glyph_advance(font, glyph) != 0 } else { true }
+}
+
+/// Turns on the features that shape letters by their place in the syllable, and
+/// turns off the one that chooses glyphs by what is around: some fonts have all
+/// their shapes of letters in it too.
+priv fn mark_places_of_letters(mut b: ShapeBuffer, plan: ShapePlan) {
+    for i in 0..b.info.len() {
+        let info = b.info[i]
+        if info.jamo > 0 { info.mask |= plan.jamo_masks[info.jamo.to_u64() - 1] }
+        if is_start_letter(info.ch) || is_vowel_letter(info.ch) || is_end_letter(info.ch) {
+            info.mask &= ~plan.alternates_mask
+        }
+        b.info[i] = info
+    }
+}

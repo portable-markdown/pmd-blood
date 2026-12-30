@@ -1,0 +1,81 @@
+namespace pmd.shape
+
+/// A font with the letters ᄀ (1), ᄂ (2), ᅡ (3), ᆨ (4) and U+11C3 (5), the
+/// character `circle` (6), the tones U+302E (7) and U+302F (8), of which the
+/// second one has no width, and the syllables 가 (9) and 각 (10). For the shape
+/// of a letter at the start of a syllable it adds 100 to the glyph, for a vowel
+/// 200, for a letter at the end 300, and 400 for a glyph that depends on others.
+priv fn hangul_font(circle: str) -> Font fails { std.NotFound } {
+    let glyphs: Vec<MadeGlyph> = [MadeGlyph {}]
+    let covered = "1 10"
+    for i in 1..=10 {
+        glyphs.push(MadeGlyph { advance: if i == 8 { 0 } else { 500 } })
+        covered.push(" $i")
+    }
+    let sums: [u64; 4] = [100, 200, 300, 400]
+    let layout = made_layout([
+        "1 DFLT 8 | 4 0 | 0 65535 4 0 1 2 3"
+        "4 calt 26 ljmo 32 tjmo 38 vjmo 44 | 0 1 3 | 0 1 0 | 0 1 2 | 0 1 1"
+        lookup_list([MadeLookup { lookup_type: 1, subtable: "1 6 $sum | $covered" } for sum in sums])
+    ])
+    let chars = "\u{1100}\u{1102}\u{1161}\u{11a8}\u{11c3}$circle\u{302e}\u{302f}가각"
+    font_of_glyphs(chars, glyphs, [MadeTable { name: "GSUB", bytes: layout }])?
+}
+
+/// The glyphs of a text in Hangul, each with its cluster.
+priv fn shaped_hangul(font: Font, text: str) -> str {
+    let out = ""
+    for g in shape(font, text, .Some(b"Hang"), []) {
+        if out != "" { out.push(" ") }
+        out.push("${g.glyph}:${g.cluster}")
+    }
+    out
+}
+
+test "letters become a syllable if the font has it" {
+    let font = hangul_font("\u{25cb}")?
+    assert shaped_hangul(font, "\u{1100}\u{1161}") == "409:0"
+    assert shaped_hangul(font, "\u{1100}\u{1161}\u{11a8}") == "410:0"
+    assert shaped_hangul(font, "가\u{11a8}가") == "410:0 409:6"
+    // A syllable has only one end, and it starts with a letter for the start.
+    assert shaped_hangul(font, "각\u{11a8}") == "410:0 4:3"
+    assert shaped_hangul(font, "\u{1161}\u{1100}") == "3:0 1:3"
+}
+
+test "a syllable that the font does not have is written as letters" {
+    let font = hangul_font("\u{25cb}")?
+    assert shaped_hangul(font, "\u{1102}\u{1161}") == "102:0 203:0"
+    assert shaped_hangul(font, "\u{1102}\u{1161}\u{11a8}") == "102:0 203:0 304:0"
+    assert shaped_hangul(font, "나") == "102:0 203:0"
+    assert shaped_hangul(font, "낙") == "102:0 203:0 304:0"
+    // No syllable has this end.
+    assert shaped_hangul(font, "\u{1100}\u{1161}\u{11c3}") == "101:0 203:0 305:0"
+    assert shaped_hangul(font, "가\u{11c3}") == "101:0 203:0 305:0"
+    // Without all its letters it stays missing.
+    assert shaped_hangul(font, "갂") == "0:0"
+    assert shaped_hangul(font, "까") == "0:0"
+}
+
+test "a tone goes before its syllable" {
+    let font = hangul_font("\u{25cb}")?
+    assert shaped_hangul(font, "가\u{302e}") == "407:0 409:0"
+    assert shaped_hangul(font, "\u{1102}\u{1161}\u{11a8}\u{302e}가")
+        == "407:0 102:0 203:0 304:0 409:12"
+    // One without a width is drawn to go over there itself.
+    assert shaped_hangul(font, "가\u{302f}") == "409:0 408:0"
+    assert shaped_hangul(font, "나\u{302f}") == "102:0 203:0 408:0"
+    // Only the first of two belongs to the syllable.
+    assert shaped_hangul(font, "가\u{302e}\u{302e}") == "407:0 409:0 407:0"
+    assert shaped_hangul(font, "\u{1100}\u{302e}") == "1:0 407:0"
+}
+
+test "a tone alone is shown with a circle" {
+    // Not every circle is there for marks.
+    let font = hangul_font("\u{25cb}")?
+    assert shaped_hangul(font, "\u{302e}") == "407:0"
+    font = hangul_font("\u{25cc}")?
+    assert shaped_hangul(font, "\u{302e}") == "407:0 406:0"
+    assert shaped_hangul(font, "\u{302f}") == "406:0 408:0"
+    assert shaped_hangul(font, "\u{25cc}\u{302e}") == "407:0 406:0"
+    assert shaped_hangul(font, "가\u{302e}\u{302e}") == "407:0 409:0 407:0 406:0"
+}

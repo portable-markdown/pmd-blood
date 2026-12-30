@@ -25,8 +25,10 @@ pub fn shape(font: Font, text: str, script: Option<[u8; 4]>, features: [Feature]
     if b.info.len() == 0 { return [] }
     let plan = shape_plan(font, script, features)
     read_text(mut b, plan.global_mask)
+    if plan.shapes_jamo { prepare_syllables(mut b, font) }
     normalize(mut b, font, !plan.shapes_jamo)
     mark_fractions(mut b, plan)
+    if plan.shapes_jamo { mark_places_of_letters(mut b, plan) }
     if plan.places_marks { find_sides_of_marks(mut b) }
     classify_glyphs(mut b, font)
     apply_lookups(mut b, font, plan.gsub, false)
