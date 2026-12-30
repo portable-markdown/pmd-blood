@@ -28,6 +28,13 @@ priv fn number_of_size(table: [u8], at: u64, size: u64) -> u32 {
     std.bytes.load_u32_be(table, at)
 }
 
+/// The number in the two, three or four bytes at `at`, or `None` past the end.
+@inline
+priv fn sized_number_at(table: [u8], at: u64, size: u64) -> Option<u64> {
+    if at + size > table.len() { return .None }
+    .Some(number_of_size(table, at, size).to_u64())
+}
+
 /// The place that the offset at `at` gives, counted from `from`. An offset of
 /// 0 gives none.
 @inline

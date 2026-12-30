@@ -180,11 +180,8 @@ priv fn read_subtable(table: [u8], at: u64, lookup_type: u64, is_gsub: bool) -> 
             is_whole_list(table, list_end(table, after, size), size, size)
         }
         .PairClasses => {
-            let first_len = value_len(std.bytes.load_u16_be(table, at + 4).to_u64())
-            let second_len = value_len(std.bytes.load_u16_be(table, at + 6).to_u64())
-            let count = std.bytes.load_u16_be(table, at + 12).to_u64()
-            count *= std.bytes.load_u16_be(table, at + 14).to_u64()
-            at + 16 + count * (first_len + second_len) <= table.len()
+            let matrix = class_matrix(table, subtable)
+            matrix.at + matrix.rows * matrix.columns * matrix.cell_len <= table.len()
         }
         .ContextCoverages => {
             coverage_offset = at + 6
@@ -237,7 +234,7 @@ priv fn usual_formats(lookup_type: u64, is_gsub: bool) -> u64 {
 priv fn has_wide_form(kind: SubtableKind) -> bool {
     kind is .SingleDelta | .SingleList | .Multiple | .Alternate | .Ligature | .ReverseChain
         | .ContextGlyphs | .ContextClasses | .ContextCoverages | .ChainGlyphs | .ChainClasses
-        | .AdjustAll | .AdjustEach
+        | .AdjustAll | .AdjustEach | .PairList | .PairClasses
 }
 
 priv fn subtable_kind(format: u64, lookup_type: u64, is_gsub: bool) -> Option<SubtableKind> {

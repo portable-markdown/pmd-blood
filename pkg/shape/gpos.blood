@@ -81,46 +81,51 @@ priv fn adjust_listed_pair(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
 ) -> bool {
     let table = source.table
+    let fields = fields_at(subtable)
+    let size = size_in(subtable)
     let .Some(second) = second_of_pair(source, mut b, mut state) else { return false }
-    let lists = number_list(table, at + 8)
-    let .Some(list) = place_in_list(table, at, lists, index) else { return false }
-    let first_format = std.bytes.load_u16_be(table, at + 4).to_u64()
-    let second_format = std.bytes.load_u16_be(table, at + 6).to_u64()
-    let len = 2 + value_len(first_format) + value_len(second_format)
+    let lists = list_for_glyphs(table, subtable, fields + 4)
+    let .Some(list) = place_in_list(table, subtable.at.to_u64(), lists, index) else {
+        return false
+    }
+    let first_format = std.bytes.load_u16_be(table, fields).to_u64()
+    let second_format = std.bytes.load_u16_be(table, fields + 2).to_u64()
+    let len = size + value_len(first_format) + value_len(second_format)
     let is_kerning = first_format & 0xff == VALUE_ADVANCE && second_format & 0xff == 0
     let glyph = b.info[second].glyph
-    let found = if is_kerning {
+    let found = if is_kerning && !subtable.is_wide {
         kerned_pair(table, list, len, glyph)
     } else {
-        listed_pair(table, list, len, glyph)
+        listed_pair(table, list, len, size, glyph)
     }
     let .Some(pair) = found else { return false }
-    adjust_pair(source, mut b, second, pair + 2, first_format, second_format)
+    adjust_pair(source, mut b, second, pair + size, first_format, second_format)
     true
 }
 
 /// Where the pair with `glyph` is in the list at `list`, whose pairs have `len`
-/// bytes each. The list may be cut off.
-priv fn listed_pair(table: [u8], list: u64, len: u64, glyph: u32) -> Option<u64> {
+/// bytes each. The glyph has the first `size` of them, and so has the count.
+/// The list may be cut off.
+priv fn listed_pair(table: [u8], list: u64, len: u64, size: u64, glyph: u32) -> Option<u64> {
     let low: u64 = 0
-    let high = number_at(table, list)?
+    let high = sized_number_at(table, list, size)?
     while low < high {
         let middle = (low + high) / 2
-        let pair = list + 2 + len * middle
-        let other = number_at(table, pair)?
+        let pair = list + size + len * middle
+        let other = sized_number_at(table, pair, size)?
         if other == glyph { return .Some(pair) }
         if other < glyph { low = middle + 1 } else { high = middle }
     }
     .None
 }
 
-/// Does the same for the most common kind of list, which has only advances of
-/// the first glyph. This one must be whole. If a glyph is in it twice, another
-/// one counts than in [[listed_pair]].
+/// Does the same for the most common kind of list, which is not wide and has
+/// only advances of the first glyph. This one must be whole. If a glyph is in it
+/// twice, another one counts than in [[listed_pair]].
 priv fn kerned_pair(table: [u8], list: u64, len: u64, glyph: u32) -> Option<u64> {
     let count = number_at(table, list)?
     if list + 2 + len * count > table.len() { return .None }
@@ -134,22 +139,44 @@ priv fn adjust_pair_of_classes(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
 ) -> bool {
     let table = source.table
+    let at = subtable.at.to_u64()
+    let fields = fields_at(subtable)
+    let far = offset_size(subtable)
     let .Some(second) = second_of_pair(source, mut b, mut state) else { return false }
-    let rows = classes_of_offset(table, at, at + 8, 2)
-    let columns = classes_of_offset(table, at, at + 10, 2)
+    let rows = classes_of_offset(table, at, fields + 4, far)
+    let columns = classes_of_offset(table, at, fields + 4 + far, far)
     let row = class_of_glyph(table, rows, b.info[b.idx].glyph)
     let column = class_of_glyph(table, columns, b.info[second].glyph)
-    let row_len = std.bytes.load_u16_be(table, at + 14).to_u64()
-    if row >= std.bytes.load_u16_be(table, at + 12) || column >= row_len { return false }
-    let first_format = std.bytes.load_u16_be(table, at + 4).to_u64()
-    let second_format = std.bytes.load_u16_be(table, at + 6).to_u64()
-    let len = value_len(first_format) + value_len(second_format)
-    let cell = at + 16 + len * (row_len * row.to_u64() + column.to_u64())
+    let matrix = class_matrix(table, subtable)
+    if row >= matrix.rows || column >= matrix.columns { return false }
+    let first_format = std.bytes.load_u16_be(table, fields).to_u64()
+    let second_format = std.bytes.load_u16_be(table, fields + 2).to_u64()
+    let cell = matrix.at + matrix.cell_len * (matrix.columns * row.to_u64() + column.to_u64())
     adjust_pair(source, mut b, second, cell, first_format, second_format)
     true
+}
+
+/// The values for all pairs of classes, row by row.
+@derive(Copy)
+priv struct ClassMatrix { at: u64, rows: u64, columns: u64, cell_len: u64 }
+
+/// The matrix of a subtable for pairs of classes. The table may end before it
+/// does.
+@inline
+priv fn class_matrix(table: [u8], subtable: Subtable) -> ClassMatrix {
+    let fields = fields_at(subtable)
+    let counts = fields + 4 + 2 * offset_size(subtable)
+    let first_format = std.bytes.load_u16_be(table, fields).to_u64()
+    let second_format = std.bytes.load_u16_be(table, fields + 2).to_u64()
+    ClassMatrix {
+        at: counts + 4
+        rows: std.bytes.load_u16_be(table, counts).to_u64()
+        columns: std.bytes.load_u16_be(table, counts + 2).to_u64()
+        cell_len: value_len(first_format) + value_len(second_format)
+    }
 }
 
 /// Moves the current glyph and the one at `second` by the two values at `at`.

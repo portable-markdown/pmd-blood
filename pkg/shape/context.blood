@@ -224,8 +224,7 @@ priv fn fits_ahead(
 /// Whether a list in a rule has `number` at this index. The table may end before
 /// the list does.
 priv fn rule_wants(table: [u8], list: NumberList, index: u64, number: u32) -> bool {
-    let at = list.at + list.size * index
-    at + list.size <= table.len() && number_of_size(table, at, list.size) == number
+    sized_number_at(table, list.at + list.size * index, list.size) == .Some(number.to_u64())
 }
 
 /// The rows of a rule: for the glyphs before, for those that the rule is about
