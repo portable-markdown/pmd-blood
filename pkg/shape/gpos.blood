@@ -223,14 +223,13 @@ priv fn join_letters(
     index: u64,
 ) -> bool {
     let table = source.table
-    let from = subtable.at.to_u64()
-    let .Some(start) = joining_point(table, from, 2 * index) else { return false }
+    let .Some(start) = joining_point(table, subtable, 2 * index) else { return false }
     let row = GlyphRow { kind: .Seen }
     let found = find_previous(source, mut b, state, row, 0, b.idx, false)
     let .Some(before) = found else { return false }
     let glyph = b.info[before].glyph
     let .Some(other) = coverage_index(table, subtable.coverage, glyph) else { return false }
-    let .Some(end) = joining_point(table, from, 2 * other + 1) else { return false }
+    let .Some(end) = joining_point(table, subtable, 2 * other + 1) else { return false }
     let at = b.idx
     count_joined(mut b, before, at + 1)
     b.positions[before].advance = end.x.saturating_add(b.positions[before].x)
@@ -254,10 +253,13 @@ priv const LAST_ON_LINE: u32 = 1
 
 /// Where a glyph is joined, by the number of the offset: each glyph has one for
 /// its start and one for its end.
-priv fn joining_point(table: [u8], from: u64, number: u64) -> Option<Anchor> {
-    let count = 2 * std.bytes.load_u16_be(table, from + 4).to_u64()
-    if number >= count || from + 6 + 2 * count > table.len() { return .None }
-    anchor_at(table, place_at(table, from, from + 6 + 2 * number)?)
+priv fn joining_point(table: [u8], subtable: Subtable, number: u64) -> Option<Anchor> {
+    let size = size_in(subtable)
+    let fields = fields_at(subtable)
+    let count = 2 * number_of_size(table, fields, size).to_u64()
+    let list = fields + size
+    if number >= count || list + size * count > table.len() { return .None }
+    anchor_at(table, place_by_offset(table, subtable.at.to_u64(), list + size * number, size)?)
 }
 
 /// Hangs a letter on another one, `y` higher than it.

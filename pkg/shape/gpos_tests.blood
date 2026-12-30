@@ -146,6 +146,13 @@ test "letters are joined as in handwriting" {
     assert placed(font, [1, 2, 3, 3, 1]) == "80:0:-27 85:-5:-20 100:0:0 100:0:0 100:0:0"
 }
 
+test "a wide subtable joins large letters" {
+    let points = [wide_coverage([5, 70000]), "1 80 10", "1 5 3"]
+    let subtable = with_parts("2 @0:4 2:3 0:3 @1:3 @2:3 0:3", points)
+    let places = placed_by_wide(3, subtable, [5, 70000, 5, 4464])?
+    assert places == "80:0:0 95:-5:7 100:0:0 100:0:0"
+}
+
 test "a joined letter can be joined again" {
     // First all hang on the first one, and then on the last one.
     let font = font_with_gpos([joining_lookup(0), joining_lookup(1)], [])?
