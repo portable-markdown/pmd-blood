@@ -1,0 +1,686 @@
+/// A Markdown file is compiled to a valid PMD file that says the same.
+namespace pmd.compile
+
+priv const CHART: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\">\n  <rect width=\"10\" height=\"10\"/>\n</svg>\n"
+
+/// The files beside the Markdown file and the style sheet of the tests.
+priv layer Files.Beside: Files {
+    fn read(origin: Origin, path: str) -> Vec<u8> fails { Unread } {
+        if origin is .Style {
+            return match path {
+                "serif-regular.ttf" => SERIF_REGULAR.to_vec()
+                "serif-bold.ttf" => SERIF_BOLD.to_vec()
+                "OFL.txt" => b"SIL OPEN FONT LICENSE".to_vec()
+                _ => fail Unread { why: "no such file" }
+            }
+        }
+        match path {
+            "chart.svg" | "img/my chart.svg" => std.bytes.of_str(CHART)
+            "marker.svg" => std.bytes.of_str(CHART.replace("</svg>", "<!--\n%PMD:end\n-->\n</svg>"))
+            "dot.png" => b"\x89PNG\r\n\x1a\n".to_vec()
+            "notes.txt" => b"notes".to_vec()
+            _ => fail Unread { why: "no such file" }
+        }
+    }
+}
+
+priv fn compiled_with(markdown: str, style: Option<view str>) -> Compiled fails { Error } {
+    provide { Files.Beside } { compile(markdown, style)? }
+}
+
+priv fn compiled(markdown: str) -> Compiled fails { Error } { compiled_with(markdown, .None)? }
+
+/// Why the Markdown is not compiled.
+priv fn compile_refusal(markdown: str, style: Option<view str>) -> Error {
+    match (try compiled_with(markdown, style)) {
+        .Ok(_) => Error { line: .None, text: "it is compiled" }
+        .Err(e) => Error { line: e.line, text: e.text.clone() }
+    }
+}
+
+/// The section of the file after the marker `name`, without its last line
+/// end.
+priv fn section_text(file: str, name: str) -> str fails { Error } {
+    let marker = "%PMD:$name\n"
+    let .Some(found) = std.text.find_sub_in(file, 0, file.len(), marker) else {
+        fail Error { line: .None, text: "no $name section" }
+    }
+    let start = found + marker.len()
+    if std.text.matches_at(file, start, "%PMD:") { return "" }
+    let end = std.text.find_sub_in(file, start, file.len(), "\n%PMD:") ?? start
+    file[start..end].clone()
+}
+
+/// The body that the Markdown is compiled to.
+priv fn compiled_body(markdown: str) -> str fails { Error } { section_text(compiled(markdown)?.text, "body")? }
+
+/// The meta section that the Markdown is compiled to.
+priv fn compiled_meta(markdown: str) -> str fails { Error } { section_text(compiled(markdown)?.text, "meta")? }
+
+/// The notes on the compiling of the Markdown, as `line: text`.
+priv fn compile_notes(markdown: str) -> Vec<str> fails { Error } {
+    ["${note.line}: ${note.text}" for note in compiled(markdown)?.notes]
+}
+
+/// The ids of the assets of the file.
+priv fn asset_ids(file: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    let marker = "%PMD:asset "
+    for line in file.split_views("\n") {
+        if !line.starts_with(marker) { continue }
+        let end = line.skip_bytes(marker.len(), { c => c != ' ' })
+        ids.push(line[marker.len()..end].clone())
+    }
+    ids
+}
+
+/// The number of pages that the file is laid out on.
+priv fn page_count(file: str) -> u64 fails { pmd.Error } {
+    let doc = pmd.parse(file)?
+    if pmd.check(doc).get_cloned(0) is .Some(problem) { fail problem }
+    pmd.layout.layout(doc)?.pages.len()
+}
+
+test "the loose forms of markdown are written in the one form of pmd" {
+    let cases: Vec<(str, str)> = [
+        ("Title\n=====\n\nPart\n----", "# Title\n\n## Part"),
+        ("# Title #", "# Title"),
+        ("_a_ __b__ ___c___ *d* **e**", "*a* **b** ***c*** *d* **e**"),
+        ("a\nlazy\n> quote\nlazy", "a\nlazy\n\n> quote\n> lazy"),
+        ("* a\n* b\n\n+ c\n- d", "- a\n- b\n\n* c\n\n- d"),
+        ("- a\n    - b\n\n      c\n- d", "- a\n  - b\n\n    c\n- d"),
+        ("- a\n\n  b\n- c", "- a\n\n  b\n\n- c"),
+        ("3) a\n4) b", "3. a\n4. b"),
+        ("    code\n\ntext", "```\ncode\n```\n\ntext"),
+        ("~~~rust\nfn a() {}\n~~~", "```rust\nfn a() {}\n```"),
+        ("***\n\n___", "---\n\n---"),
+        ("a  \nb\\\nc", "a\\\nb\\\nc"),
+        (
+            "[a][r] [r] [b](<https://x.test/a b> 'title')\n\n[r]: https://x.test/r",
+            "[a](https://x.test/r) [r](https://x.test/r) [b](https://x.test/a%20b \"title\")",
+        ),
+        ("<https://x.test> <a@x.test>", "<https://x.test> <a@x.test>"),
+        ("a | b\n-|:-:\n1 | 2 | 3\n4", "| a | b |\n|---|:-:|\n| 1 | 2 |\n| 4 |  |"),
+        ("&copy; &amp; &#8212; AT&T", "© & — AT&T"),
+        // An attribute block ends a heading as it does in PMD, and nothing
+        // else in braces is one.
+        ("# A {#top .wide lang=en}\n\nB {#b}\n===", "# A {#top .wide lang=en}\n\n# B {#b}"),
+        (
+            "### GET /users/{id}\n\n# Set {a, b}\n\n# C \\{#c}",
+            "### GET /users/\\{id}\n\n# Set \\{a, b}\n\n# C \\{#c}",
+        ),
+        (
+            "> [!NOTE]\n> Mind it.\n\n> [!CAUTION]\n> Hot.",
+            "::: note\nMind it.\n:::\n\n::: note {.caution}\nHot.\n:::",
+        ),
+    ]
+    for case in cases { assert compiled_body(case.0)? == case.1 }
+}
+
+test "text that pmd would read as markup is escaped" {
+    let cases: Vec<(str, str)> = [
+        // A directive, a section marker and an attribute block mean nothing
+        // in Markdown, and have to mean nothing in what is written.
+        (":::\n:: note\n:x[y] :page{of=a}", "\\:::\n\\:: note\n\\:x[y] \\:page{of=a}"),
+        ("%PMD:end", "\\%PMD:end"),
+        ("| a |\n|---|\n| < |", "| a |\n|---|\n| < |"),
+        ("\\# a\n\\- b\n1\\. c\n\\> d\n\\| e", "\\# a\n\\- b\n1\\. c\n\\> d\n\\| e"),
+        ("a\\*b\\* \\[c\\](d) \\`e\\`", "a\\*b\\* [c\\](d) \\`e\\`"),
+        // What PMD has no syntax for is the text it is.
+        ("$$b$$ H^2^O [^none]", "$$b$$ H^2^O [^none]"),
+        ("- [ ] a\n- [x] b", "- [ ] a\n- [x] b"),
+    ]
+    for case in cases { assert compiled_body(case.0)? == case.1 }
+}
+
+test "struck text is written between two tildes" {
+    let cases: Vec<(str, str)> = [
+        ("Was ~~20~~ now ~15~.", "Was ~~20~~ now ~~15~~."),
+        ("~~*a* and `b`~~", "~~*a* and `b`~~"),
+        ("| a |\n|---|\n| ~~b~~ |", "| a |\n|---|\n| ~~b~~ |"),
+        // A tilde that strikes nothing is text, and is written as text.
+        ("a ~ b ~~~ c", r"a \~ b \~\~\~ c"),
+        (r"about \~5 and ~~~~", r"about \~5 and \~\~\~\~"),
+        // One tilde between two characters of a word strikes nothing for
+        // the reader of the Markdown.
+        ("H~2~O", r"H\~2\~O"),
+    ]
+    for case in cases {
+        assert compiled_body(case.0)? == case.1
+        assert compile_notes(case.0)?.is_empty()
+    }
+    // That reader lets two tildes open after a word and before punctuation,
+    // where they open nothing in PMD.
+    let stuck = compile_refusal("a~~!b~~", .None)
+    assert stuck.line == .Some(1)
+    assert stuck.text.contains("struck text starts or ends")
+}
+
+test "a task list is written with its boxes" {
+    let cases: Vec<(str, str)> = [
+        ("- [ ] a\n- [x] b\n- c", "- [ ] a\n- [x] b\n- c"),
+        ("* [X] a", "- [x] a"),
+        ("1. [ ] a\n2. [x] b", "1. [ ] a\n2. [x] b"),
+        ("- [ ] a\n  - [x] b", "- [ ] a\n  - [x] b"),
+        ("- [ ] a\n\n  b", "- [ ] a\n\n  b"),
+        ("- [ ]", "- [ ]"),
+        ("- [x]\n- a", "- [x]\n- a"),
+        ("- [ ]\n  > a", "- [ ]\n  > a"),
+        ("- [x] # a", "- [x] \\# a"),
+        // A heading of the item, which the reader of the Markdown gives
+        // the box of, is under the box.
+        ("- [ ] a\n  ---", "- [ ]\n  ## a"),
+        // Brackets that are no box are text, and stay text.
+        ("- [-] a\n- [ ]b", "- [-] a\n- [ ]b"),
+        (r"- \[ ] a", r"- \[ ] a"),
+        ("-\n  [x] a", r"- \[x] a"),
+    ]
+    for case in cases {
+        assert compiled_body(case.0)? == case.1
+        assert compile_notes(case.0)?.is_empty()
+    }
+    // The brackets are the box, though a definition has their name, and
+    // the definition is then one that nothing names.
+    let named = "- [x] a\n\n[x]: https://a.example/"
+    assert compiled_body(named)? == "- [x] a"
+    assert compile_notes(named)?.len() == 1
+}
+
+test "an address in the text is written as a link and noted" {
+    // GitHub Flavored Markdown makes a link of an address that the text
+    // holds as it is, and CommonMark and PMD read it as text.
+    let bare = "See https://a.example/b, www.a.example and me@a.example.\n\n| a |\n|---|\n| (http://a.example) |"
+    assert compiled_body(bare)?
+        == "See <https://a.example/b>, [www.a.example](http://www.a.example) and <me@a.example>.\n\n| a |\n|---|\n| (<http://a.example>) |"
+    assert compile_notes(bare)? == [
+        "1: the address `https://a.example/b` is written as a link",
+        "1: the address `www.a.example` is written as a link",
+        "1: the address `me@a.example` is written as a link",
+        "5: the address `http://a.example` is written as a link",
+    ]
+    // In emphasis and at the start of a line too. What is a link, code or
+    // an address between `<` and `>` already is left as it is.
+    let marked = "*https://a.example* ~~me@a.example~~\nwww.a.example [https://b.example](https://c.example) `https://d.example` <https://e.example>"
+    assert compiled_body(marked)?
+        == "*<https://a.example>* ~~<me@a.example>~~\n[www.a.example](http://www.a.example) [https://b.example](https://c.example) `https://d.example` <https://e.example>"
+    assert compile_notes(marked)?.len() == 3
+    // After a letter, a quote or a code span it is text, and so is one
+    // with no period in its host.
+    let beside = "xhttps://a.example \"https://a.example\" `a`https://a.example http://localhost:3000"
+    assert compiled_body(beside)? == beside
+    assert compile_notes(beside)?.is_empty()
+    // Where the link could not be written, the address stays the text it
+    // is: emphasis that touches a word cannot start with `<`.
+    let stuck = "a*https://a.example*b"
+    assert compiled_body(stuck)? == stuck
+    assert compile_notes(stuck)?.is_empty()
+}
+
+test "a footnote is a directive that its reference links to" {
+    let two = "Said[^1] and done[^a b].\n\n[^1]: By *whom*.\n\n    And when.\n\n[^a b]:\n    - a list"
+    assert compiled_body(two)?
+        == "Said[\\[1\\]](#fn-1) and done[\\[a b\\]](#fn-a-b).\n\n::: footnote {#fn-1}\n[1] By *whom*.\n\nAnd when.\n:::\n\n::: footnote {#fn-a-b}\n[a b]\n\n- a list\n:::"
+    assert page_count(compiled(two)?.text)? == 1
+
+    // Each has an id of its own, though ASCII has not all of its name. The
+    // case of the letters does not count.
+    let many = "a[^\u{e9}] b[^\u{fc}] c[^x y] d[^x-y] e[^Z]\n\n[^\u{fc}]: U\n\n[^\u{e9}]: E\n\n[^x-y]: 2\n\n[^x y]: 1\n\n[^z]: 3\n\n[^Z]: 4"
+    let lines = compiled_body(many)?.split("\n")
+    assert lines[0]
+        == "a[\\[\u{e9}\\]](#fn-note) b[\\[\u{fc}\\]](#fn-note-2) c[\\[x y\\]](#fn-x-y) d[\\[x-y\\]](#fn-x-y-2) e[\\[Z\\]](#fn-Z)"
+    let heads: Vec<str> = []
+    for line in lines[1..] {
+        if !line.is_empty() && line != ":::" { heads.push(line.clone()) }
+    }
+    assert heads == [
+        "::: footnote {#fn-note-2}",
+        "[\u{fc}] U",
+        "::: footnote {#fn-note}",
+        "[\u{e9}] E",
+        "::: footnote {#fn-x-y-2}",
+        "[x-y] 2",
+        "::: footnote {#fn-x-y}",
+        "[x y] 1",
+        "::: footnote {#fn-Z}",
+        "[z] 3",
+        "::: footnote {#fn-Z-2}",
+        "[Z] 4",
+    ]
+    assert compile_notes(many)?
+        == ["13: a second footnote `Z` is kept, and what refers to it leads to the first"]
+}
+
+test "html is text but for comments and line breaks" {
+    let tags = "a<br>b <!-- c --> <b>d</b>\n\n<!-- e -->\n\n<div>\nf\n</div>"
+    // A tag has a backslash before it, so that it is text in the file too.
+    assert compiled_body(tags)? == "a\\\nb  \\<b>d\\</b>\n\n\\<div>\nf\n\\</div>"
+    assert compile_notes(tags)? == [
+        "1: a comment in HTML is left out",
+        "1: HTML is kept as the text it is",
+        "3: a comment in HTML is left out",
+        "5: HTML is kept as the text it is",
+    ]
+    // White space that `<pre>` shows is lost in a paragraph.
+    let lost = "HTML is kept as the text it is, but `<pre>` loses its blank lines and the spaces before its lines"
+    let kept = "HTML is kept as the text it is"
+    let cases: Vec<(str, str)> = [
+        ("<pre>\na\n\nb\n</pre>", lost.clone()),
+        ("<PRE class=x>\n  a\n</PRE>", lost),
+        ("<pre>\na\nb\n</pre>\n", kept.clone()),
+        ("<div>\n  a\n</div>", kept),
+    ]
+    for case in cases { assert compile_notes(case.0)? == ["1: ${case.1}"] }
+}
+
+test "a space that does not break is kept" {
+    // It is a character of the text, at the ends of a line as well.
+    let markdown = "&nbsp;&nbsp;a&nbsp;\n&nbsp;b\n\n&nbsp;\n\n- &nbsp;\n\n| a |\n|---|\n| &nbsp;c |\n\n# &nbsp;d\n\n*&nbsp;e&nbsp;*"
+    assert compiled_body(markdown)?.replace("\u{a0}", "~")
+        == "~~a~\n~b\n\n~\n\n- ~\n\n| a |\n|---|\n| ~c |\n\n# ~d\n\n~*e*~"
+    assert page_count(compiled(markdown)?.text)? == 1
+}
+
+test "a line break with no place is noted" {
+    // A cell and a heading are on one line.
+    let placed = "# A<br>b\n\n| c |\n|---|\n| d<br/>*e<BR>f* |\n\ng  \nh\n==="
+    assert compiled_body(placed)? == "# A b\n\n| c |\n|---|\n| d *e f* |\n\n# g h"
+    assert compile_notes(placed)? == [
+        "1: a line break in a heading is a space",
+        "5: a line break in a table cell is a space",
+        "7: a line break in a heading is a space",
+    ]
+    // On its own it is no text of the page.
+    let alone = "a\n\n<br>\n\n<br /> <br>\n\n<br>\n<br>\n\nb<br>\n"
+    assert compiled_body(alone)? == "a\n\nb"
+    let left_out = "a line break with no text beside it is left out"
+    let lines: [u64; 3] = [3, 5, 7]
+    assert compile_notes(alone)? == ["$line: $left_out" for line in lines]
+}
+
+test "a code block with no closing line is closed and noted" {
+    let open = "> ```\n> a\n\nb\n\n```\nc\n```\n\n~~~~ sh\nd\n~~~\n\n"
+    assert compiled_body(open)? == "> ```\n> a\n> ```\n\nb\n\n```\nc\n```\n\n```sh\nd\n~~~\n\n```"
+    assert compile_notes(open)? == [
+        "1: a code block with no closing line is closed after line 2",
+        "10: a code block with no closing line is closed after line 13",
+    ]
+    // White space after the closing line is no part of it, tabs included.
+    // It is in the text of a block that the line does not close.
+    let spaced = "```\na\n```\t\n\nb\n\n> ~~~~\n> ```\t\n> ~~~~ \t\n\nc\n    ```\t\t\nd"
+    assert compiled_body(spaced)? == "```\na\n```\n\nb\n\n> ````\n> ```\t\n> ````\n\nc\n\\`\\`\\`\nd"
+    assert compile_notes(spaced)?.is_empty()
+}
+
+test "a definition that is left out is noted" {
+    // A link is written with its target, so no definition is in the body.
+    let markdown = "See [the spec][SPEC] and [c  d][].\n\n[spec]: to:spec\n[Spec]: to:other\n[old]: to:old \"t\"\n[C D]:\n  to:c\n\n- [c d]: to:third\n  [spec]: to:fourth\n"
+    assert compiled_body(markdown)? == "See [the spec](to:spec) and [c  d](to:c).\n\n-"
+    assert compile_notes(markdown)? == [
+        "4: a second definition of a name is left out",
+        "5: a definition that no link and no image names is left out",
+        "9: a second definition of a name is left out",
+        "10: a second definition of a name is left out",
+    ]
+    // With every definition named once, there is nothing to say.
+    assert compile_notes("[a] and [x][B]\n\n[a]: to:a\n[b]: to:b")?.is_empty()
+}
+
+test "a table row that is filled or cut is noted" {
+    // A row is written with a cell for each column, as it is read.
+    let markdown = "| Item | Qty | Price |\n|:--|--:|--:|\n| Paper | 2 |\n| Ink | 1 | 9.00 | extra |\n| Pens | 3 | 4.50 |\n"
+    assert compiled_body(markdown)?
+        == "| Item | Qty | Price |\n|:--|--:|--:|\n| Paper | 2 |  |\n| Ink | 1 | 9.00 |\n| Pens | 3 | 4.50 |"
+    assert compile_notes(markdown)? == [
+        "3: a table row with fewer cells than the table has columns is filled with empty cells",
+        "4: a table row with more cells than the table has columns is cut: the cells that have no column are left out",
+    ]
+    // A pipe that is text makes a cell more: the note is where it is.
+    assert compile_notes("Type | Use\n--- | ---\n`a | b` | either\n`a \\| b` | either\n")? == [
+        "3: a table row with more cells than the table has columns is cut: the cells that have no column are left out",
+    ]
+    // A delimiter row under a row of other cells makes no table.
+    assert compile_notes("| a | b |\n|---|\n| 1 |\n")?.is_empty()
+}
+
+test "a table is written with a pipe at both ends of every row" {
+    // The Markdown needs neither, and a document needs both.
+    let table = "Item | Qty\n--- | --:\nPaper | 2\n| Ink | 1\nPens | 3 |\n"
+    assert compiled_body(table)? == "| Item | Qty |\n|---|--:|\n| Paper | 2 |\n| Ink | 1 |\n| Pens | 3 |"
+    assert compile_notes(table)?.is_empty()
+    // The reader has such a table at the start of a paragraph only. Under
+    // other lines its rows are text, and are written to be read as text.
+    assert compiled_body("Sizes:\nItem | Qty\n--- | --:\n")? == "Sizes:\nItem | Qty\n\\--- | --:"
+}
+
+test "the front matter is the meta section" {
+    let whole = "---\ntitle: \"On: colons\"\nauthors: [Ada, 'Charles B.']\nkeywords:\n  - one\n  - two\ndate: 2026-12-12\nlang: en\nCustom_Key: yes\n---\n\n# Not the title\n"
+    let file = compiled(whole)?.text
+    assert section_text(file, "meta")?
+        == "title: On: colons\nauthor: Ada\nauthor: Charles B.\nkeyword: one\nkeyword: two\ndate: 2026-12-12\nlang: en\ncustom-key: yes"
+    assert section_text(file, "body")? == "# Not the title"
+    assert compile_notes(whole)?.is_empty()
+
+    // An author under `author` and under `authors` is one author.
+    let twice = "---\ntitle: T\nauthor: Ada\nauthors: [Ada, Charles]\nkeyword: a\nkeywords: [b, a]\n---\ntext"
+    assert compiled_meta(twice)? == "title: T\nauthor: Ada\nauthor: Charles\nkeyword: a\nkeyword: b"
+    assert compile_notes(twice)?.is_empty()
+
+    // Text on the lines under its key is one line, as YAML reads it after
+    // `>`. Where YAML keeps a line end, a note says that it is a space.
+    let under = "---\ntitle: T\ndescription: >\n  A long\n  \"text\": here.\nsummary: |- # kept\n  One\n  two\nabstract: >\n  One\n\n  two\nlang: en\n---\ntext"
+    assert compiled_meta(under)?
+        == "title: T\ndescription: A long \"text\": here.\nsummary: One two\nabstract: One two\nlang: en"
+    assert compile_notes(under)? == [
+        "6: the lines of `summary` are one line in its entry, with a space between them",
+        "9: the lines of `abstract` are one line in its entry, with a space between them",
+    ]
+    // A greater-than sign with text after it is a value as any other, and
+    // text that is not there is no entry.
+    let marked = "---\ntitle: T\nnote: > 3\ndescription: >\nlang: en\n---\ntext"
+    assert compiled_meta(marked)? == "title: T\nnote: > 3\nlang: en"
+    assert compile_notes(marked)?
+        == ["4: `description: ` is not a meta entry that PMD holds: it is left out"]
+
+    // A value is what YAML says: with what a backslash writes in quotes, and
+    // up to a comment. A list may go on over lines.
+    let quoted = "---\ntitle: \"A \\\"q\\\" \\u00e9\\tb\" # a comment\nauthor: 'It''s'\nkeywords: [\"b, c\", 'd]', e # no\n  , f]\nnote: C# and #1\nurl: https://a.test/#x\nlist: # below\n  - \"x: y\"\n---\ntext"
+    assert compiled_meta(quoted)?
+        == "title: A \"q\" \u{e9} b\nauthor: It's\nkeyword: b, c\nkeyword: d]\nkeyword: e\nkeyword: f\nnote: C# and\nurl: https://a.test/#x\nlist: x: y"
+    let comment = "a comment in the front matter is left out"
+    let lines: [u64; 4] = [2, 4, 6, 8]
+    assert compile_notes(quoted)? == ["$line: $comment" for line in lines]
+    // Quotes and brackets that end before the text does are of the text.
+    let early = "---\ntitle: \"A\" and \"B\"\nnote: [draft] of C\n---\ntext"
+    assert compiled_meta(early)? == "title: \"A\" and \"B\"\nnote: [draft] of C"
+    assert compile_notes(early)?.is_empty()
+    // What is not text is left out.
+    let nested = "---\ntitle: T\nauthor: {name: Ada}\nauthors:\n  - name: Ada\n    email: a\n  - Charles\nkeywords: [a, {b: c}, [d, e]]\n---\ntext"
+    assert compiled_meta(nested)? == "title: T\nauthor: Charles\nkeyword: a"
+    let not_text = "is not text: it is left out"
+    assert compile_notes(nested)? == [
+        "3: a value of `author` $not_text",
+        "5: a value of `authors` $not_text",
+        "6: this line of the front matter is not `key: value`: it is left out",
+        "8: a value of `keywords` $not_text",
+    ]
+
+    // What PMD would refuse is left out, and said.
+    let refused = "---\ndate: 12 December 2026\ntitle: A\ntitle: B\nnested:\n  key: value\n9lives: no\n---\ntext"
+    assert compiled_meta(refused)? == "title: A"
+    assert compile_notes(refused)? == [
+        "2: `date: 12 December 2026` is not a meta entry that PMD holds: it is left out",
+        "4: a file has one `title`: this one is left out",
+        "6: this line of the front matter is not `key: value`: it is left out",
+        "7: `9lives: no` is not a meta entry that PMD holds: it is left out",
+    ]
+}
+
+test "only the top of a file is front matter" {
+    // Blank lines may stand before it, spaces after its hyphens, and a line
+    // of three periods ends it too.
+    let tops: [str; 5] = [
+        "---\ntitle: T\n---\ntext",
+        "\n \n---  \ntitle: T\n---\t\ntext",
+        "---\n# what this is\n\"title\": T\n...\ntext",
+        "---\r\ntitle: T\r\n---\r\ntext",
+        "---\ntitle: T\n---",
+    ]
+    for top in tops { assert compiled_meta(top)? == "title: T" }
+    // A pair of rules with text between them is what CommonMark says.
+    let rules = "---\ntitle: T\n---\nOne.\n\n---\nTwo.\n\n## Three\n\n---\n\n---\nkey: value\n---\n"
+    assert compiled_meta(rules)? == "title: T"
+    assert compiled_body(rules)? == "One.\n\n---\n\nTwo.\n\n## Three\n\n---\n\n---\n\n## key: value"
+    assert compile_notes(rules)?.is_empty()
+    // So it is at the top, if it does not start with an entry.
+    let cases: Vec<(str, str)> = [
+        ("---\n## A\n---\nb", "---\n\n## A\n\n---\n\nb"),
+        ("---\n**Note:** a\n\n---\n", "---\n\n**Note:** a\n\n---"),
+        ("---\n\nkey: a\n\n---\n", "---\n\nkey: a\n\n---"),
+        ("---\nkey: a\n", "---\n\nkey: a"),
+        ("---\n---\nkey: a\n---\n", "---\n\n---\n\n## key: a"),
+        ("----\nkey: a\n---\n", "---\n\n## key: a"),
+        ("text\n\n---\nkey: a\n...\n", "text\n\n---\n\nkey: a\n..."),
+    ]
+    for case in cases { assert compiled_body(case.0)? == case.1 }
+    // The lines of what follows are the lines of the file.
+    assert compile_notes("\n---\ntitle: T\n---\n\n<b>")? == ["6: HTML is kept as the text it is"]
+}
+
+test "the title is the first heading if the front matter has none" {
+    assert compiled_meta("Intro.\n\n# The *first* heading\n\n# The second")? == "title: The first heading"
+    let file = compiled("No heading.")?.text
+    assert file.starts_with("%PMD-0.1\n%PMD:meta\n%PMD:body\nNo heading.\n%PMD:style\n")
+}
+
+test "an image in a file is embedded" {
+    let file = compiled("![A chart](chart.svg) ![Again](chart.svg \"title\")\n\n![Spaced](img/my%20chart.svg) ![](dot.png)")?.text
+    assert section_text(file, "body")?
+        == "![A chart](asset:chart) ![Again](asset:chart \"title\")\n\n![Spaced](asset:my-chart) ![](asset:dot)"
+    assert asset_ids(file) == ["chart", "my-chart", "dot", "serif-regular"]
+    assert section_text(file, "asset chart image/svg+xml utf8")? == CHART.trim_end()
+    assert section_text(file, "asset dot image/png base64")? == "iVBORw0KGgo="
+
+    // One that is elsewhere is a link, and one that cannot be read is an error.
+    let remote = "text\n\n![Remote](https://x.test/a.png) ![](https://x.test/b.png)"
+    assert compiled_body(remote)? == "text\n\n[Remote](https://x.test/a.png) <https://x.test/b.png>"
+    assert compile_notes(remote)?.len() == 2
+    let missing = compile_refusal("text\n\n![x](missing.png)", .None)
+    assert "$missing" == "3: image `missing.png`: no such file"
+    let other = compile_refusal("![x](notes.txt)", .None)
+    assert "$other" == "1: image `notes.txt` is not a PNG, JPEG or SVG image"
+}
+
+test "a badge is the text of its link" {
+    let badges = "[![Build](https://x.test/b.svg)](https://x.test/run)\n[![](https://x.test/c.svg)](https://x.test/c)\n[![Local](https://x.test/d.svg)](docs/d.md)"
+    assert compiled_body(badges)?
+        == "[Build](https://x.test/run)\n[https://x.test/c.svg](https://x.test/c)\n[Local](https://x.test/d.svg)"
+    assert compile_notes(badges)? == [
+        "1: the image at `https://x.test/b.svg` is not in a file to embed: only its text is left, in the link to `https://x.test/run`",
+        "2: the image at `https://x.test/c.svg` is not in a file to embed: only its address is left, in the link to `https://x.test/c`",
+        "3: the link to `docs/d.md` is left as its text: a PMD file has nothing to resolve a relative link against",
+        "3: the image at `https://x.test/d.svg` is not in a file to embed: it is left as a link",
+    ]
+}
+
+test "a note names the line of what it is about" {
+    let markdown = "Text [a](a.md)\n*and [a](a.md)\n[b\nc](b.md)*, <a name=x></a>\n![i](to:i) www.a.test\nor www.a.test www.b.test\n> www.a.test/x\\_y\n> www.c.test\n\n| [d](a.md) |\n|---|\n| www.d.test |\n| ![e](to:i) |\n\n- [a](a.md)"
+    let lines: Vec<str> = []
+    for note in compile_notes(markdown)? {
+        let parts = note.split("`")
+        lines.push("${parts[0]}`${parts[1]}")
+    }
+    assert lines == [
+        "1: the link to `a.md",
+        "2: the link to `a.md",
+        "3: the link to `b.md",
+        "4: the name `x",
+        "5: the image at `to:i",
+        "5: the address `www.a.test",
+        "6: the address `www.a.test",
+        "6: the address `www.b.test",
+        // An address with a backslash in it is at the start of its text,
+        // and so is one after it.
+        "7: the address `www.a.test/x_y",
+        "7: the address `www.c.test",
+        "10: the link to `a.md",
+        "12: the address `www.d.test",
+        "13: the image at `to:i",
+        "15: the link to `a.md",
+    ]
+    assert compile_refusal("a\nb\n![x](none.png)", .None).line == .Some(3)
+}
+
+test "a link to a heading gives the heading its id" {
+    let markdown = "# Getting started\n\n## Getting started\n\n## Named {#here}\n\n## Unlinked\n\n[one](#getting-started) [two](#getting-started-1) [three](#here) [four](#nowhere) [five](other.md) [six](#)"
+    assert compiled_body(markdown)?
+        == "# Getting started {#getting-started}\n\n## Getting started {#getting-started-1}\n\n## Named {#here}\n\n## Unlinked\n\n[one](#getting-started) [two](#getting-started-1) [three](#here) four five six"
+    assert compile_notes(markdown)? == [
+        "9: the link to `#nowhere` is left as its text: no heading and no `<a>` has that name",
+        "9: the link to `other.md` is left as its text: a PMD file has nothing to resolve a relative link against",
+        "9: the link to `#` is left as its text: no heading and no `<a>` has that name",
+    ]
+}
+
+test "a link finds a heading by the name that github gives it" {
+    // Tags and images are not in the name, and a name is found as a URL has
+    // it, or with other letters large. An id is ASCII.
+    let markdown = "## F\u{fc}r Entwickler\n\n## F\u{fc}r Entwickler\n\n## The <kbd>Tab</kbd> key\n\n## \u{2699}\u{fe0f} Usage\n\n## loadConfig()\n\n## \u{5b89}\u{88c5}\n\n[a](#f\u{fc}r-entwickler) [b](#f%C3%BCr-entwickler-1) [c](#the-tab-key) [d](#%EF%B8%8F-usage) [e](#loadConfig) [f](#\u{5b89}\u{88c5})"
+    // The built-in fonts have no Chinese.
+    let file = compiled_with(markdown, .Some("body { font-family: \"Any\"; }"))?.text
+    assert section_text(file, "body")?
+        == "## F\u{fc}r Entwickler {#f-r-entwickler}\n\n## F\u{fc}r Entwickler {#f-r-entwickler-1}\n\n## The \\<kbd>Tab\\</kbd> key {#the-tab-key}\n\n## \u{2699}\u{fe0f} Usage {#-usage}\n\n## loadConfig() {#loadConfig}\n\n## \u{5b89}\u{88c5} {#place}\n\n[a](#f-r-entwickler) [b](#f-r-entwickler-1) [c](#the-tab-key) [d](#-usage) [e](#loadConfig) [f](#place)"
+    // An id that one heading has is no other's.
+    assert compiled_body("# \u{e9}a\n\n# \u{fc}a\n\n# a\n\n# b {#a-2}\n\n[1](#\u{e9}a) [2](#\u{fc}a) [3](#a) [4](#a-2)")?
+        == "# \u{e9}a {#a-3}\n\n# \u{fc}a {#a-4}\n\n# a {#a}\n\n# b {#a-2}\n\n[1](#a-3) [2](#a-4) [3](#a) [4](#a-2)"
+}
+
+test "a link finds a place that html names" {
+    // In a heading, and alone above one: the heading has the id, one for all
+    // that call it something.
+    let headings = "<a name=\"one\"></a>\n# First\n\n<a id='two'>\n\n<a name=2 id=II></a>\n\n## <a name=\"zwei\"></a> Second\n\n### <A NAME=\"three\">Third</A> part\n\n[1](#one) [2](#II) [2](#two) [2](#second) [3](#three)"
+    assert compiled_body(headings)?
+        == "# First {#one}\n\n## Second {#II}\n\n### Third part {#three}\n\n[1](#one) [2](#II) [2](#II) [2](#II) [3](#three)"
+    assert compile_notes(headings)? == [
+        "6: the name `2`, which no link points to, is left out",
+        "8: the name `zwei`, which no link points to, is left out",
+    ]
+    // In a text, in an item and in a cell: at the start of what holds it.
+    let inside = "See <a name=\"a\" href=\"#a\">#</a> here<a name=b></a>.\n\n- *an <a name=c></a>item*\n\n| x |\n|---|\n| y <a id=d></a>|\n\n[a](#a) [b](#b) [c](#c) [d](#d)"
+    assert compiled_body(inside)?
+        == ":span{#a}See # here.\n\n- :span{#c}*an item*\n\n| x |\n|---|\n| :span{#d}y |\n\n[a](#a) [b](#a) [c](#c) [d](#d)"
+    assert compile_notes(inside)?.is_empty()
+    assert page_count(compiled(inside)?.text)? == 1
+    // Above a text it is in the text, and above anything else on its own.
+    let above = "<a name=a></a>\n\ntext\n\n<a name=b></a>\n\n- item\n\n> <a name=c></a>\n\n<a name=d></a>\n\n[a](#a) [b](#b) [c](#c) [d](#d)"
+    assert compiled_body(above)?
+        == ":span{#a}text\n\n:: place {#b}\n\n- item\n\n> :: place {#c}\n\n:span{#d}[a](#a) [b](#b) [c](#c) [d](#d)"
+    assert page_count(compiled(above)?.text)? == 1
+    // What is a link as well stays one, and an `<a>` with no name is HTML.
+    assert compiled_body("<a name=x href=\"to:x\">*X*</a> <a name=y>Y <a href=\"to:z\">Z</a>\n\n[x](#x) [y](#y)")?
+        == ":span{#x}[*X*](to:x) Y \\<a href=\"to:z\">Z\\</a>\n\n[x](#x) [y](#x)"
+    // With no link to it, a name leaves nothing. Of two that are one, the
+    // first is the place.
+    let unnamed = "<a name=a></a>\n\n- <a name=b></a>\n\n# A <a name=c></a>\n\n# B <a name=c></a>\n\n[c](#c)"
+    assert compiled_body(unnamed)? == "-\n\n# A {#c}\n\n# B\n\n[c](#c)"
+    assert compile_notes(unnamed)? == [
+        "1: the name `a`, which no link points to, is left out",
+        "3: the name `b`, which no link points to, is left out",
+        "7: the name `c`, which no link points to, is left out",
+    ]
+}
+
+test "what markdown says in another way is written in the way of pmd" {
+    // A code block shows a section marker after a backslash.
+    assert compiled_body("text\n\n```\n%PMD:end\n\\%PMD:end\n```")?
+        == "text\n\n```\n\\%PMD:end\n\\\\%PMD:end\n```"
+    // An info string with a backtick keeps it, after tildes.
+    let info = "text\n\n~~~ a `b`\nc\n~~~"
+    assert compiled_body(info)? == info
+    // A code span in a table cell holds a pipe.
+    let piped = "| a |\n|---|\n| `b\\|c` |"
+    assert compiled_body(piped)? == piped
+    assert compile_notes(piped)?.is_empty()
+    // Emphasis that asterisks cannot say keeps its underscores, and the
+    // other emphasis of the paragraph has them too.
+    assert compiled_body("_**a**b**c**_ and *a **b** c*")? == "_**a**b**c**_ and _a **b** c_"
+    assert compiled_body("*a **b** c* and __d__")? == "*a **b** c* and **d**"
+    // Emphasis, emphasis in strong text and strong text that touch.
+    assert compiled_body("*a*__*b*__**c**")? == "_a**b**_**c**"
+    assert compiled_body("x*a*__*b*__**c**y")? == "x*a*_**b**_**c**y"
+    // A brace in a quoted value does not start the block of a heading.
+    assert compiled_body("## Sets {#sets k=\"a {b} c\"}\n\n## GET /users/{id} {.get}")?
+        == "## Sets {#sets k=\"a {b} c\"}\n\n## GET /users/\\{id} {.get}"
+    // A line of spaces in the code block of a list item.
+    assert compiled_body("- ```\n  a\n     \n  b\n  ```")? == "- ```\n  a\n     \n  b\n  ```"
+}
+
+test "what pmd cannot say is an error at its line" {
+    let deep = compile_refusal("text\n\n${"> ".repeat(33)}a", .None)
+    assert deep.line == .Some(3)
+    assert deep.text.ends_with("[too-deep]")
+    // A code span with a backslash before a pipe in a table is the one
+    // thing that is changed: the cell would read the backslash as the
+    // pipe's own.
+    let piped = "| a |\n|---|\n| `b\\\\|c` |"
+    assert compiled_body(piped)? == "| a |\n|---|\n| b\\\\\\|c |"
+    assert compile_notes(piped)? == ["3: a code span with `\\|` in a table cell is written as text"]
+}
+
+test "a line of the body is traced to its line of the markdown" {
+    let file = compiled("---\ntitle: T\n---\n\nOne\n=\n\n* a\n* b\n\n  c\n\n| h |\n|-|\n| d |\n")?
+    let cases: Vec<(str, Option<u64>)> = [
+        ("# One", .Some(5)),
+        ("- a", .Some(8)),
+        ("  c", .Some(11)),
+        ("| d |", .Some(15)),
+        // The meta section and the style section come from no line.
+        ("title: T", .None),
+        ("%PMD:style", .None),
+    ]
+    let lines = file.text.split("\n")
+    for case in cases {
+        let index = lines.index_of(case.0) ?? lines.len()
+        assert index < lines.len()
+        assert file.markdown_line(index + 1) == case.1
+    }
+}
+
+test "line ends of any kind are read" {
+    assert compiled_body("# A\r\n\r\ntext\r\nmore\r\n\r\n    code\r\n")? == "# A\n\ntext\nmore\n\n```\ncode\n```"
+    assert compiled_body("")? == ""
+}
+
+test "the specification is compiled to pages" {
+    provide { std.sys.SystemFs } {
+        // Its code blocks show section markers.
+        let spec = compiled(pmd.testing.read_text("spec/SPEC.md")?)?.text
+        assert spec.contains("\n```\n%PMD-0.1\n\\%PMD:meta\n")
+        assert page_count(spec)? > 5
+        assert section_text(spec, "meta")? == "title: Portable Markdown (PMD) 0.1"
+        // The rules of the layout have a minus sign in their code, which the
+        // face of code lacks.
+        let layout = compiled(pmd.testing.read_text("spec/LAYOUT.md")?)?.text
+        assert asset_ids(layout).contains("mono-regular-extra")
+        assert page_count(layout)? > 5
+    }
+}
+
+/// The pieces that mean something to either format.
+priv const MARKDOWN_PIECES: [str; 78] = [
+    "a", "b", "word", " ", " ", " ", "\n", "\n", "\n\n", "*", "**", "_", "__", "`", "```", "~~~",
+    "[", "]", "(", ")", "![", "](x.test)", "](https://x.test)", "](#a)", "](#%C3%A9)", "<a name=a>",
+    "<a id=é href=x:y>", "</a>", "[^1]", "[^1]: ", "!", ":", "::", ":::", ":note[", "{#a}", "{",
+    "}", "|", "|-|", "\\", "#", "# ", "## ", "> ", "- ", "+ ", "* ", "1. ", "12) ", "-", "---",
+    "===", "%PMD:", "%PMD:end", "<b>", "<!--", "-->", "<br>", "&amp;", "    ", "  ", "\t", "é", "ł",
+    "→", "✅", "❤\u{fe0f}", "漢", "\u{a0}", "<", "^", "=", "\"", ".", "[!NOTE]", "<https://x.test>",
+    "$$",
+]
+
+/// Markdown made of the pieces that mean something to either format.
+priv fn scrambled_markdown(mut seed: u64) -> str {
+    let out = ""
+    for _ in 0..1 + rolled(mut seed, 40) { out.push(MARKDOWN_PIECES[rolled(mut seed, MARKDOWN_PIECES.len())]) }
+    out
+}
+
+test "any markdown is compiled or refused for a reason" {
+    let seed: u64 = 0x2545_f491_4f6c_dd1d
+    let done: u64 = 0
+    for _ in 0..1500 {
+        let markdown = scrambled_markdown(mut seed)
+        match (try compiled_with(markdown, .None)) {
+            // The compiler checks what it gives: here that is checked again.
+            .Ok(file) => {
+                assert pmd.check(pmd.parse(file.text)?).is_empty()
+                done += 1
+            }
+            .Err(error) => {
+                // What stood between two inlines that touch was a tag or a
+                // comment.
+                let known: [str; 4] = ["emphasis is nested", "touches a word there", "[duplicate-id]", "image `"]
+                assert known.any({ reason => error.text.contains(reason) }) && error.line.is_some()
+            }
+        }
+    }
+    assert done > 1200
+}

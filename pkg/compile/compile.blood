@@ -16,6 +16,48 @@ pub service Files {
     fn read(origin: Origin, path: str) -> Vec<u8> fails { Unread };
 }
 
+/// A PMD file, and what the author may want to know about how it was made.
+@derive(Eq, Show)
+pub struct Compiled {
+    pub text: str
+    pub notes: Vec<Note>
+    /// Where each block and table row of the body starts, in the order of the
+    /// PMD file.
+    priv lines: Vec<LinePair>
+    /// The line of the PMD file after the last line of the body.
+    priv body_end: u64
+}
+
+/// A line of the PMD file, and the line of the Markdown file it comes from.
+@derive(Copy, Eq, Ord, Show)
+priv struct LinePair { written: u64, markdown: u64 }
+
+/// The line of the Markdown file that a line of the body of the PMD file
+/// comes from: that of the block or table row the line is in. A program that
+/// finds something wrong with the PMD file can so say where to mend the
+/// Markdown.
+pub fn Compiled.markdown_line(compiled: Compiled, line: u64) -> Option<u64> {
+    let pairs: [LinePair] = compiled.lines
+    let before = pairs.partition_point({ pair => pair.written <= line })
+    if before == 0 || line >= compiled.body_end { return .None }
+    .Some(pairs[before - 1].markdown)
+}
+
+/// Why a Markdown file was not compiled.
+@derive(Eq)
+pub struct Error {
+    /// The line of the Markdown file, if the failure has one.
+    pub line: Option<u64>
+    pub text: str
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        if x.line is .Some(line) { s.push("$line: ") }
+        s.push(x.text)
+    }
+}
+
 /// What a file that is embedded has to be.
 @derive(Copy, Eq)
 priv enum FileKind { Image, Font }
@@ -127,4 +169,465 @@ priv fn media_type(bytes: [u8]) -> Option<str> {
     let end = bytes.len()
     if std.bytes.find(bytes, 0, end, b"<svg") < end && bytes.is_valid_utf8() { return .Some("image/svg+xml") }
     .None
+}
+
+/// Compiles a Markdown file to a PMD file. `style` is a style sheet for the
+/// style section, in place of the built-in one. A file that it names with
+/// `url(<path>)` is embedded.
+///
+/// The body says what the Markdown says, in the stricter syntax of PMD. The
+/// meta section comes from the front matter, and the title, if the front
+/// matter gives none, from the first heading of level 1. The images that
+/// the Markdown names by a path are embedded. The style section is the
+/// built-in one, with the faces of its fonts that the document needs and
+/// small fonts for the characters they lack, or the one that `style` gives.
+///
+/// The file is valid PMD, or there is an error and no file. What the
+/// compiler leaves out or changes is in the notes.
+pub fn compile(markdown: str, style: Option<view str>) -> Compiled needs { Files } fails { Error } {
+    let source = markdown.replace("\r\n", "\n").replace("\r", "\n")
+    let Markdown { front, blocks: read, lines, notes } = read_markdown(source)
+    // The next line of a target is the last of its list.
+    lines.for_each_mut({ _, mut list => list.reverse() })
+    let targets = Targets { assets: no_assets(), places: settle_places(mut read, mut notes), lines, notes }
+    let blocks = tidy(targets.blocks(read)?)
+    let Targets { assets, notes, .. } = move targets
+
+    let meta: Vec<pmd.Pair> = []
+    if front is .Some(front) { meta = front_meta(front.text, front.line, mut notes) }
+    if !meta.any({ pair => pair.key == "title" }) && document_title(blocks) is .Some(title) {
+        let titled: Vec<pmd.Pair> = [pmd.Pair { key: "title", value: title.clone() }]
+        titled.append_move(meta)
+        meta = titled
+    }
+
+    // An address that the text holds as it is becomes a link, unless the
+    // body could not be written with it.
+    let found = FoundAddresses { lines: source.split_views("\n"), line: 0, end: 0, lost: 0, notes: [] }
+    let linked = link_addresses(blocks.clone(), mut found)
+    let with_links: Option<str> = .None
+    if !found.notes.is_empty() { with_links = (try write_body(linked)).ok() }
+    let body = ""
+    if with_links is .Some(text) {
+        body = text.clone()
+        blocks = linked
+        notes.append_move(move found.notes)
+    } else {
+        body = write_body(blocks) catch {
+            Unwritable { line, reason } => fail Error { line: .Some(line), text: reason }
+        }
+    }
+    let look = if style is .Some(sheet) {
+        given_style(sheet, mut assets) catch { NotEmbedded { why } => fail Error { line: .None, text: why } }
+    } else {
+        built_in_style(blocks, mut assets)
+    }
+
+    let out = std.text.Builder.new()
+    out.push_str("%PMD-0.1\n%PMD:meta\n")
+    for pair in meta { out.push_str("${pair.key}: ${pair.value}\n") }
+    out.push_str("%PMD:body\n")
+    if !body.is_empty() { out.push_line(body) }
+    out.push_str("%PMD:style\n")
+    if !look.is_empty() { out.push_line(look) }
+    for asset in assets.list {
+        let text = asset.data is .Text(_)
+        out.push_str("%PMD:asset ${asset.id} ${asset.media_type} ${if text { "utf8" } else { "base64" }}\n")
+        let data = match asset.data {
+            .Text(text) => text.clone()
+            .Bytes(bytes) => base64_lines(bytes)
+        }
+        if !data.is_empty() { out.push_line(data) }
+    }
+    out.push_str("%PMD:end\n")
+    let text = out.finish()
+
+    // What is written is checked as any other file is.
+    let pairs: Vec<LinePair> = []
+    let problem: Option<pmd.Error> = .None
+    match (try pmd.parse(text)) {
+        .Ok(doc) => {
+            pair_lines(doc.body, blocks, mut pairs)
+            problem = pmd.check(doc).get_cloned(0)
+        }
+        .Err(e) => { problem = .Some(e.clone()) }
+    }
+    pairs.sort_unstable()
+    let body_end = meta.len() + 4 + std.bytes.count_byte(body, '\n') + 1
+    let compiled = Compiled { text, notes, lines: pairs, body_end }
+    if problem is .Some(problem) {
+        let line = compiled.markdown_line(problem.line)
+        let text = if line.is_some() {
+            "${problem.message} [${problem.code}]"
+        } else {
+            "the file would not be valid PMD: at its line $problem"
+        }
+        fail Error { line, text }
+    }
+    compiled.notes.sort_by_key({ note => note.line })
+    compiled.notes.dedup()
+    compiled
+}
+
+/// Pairs the line of each block that was read back with the line of the
+/// block it was written from. The two trees have one shape.
+priv fn pair_lines(written: [pmd.Block], markdown: [pmd.Block], mut lines: Vec<LinePair>) {
+    for at in 0..std.num.min(written.len(), markdown.len()) {
+        lines.push(LinePair { written: written[at].line, markdown: markdown[at].line })
+        match written[at].kind {
+            .Quote(children) => {
+                if markdown[at].kind is .Quote(from) { pair_lines(children, from, mut lines) }
+            }
+            .Directive { children, .. } => {
+                if markdown[at].kind is .Directive { children: from, .. } { pair_lines(children, from, mut lines) }
+            }
+            .List { items, .. } => {
+                if markdown[at].kind is .List { items: from, .. } {
+                    for item in 0..std.num.min(items.len(), from.len()) {
+                        pair_lines(items[item], from[item], mut lines)
+                    }
+                }
+            }
+            .Table { head, rows, .. } => {
+                if markdown[at].kind is .Table { head: from_head, rows: from_rows, .. } {
+                    pair_rows(head, from_head, mut lines)
+                    pair_rows(rows, from_rows, mut lines)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn pair_rows(written: [pmd.TableRow], markdown: [pmd.TableRow], mut lines: Vec<LinePair>) {
+    for at in 0..std.num.min(written.len(), markdown.len()) {
+        lines.push(LinePair { written: written[at].line, markdown: markdown[at].line })
+    }
+}
+
+/// The text of the first heading of level 1, if it can be a title.
+priv fn document_title(blocks: [pmd.Block]) -> Option<str> {
+    for block in blocks {
+        if block.kind is .Heading { level, content, .. } && level == 1 {
+            let title = with_single_spaces(plain_text(content))
+            return if title.is_empty() { .None } else { .Some(title) }
+        }
+    }
+    .None
+}
+
+/// The words of a text with one space between two of them.
+priv fn with_single_spaces(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let start = at + white_start(text[at..])
+        if start == text.len() { return out }
+        let end = start
+        while char_at(text, end) is .Some(ch) && !is_white(ch) { end += std.text.scalar_len(text.byte(end)) }
+        if !out.is_empty() { out.push(" ") }
+        out.push(text[start..end])
+        at = end
+    }
+}
+
+/// Bytes in base64, on lines of 76 characters.
+priv fn base64_lines(bytes: [u8]) -> str {
+    let whole = std.enc.base64_str(bytes, .Standard)
+    let out = std.text.with_capacity(whole.len() + whole.len() / 76 + 1)
+    let at: u64 = 0
+    while at < whole.len() {
+        let end = std.num.min(at + 76, whole.len())
+        if at > 0 { out.push("\n") }
+        out.push(whole[at..end])
+        at = end
+    }
+    out
+}
+
+/// Makes the targets of links and images ones that a PMD file can have.
+priv struct Targets {
+    assets: Assets
+    /// The id for each target that points to a place of the document.
+    places: Map<str, str>
+    /// The lines of the links and images with each target, from the last to
+    /// the first.
+    lines: Map<str, Vec<u64>>
+    notes: Vec<Note>
+}
+
+/// Where the inlines that are being read are.
+@derive(Copy)
+priv struct At {
+    /// The line of the block or of the table row.
+    line: u64
+    /// Whether they are in a table cell, which is on one line.
+    cell: bool = false
+    /// Whether they are in a heading, which is on one line too.
+    heading: bool = false
+    /// The target of the link that they are in.
+    link: Option<view str> = .None
+}
+
+priv fn Targets.note(mut targets: Targets, line: u64, move text: str) { targets.notes.push(Note { line, text }) }
+
+/// The line of the next link or image with this target.
+priv fn Targets.next_line(mut targets: Targets, target: str) -> Option<u64> {
+    let at = targets.lines.index_of_str_opt(target)?
+    (try targets.lines.pop_at(at)).ok()
+}
+
+priv fn Targets.blocks(
+    mut targets: Targets,
+    move blocks: Vec<pmd.Block>,
+) -> Vec<pmd.Block> needs { Files } fails { Error } {
+    let out: Vec<pmd.Block> = Vec.with_capacity(blocks.len())
+    for block in move blocks {
+        let line = block.line
+        let kind: pmd.BlockKind = match move block.kind {
+            .Heading { level, attrs, content } => {
+                pmd.BlockKind.Heading { level, attrs, content: targets.inlines(content, At { line, heading: true })? }
+            }
+            .Paragraph(content) => .Paragraph(targets.inlines(content, At { line })?)
+            .Quote(children) => .Quote(targets.blocks(children)?)
+            .List { start, items, ticked } => {
+                let made: Vec<Vec<pmd.Block>> = Vec.with_capacity(items.len())
+                for item in move items { made.push(targets.blocks(item)?) }
+                pmd.BlockKind.List { start, items: made, ticked }
+            }
+            .Table { align, head, rows, bare } => {
+                let made = targets.rows(head)?
+                pmd.BlockKind.Table { align, head: made, rows: targets.rows(rows)?, bare }
+            }
+            .Directive { name, attrs, children } => {
+                pmd.BlockKind.Directive { name, attrs, children: targets.blocks(children)? }
+            }
+            other => other
+        }
+        out.push(pmd.Block { line, kind })
+    }
+    out
+}
+
+priv fn Targets.rows(
+    mut targets: Targets,
+    move rows: Vec<pmd.TableRow>,
+) -> Vec<pmd.TableRow> needs { Files } fails { Error } {
+    let out: Vec<pmd.TableRow> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let cells: Vec<pmd.Cell> = Vec.with_capacity(row.cells.len())
+        for cell in move row.cells {
+            let plain = cell.plain
+            let join = cell.join
+            let content = targets.inlines(move cell.content, At { line: row.line, cell: true })?
+            cells.push(pmd.Cell { content, plain, join })
+        }
+        out.push(pmd.TableRow { cells, ..row })
+    }
+    out
+}
+
+priv fn Targets.inlines(
+    mut targets: Targets,
+    move inlines: Vec<pmd.Inline>,
+    at: At,
+) -> Vec<pmd.Inline> needs { Files } fails { Error } {
+    let out: Vec<pmd.Inline> = Vec.with_capacity(inlines.len())
+    for inline in move inlines {
+        match move inline {
+            .Emph(content) => out.push(.Emph(targets.inlines(content, at)?))
+            .Strong(content) => out.push(.Strong(targets.inlines(content, at)?))
+            .Strike(content) => out.push(.Strike(targets.inlines(content, at)?))
+            .Directive { name, attrs, content } => {
+                out.push(pmd.Inline.Directive { name, attrs, content: targets.inlines(content, at)? })
+            }
+            .Code(text) => {
+                // In a cell a pipe in a code span is written `\|`, so the
+                // span cannot hold a backslash and then a pipe.
+                if at.cell && text.replace(r"\\", "").contains(r"\|") {
+                    targets.note(at.line, r"a code span with `\|` in a table cell is written as text")
+                    out.push(.Text(text))
+                } else {
+                    out.push(.Code(text))
+                }
+            }
+            .Link { target, title, content } => {
+                let line = targets.next_line(target) ?? at.line
+                let place = targets.places.get_cloned(target)
+                if place.is_some() || has_scheme(target) {
+                    let to = if place is .Some(id) { "#$id" } else { target }
+                    let content = targets.inlines(content, At { link: .Some(to), ..at })?
+                    out.push(pmd.Inline.Link { target: to, title, content })
+                    continue
+                }
+                let why = if target.starts_with("#") {
+                    "no heading and no `<a>` has that name"
+                } else {
+                    "a PMD file has nothing to resolve a relative link against"
+                }
+                targets.note(line, "the link to `$target` is left as its text: $why")
+                out.append_move(targets.inlines(content, at)?)
+            }
+            .Image { target, title, alt } => {
+                let line = targets.next_line(target) ?? at.line
+                if target.starts_with("asset:") {
+                    out.push(pmd.Inline.Image { target, title, alt })
+                } else if has_scheme(target) {
+                    let named = !trimmed(alt).is_empty()
+                    // A link holds no link, so the address of an image in
+                    // one, as of a badge, is in the file only as text.
+                    let left = "it is left as a link"
+                    if at.link is .Some(link) {
+                        left = "only its ${if named { "text" } else { "address" }} is left, in the link to `$link`"
+                    }
+                    targets.note(line, "the image at `$target` is not in a file to embed: $left")
+                    let shown = if named { alt } else { target.clone() }
+                    out.push(pmd.Inline.Link { target, title, content: [.Text(shown)] })
+                } else {
+                    let id = embed_file(mut targets.assets, .Markdown, decoded_path(target), .Image) catch {
+                        NotEmbedded { why } => fail Error { line: .Some(line), text: "image $why" }
+                    }
+                    out.push(pmd.Inline.Image { target: "asset:$id", title, alt })
+                }
+            }
+            .HardBreak => {
+                if at.cell || at.heading {
+                    let holder = if at.cell { "table cell" } else { "heading" }
+                    targets.note(at.line, "a line break in a $holder is a space")
+                }
+                out.push(.HardBreak)
+            }
+            other => out.push(other)
+        }
+    }
+    out
+}
+
+/// The addresses that are made links, each with a note.
+priv struct FoundAddresses {
+    /// The lines of the Markdown file.
+    lines: Vec<view str>
+    /// The line and the byte in it up to which addresses were found.
+    line: u64
+    end: u64
+    /// The last block with an address that its lines do not hold as it is,
+    /// as one with a backslash in it: the line that it starts on.
+    lost: u64
+    notes: Vec<Note>
+}
+
+/// Adds the note on an address of the block or table row that starts on
+/// `line`. It names the line that holds the address, which is looked for
+/// down to a blank line, or else `line`.
+priv fn FoundAddresses.note(mut found: FoundAddresses, line: u64, address: str) {
+    if found.line < line {
+        found.line = line
+        found.end = 0
+    }
+    let held: Option<u64> = .None
+    if found.lost != line {
+        // Lines are counted from 1.
+        let index = if found.line > 0 { found.line - 1 } else { 0 }
+        while index < found.lines.len() && !is_blank_line(found.lines[index]) {
+            let text: view str = found.lines[index]
+            let from = if index + 1 == found.line { found.end } else { 0 }
+            if std.text.find_sub_in(text, from, text.len(), address) is .Some(start) {
+                found.line = index + 1
+                found.end = start + address.len()
+                held = .Some(index + 1)
+                break
+            }
+            index += 1
+        }
+    }
+    if held.is_none() { found.lost = line }
+    found.notes.push(Note { line: held ?? line, text: "the address `$address` is written as a link" })
+}
+
+/// Whether a line of a Markdown file ends a paragraph, also one in a quote.
+priv fn is_blank_line(line: [u8]) -> bool { line.all({ c => c == ' ' || c == '\t' || c == '>' }) }
+
+/// Makes a link of each address that the text holds as it is, as GitHub
+/// Flavored Markdown does, with a note for each.
+priv fn link_addresses(move blocks: Vec<pmd.Block>, mut found: FoundAddresses) -> Vec<pmd.Block> {
+    let out: Vec<pmd.Block> = Vec.with_capacity(blocks.len())
+    for block in move blocks {
+        let line = block.line
+        let kind: pmd.BlockKind = match move block.kind {
+            .Heading { level, attrs, content } => {
+                pmd.BlockKind.Heading { level, attrs, content: link_in(content, line, mut found) }
+            }
+            .Paragraph(content) => .Paragraph(link_in(content, line, mut found))
+            .Quote(children) => .Quote(link_addresses(children, mut found))
+            .Directive { name, attrs, children } => {
+                pmd.BlockKind.Directive { name, attrs, children: link_addresses(children, mut found) }
+            }
+            .List { start, items, ticked } => {
+                let made: Vec<Vec<pmd.Block>> = Vec.with_capacity(items.len())
+                for item in move items { made.push(link_addresses(item, mut found)) }
+                pmd.BlockKind.List { start, items: made, ticked }
+            }
+            .Table { align, head, rows, bare } => {
+                let made = link_in_rows(head, mut found)
+                pmd.BlockKind.Table { align, head: made, rows: link_in_rows(rows, mut found), bare }
+            }
+            other => other
+        }
+        out.push(pmd.Block { line, kind })
+    }
+    out
+}
+
+priv fn link_in_rows(move rows: Vec<pmd.TableRow>, mut found: FoundAddresses) -> Vec<pmd.TableRow> {
+    let out: Vec<pmd.TableRow> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let cells: Vec<pmd.Cell> = Vec.with_capacity(row.cells.len())
+        for cell in move row.cells {
+            let plain = cell.plain
+            let join = cell.join
+            cells.push(pmd.Cell { content: link_in(move cell.content, row.line, mut found), plain, join })
+        }
+        out.push(pmd.TableRow { cells, ..row })
+    }
+    out
+}
+
+/// The same of a run of inlines. The text of a link, of an image and of a
+/// directive is left as it is.
+priv fn link_in(move inlines: Vec<pmd.Inline>, line: u64, mut found: FoundAddresses) -> Vec<pmd.Inline> {
+    let out: Vec<pmd.Inline> = Vec.with_capacity(inlines.len())
+    // Whether an address can start straight after the inline before: at
+    // the start of a line, and after the mark that closes emphasis.
+    let starts = true
+    for inline in move inlines {
+        let after = inline is .SoftBreak | .HardBreak | .Emph(_) | .Strong(_) | .Strike(_)
+        match move inline {
+            .Text(text) => {
+                let at: u64 = 0
+                for address in addresses(text, starts) {
+                    if address.start > at { out.push(.Text(text[at..address.start].clone())) }
+                    let shown = text[address.start..address.end].clone()
+                    found.note(line, shown)
+                    out.push(pmd.Inline.Link { target: address.target.clone(), title: "", content: [.Text(shown)] })
+                    at = address.end
+                }
+                if at < text.len() { out.push(.Text(text[at..].clone())) }
+            }
+            .Emph(content) => out.push(.Emph(link_in(content, line, mut found)))
+            .Strong(content) => out.push(.Strong(link_in(content, line, mut found)))
+            .Strike(content) => out.push(.Strike(link_in(content, line, mut found)))
+            other => out.push(other)
+        }
+        starts = after
+    }
+    out
+}
+
+/// Whether a target starts with a URL scheme, as the checker reads it.
+priv fn has_scheme(target: str) -> bool {
+    let b: [u8] = target
+    if b.is_empty() || !std.text.is_ascii_alpha(b[0]) { return false }
+    let end: u64 = 1
+    while end < b.len() && (std.text.is_ascii_alnum(b[end]) || b[end] == '+' || b[end] == '.' || b[end] == '-') { end += 1 }
+    end < b.len() && b[end] == ':'
 }

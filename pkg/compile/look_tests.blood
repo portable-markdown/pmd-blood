@@ -1,0 +1,129 @@
+/// The style section of a compiled file, and the fonts it is given.
+namespace pmd.compile
+
+/// The ids of the assets of the file that the Markdown is compiled to, which
+/// can be laid out.
+priv fn fonts_for(markdown: str) -> str fails { Error, pmd.Error } {
+    let file = compiled(markdown)?.text
+    assert page_count(file)? >= 1
+    std.text.join(asset_ids(file), " ")
+}
+
+test "the built-in style has the faces that the text needs" {
+    assert fonts_for("Plain text.")? == "serif-regular"
+    assert fonts_for("Some *emphasis*.")? == "serif-regular serif-italic"
+    assert fonts_for("# A heading")? == "serif-regular serif-bold"
+    assert fonts_for("# A *heading*")? == "serif-regular serif-bold serif-bold-italic"
+    assert fonts_for("***Both***, `code`.")? == "serif-regular serif-bold-italic mono-regular"
+    assert fonts_for("| a |\n|---|\n| *b* |")? == "serif-regular serif-italic serif-bold"
+    // Code is in the one face of its font, whatever is around it.
+    assert fonts_for("# `a` and **`b`** and *`c`*\n\n    d")? == "serif-regular serif-bold mono-regular"
+    // The lines of a heading and of a header cell are measured by the bold
+    // face, though none of their text is set in it.
+    let all = "serif-regular serif-bold mono-regular"
+    assert fonts_for("# `a`")? == all
+    assert fonts_for("| `a` | |\n|---|---|\n| b | c |")? == all
+    assert fonts_for("- ## *a*")? == "serif-regular serif-bold serif-bold-italic"
+    assert fonts_for("> # ![a](chart.svg)")? == "chart serif-regular serif-bold"
+    assert fonts_for("#")? == "serif-regular"
+    // An image with the name of a face does not take its place.
+    let file = compiled("![x](chart.svg)\n\n![y](dot.png)")?.text
+    assert asset_ids(file) == ["chart", "dot", "serif-regular"]
+}
+
+/// The fonts of the file but for those of the faces.
+priv fn more_fonts_for(markdown: str) -> str fails { Error, pmd.Error } {
+    let file = compiled(markdown)?.text
+    assert section_text(file, "body")? == markdown
+    assert page_count(file)? == 1
+    let fonts = asset_ids(file)
+    fonts.retain({ id => id.ends_with("-extra") || !(id.starts_with("serif") || id == "mono-regular") })
+    std.text.join(fonts, " ")
+}
+
+test "a character that a face lacks comes in a font of its own" {
+    // A letter is in the whole font of its face.
+    assert more_fonts_for("caf\u{e9} \u{2013} 5 \u{20ac}")? == ""
+    assert more_fonts_for("\u{142} \u{3b1} \u{416}")? == "serif-regular-extra"
+    assert more_fonts_for("*\u{142}*")? == "serif-italic-extra"
+    assert more_fonts_for("# \u{142}")? == "serif-bold-extra"
+    assert more_fonts_for("# *\u{142}*")? == "serif-bold-italic-extra"
+    assert more_fonts_for("`\u{142} \u{2192} \u{251c}`")? == "mono-regular-extra"
+    // What that one lacks is in the others, which are for every face. The
+    // last for the text is the font of code, and for code that of the text.
+    assert more_fonts_for("a \u{2192} *b* \u{2208} **c \u{2264} d**")? == "math"
+    assert more_fonts_for("\u{2714}")? == "symbols-2"
+    assert more_fonts_for("# \u{2460}")? == "symbols"
+    assert more_fonts_for("*\u{251c}*")? == "mono-regular-extra"
+    assert more_fonts_for("`\u{fb01}`")? == "serif-regular-extra"
+    // An emoji is one by itself, or because U+FE0F after it says so.
+    assert more_fonts_for("\u{2705} **\u{1f680}** `\u{274c}`")? == "emoji"
+    assert more_fonts_for("\u{2b07}")? == "symbols-2"
+    assert more_fonts_for("\u{2b07}\u{fe0f}")? == "emoji"
+    assert more_fonts_for("\u{1f468}\u{200d}\u{1f467} \u{1f1ee}\u{1f1f9} 1\u{fe0f}\u{20e3}")? == "emoji"
+
+    // The style names each family where it is needed, and the font has the
+    // characters of the text and no others.
+    let file = compiled("# \u{142}\n\n*\u{2192}* `\u{2192}` \u{2705}")?.text
+    let style = section_text(file, "style")?
+    assert style.contains("\nbody { font-family: \"Noto Serif\", \"Noto Serif Extra\", \"Noto Sans Math\", \"Noto Emoji\"; ")
+    assert style.contains("\npre, code { font-family: \"Noto Sans Mono\", \"Noto Sans Mono Extra\"; ")
+    let looks: Vec<str> = []
+    for line in style.split("\n") {
+        if line.contains("asset:math") { looks.push(line.split("font-weight: ")[1].clone()) }
+    }
+    assert looks == [
+        "400; font-style: normal; }",
+        "400; font-style: italic; }",
+        "700; font-style: normal; }",
+    ]
+    assert style.contains("\n   Noto Emoji: Copyright ")
+    assert !style.contains("Noto Sans Symbols")
+    assert compiled("a \u{2192} b")?.text.len() - compiled("a - b")?.text.len() < 3_000
+}
+
+test "a character that no built-in font gives is for the layout to refuse" {
+    // Chinese, and what is no text though a font has a glyph for it: a
+    // control character, one that turns the direction, a private one.
+    let cases: [(str, str); 4] = [
+        ("\u{6f22}", "missing-glyph"),
+        ("\u{7f}", "missing-glyph"),
+        ("\u{202e}", "missing-glyph"),
+        ("\u{fe82c}", "unsupported-script"),
+    ]
+    for case in cases {
+        let file = compiled("a ${case.0} b \u{2192} c")?.text
+        assert asset_ids(file) == ["serif-regular", "math"]
+        let code = match (try pmd.layout.layout(pmd.parse(file)?)) {
+            .Ok(_) => "it is laid out"
+            .Err(error) => error.code.clone()
+        }
+        assert code == case.1
+    }
+}
+
+test "a style sheet is used with the fonts it names" {
+    let style = "/* url(not-this.ttf) */\n@font-face { font-family: \"Body\"; src: url(serif-regular.ttf); font-weight: 400; font-style: normal; }\n@font-face { font-family: \"Body\"; src: url(\"serif-bold.ttf\"); font-weight: 700; font-style: normal; }\nbody { font-family: \"Body\"; }\n"
+    let file = compiled_with("# Title\n\nText.", .Some(style))?.text
+    assert section_text(file, "style")?
+        == "/* url(not-this.ttf) */\n@font-face { font-family: \"Body\"; src: url(asset:serif-regular); font-weight: 400; font-style: normal; }\n@font-face { font-family: \"Body\"; src: url(asset:serif-bold); font-weight: 700; font-style: normal; }\nbody { font-family: \"Body\"; }"
+    assert asset_ids(file) == ["serif-regular", "serif-bold"]
+    assert page_count(file)? == 1
+
+    let missing = compile_refusal("Text.", .Some("@font-face { src: url(none.ttf); }"))
+    assert "$missing".starts_with("`none.ttf`: ")
+    let other = compile_refusal("Text.", .Some("@font-face { src: url(OFL.txt); }"))
+    assert "$other" == "`OFL.txt` is not a TrueType or OpenType font"
+}
+
+test "a line that starts as a marker does is kept out of the text" {
+    // An image that is text is embedded as bytes.
+    let file = compiled("![x](marker.svg)")?.text
+    assert file.contains("%PMD:asset marker image/svg+xml base64\n")
+    assert page_count(file)? == 1
+    // A style sheet has the line moved in.
+    let style = "body { font-family: \"Body\"; }\n@font-face { font-family: \"Body\"; src: url(serif-regular.ttf); font-weight: 400; font-style: normal; }\n/*\n%PMD:end\n*/"
+    let styled = compiled_with("Text.", .Some(style))?.text
+    assert section_text(styled, "style")?.ends_with("/*\n %PMD:end\n*/")
+    assert page_count(styled)? == 1
+}
