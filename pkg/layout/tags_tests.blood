@@ -1,0 +1,94 @@
+namespace pmd.layout
+
+priv fn tagged_document() -> pmd.Document fails { pmd.Error } {
+    let text = "# One {lang=fr}\n\nText ![a chart](asset:c) more."
+    let list = "- - inner\n- second"
+    let table = "::: table\n| A | < |\n|:--|:--|\n| c | d |\n:::"
+    let rest = "::: note {lang=de}\nIn a note.\n:::\n\n```\ncode\n```\n\n---"
+    let body = "$text\n\n$list\n\n$table\n\n$rest"
+    pmd.parse("%PMD-0.1\n%PMD:meta\ntitle: T\n%PMD:body\n$body\n%PMD:end\n")?
+}
+
+test "the tree is the body with what the pages show of it" {
+    let tree = new_tag_tree(tagged_document()?)
+    let heading = tag_of_part(mut tree, .Text(1)).get()?
+    let text = tag_of_part(mut tree, .Text(3)).get()?
+    // Two items start on line 5, and each has its marker once.
+    let outer = tag_of_part(mut tree, .Marker(5)).get()?
+    let inner = tag_of_part(mut tree, .Marker(5)).get()?
+    assert outer != inner && tag_of_part(mut tree, .Marker(5)) == .None
+    let item = tag_of_part(mut tree, .Text(5)).get()?
+    let head = tag_of_part(mut tree, .Cell { line: 9, cell: 0 }).get()?
+    let cell = tag_of_part(mut tree, .Cell { line: 11, cell: 0 }).get()?
+    // A place that is part of another cell is no cell.
+    assert tag_of_part(mut tree, .Cell { line: 9, cell: 1 }) == .None
+    let note = tag_of_part(mut tree, .Text(15)).get()?
+    let code = tag_of_part(mut tree, .Text(18)).get()?
+    assert tag_of_part(mut tree, .Text(2)) == .None
+    assert tag_of_part(mut tree, .None) == .None
+    let tags: Vec<str> = [
+        tree.elems[elem].tag.clone() for elem in [heading, text, outer, item, head, cell, note, code]
+    ]
+    assert tags == ["H1", "P", "Lbl", "P", "TH", "TD", "P", "Code"]
+    assert next_said(mut tree, text) == .Some("a chart")
+    assert next_said(mut tree, text) == .None
+
+    // The first page shows the heading, the text with a link after its
+    // first words, and the list. The second shows a cell and the note.
+    tag_mark(mut tree, heading, 0, 0)
+    tag_mark(mut tree, text, 0, 1)
+    let link = tag_child(mut tree, text, "Link", "")
+    hold_tag(mut tree, link)
+    hold_tag(mut tree, link)
+    tag_mark(mut tree, link, 0, 2)
+    tag_object(mut tree, link, 0, 50)
+    tag_mark(mut tree, text, 0, 3)
+    tag_mark(mut tree, outer, 0, 4)
+    tag_mark(mut tree, inner, 0, 5)
+    tag_mark(mut tree, item, 0, 6)
+    tag_mark(mut tree, head, 1, 0)
+    tag_mark(mut tree, note, 1, 1)
+    tag_mark(mut tree, note, 0, 7)
+    let objects = PdfObjects {}
+    let page = pdf_reserve(mut objects)
+    let next = pdf_reserve(mut objects)
+    let marked: Vec<Vec<u64>> = [[heading, text, link, text, outer, inner, item, note], [head, note]]
+    assert write_tags(mut objects, tree, [page, next], marked, [link]) == .Some(3)
+    let bodies: Vec<str> = [body.to_str()? for body in objects.bodies[2..]]
+    // What nothing of the pages is of, is not written: the second item,
+    // the code and the rule. A cell is, so a row has its cells.
+    assert bodies == [
+        "<< /Type /StructTreeRoot /K 4 0 R /ParentTree 27 0 R /ParentTreeNextKey 3 >>",
+        "<< /S /Document /P 3 0 R /K [5 0 R 6 0 R 7 0 R 16 0 R 24 0 R] >>",
+        "<< /S /H1 /P 4 0 R /Pg 1 0 R /Lang (fr) /K 0 >>",
+        "<< /S /P /P 4 0 R /Pg 1 0 R /K [1 26 0 R 3] >>",
+        "<< /S /L /P 4 0 R /A << /O /List /ListNumbering /Disc >> /K 8 0 R >>",
+        "<< /S /LI /P 7 0 R /K [9 0 R 10 0 R] >>",
+        "<< /S /Lbl /P 8 0 R /Pg 1 0 R /K 4 >>",
+        "<< /S /LBody /P 8 0 R /K 11 0 R >>",
+        "<< /S /L /P 10 0 R /A << /O /List /ListNumbering /Disc >> /K 12 0 R >>",
+        "<< /S /LI /P 11 0 R /K [13 0 R 14 0 R] >>",
+        "<< /S /Lbl /P 12 0 R /Pg 1 0 R /K 5 >>",
+        "<< /S /LBody /P 12 0 R /K 15 0 R >>",
+        "<< /S /P /P 14 0 R /Pg 1 0 R /K 6 >>",
+        "<< /S /Table /P 4 0 R /K [17 0 R 20 0 R] >>",
+        "<< /S /THead /P 16 0 R /K 18 0 R >>",
+        "<< /S /TR /P 17 0 R /K 19 0 R >>",
+        "<< /S /TH /P 18 0 R /Pg 2 0 R /A << /O /Table /Scope /Column /ColSpan 2 >> /K 0 >>",
+        "<< /S /TBody /P 16 0 R /K 21 0 R >>",
+        "<< /S /TR /P 20 0 R /K [22 0 R 23 0 R] >>",
+        "<< /S /TD /P 21 0 R >>",
+        "<< /S /TD /P 21 0 R >>",
+        "<< /S /Div /P 4 0 R /Lang (de) /K 25 0 R >>",
+        "<< /S /P /P 24 0 R /Pg 2 0 R /K [1 << /Type /MCR /Pg 1 0 R /MCID 7 >>] >>",
+        "<< /S /Link /P 6 0 R /Pg 1 0 R /K [2 << /Type /OBJR /Obj 50 0 R >>] >>",
+        "<< /Nums [0 [5 0 R 6 0 R 26 0 R 6 0 R 9 0 R 13 0 R 15 0 R 25 0 R] 1 [19 0 R 25 0 R] 2 26 0 R] >>",
+    ]
+}
+
+test "a tree with nothing of the pages is not written" {
+    let tree = new_tag_tree(tagged_document()?)
+    let objects = PdfObjects {}
+    assert write_tags(mut objects, tree, [], [], []) == .None
+    assert objects.bodies.is_empty()
+}

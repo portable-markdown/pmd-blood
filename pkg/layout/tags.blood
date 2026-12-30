@@ -1,0 +1,392 @@
+/// The structure of the body as a PDF says it, so a program can give the
+/// pages to a reader who cannot see them: in the order of the body, and
+/// with its headings, lists and tables known for what they are.
+///
+/// The tree is built from the body. The pages then say which part of the
+/// body their content is of (section 4.2 of `LAYOUT.md`), and each piece of
+/// content is put under the element of its part.
+namespace pmd.layout
+
+/// What an element holds, in the order it is read in.
+@derive(Copy)
+priv enum TagKid {
+    Elem(u64)
+    /// Content of a page, by the number it is marked with there.
+    Marked { page: u64, mark: u64 }
+    /// An object of a page: a link, a form field or a note.
+    Object { page: u64, object: u64 }
+}
+
+priv struct TagElem {
+    tag: str
+    parent: u64
+    kids: Vec<TagKid>
+    /// More entries of its dictionary, each after a space.
+    entries: str
+    /// Whether its parent holds it yet.
+    held: bool
+    /// What the images of its text say, for those the pages have not shown yet.
+    said: std.VecDeque<str>
+    /// For a list, whether its items are numbered.
+    numbered: Option<bool>
+    /// Whether it is written though it holds nothing of a page: the label
+    /// of a list item with a box, which says the box.
+    says: bool
+}
+
+/// The elements of a document. An element is named by its place among them.
+priv struct TagTree {
+    elems: Vec<TagElem>
+    /// The line of the file before the first line of the body.
+    before: u64
+    /// The element of each block of text, by the line of the body it starts on.
+    texts: Map<u64, u64>
+    /// The element of each cell, by the line of its row and its place there.
+    cells: Map<(u64, u64), u64>
+    /// The elements of the markers of the items that start on each line.
+    markers: Map<u64, std.VecDeque<u64>>
+}
+
+/// The element that holds everything else.
+priv const TAG_ROOT: u64 = 0
+
+/// The images of inline content, each with what it says.
+priv fn images_said(inlines: [pmd.Inline], mut found: std.VecDeque<str>) {
+    for inline in inlines {
+        match inline {
+            .Image { alt, .. } => found.push_back(alt.clone())
+            .Emph(content) | .Strong(content) | .Strike(content) | .Link { content, .. } => {
+                images_said(content, mut found)
+            }
+            .Directive { content, .. } => images_said(content, mut found)
+            _ => {}
+        }
+    }
+}
+
+/// The tree of a document, with nothing of its pages in it yet.
+priv fn new_tag_tree(doc: pmd.Document) -> TagTree {
+    let tree = TagTree {
+        elems: []
+        before: doc.body_line(0)
+        texts: Map.new()
+        cells: Map.new()
+        markers: Map.new()
+    }
+    let root = add_tag(mut tree, TAG_ROOT, "Document")
+    tag_blocks(mut tree, root, doc.body)
+    tree
+}
+
+priv fn add_tag(mut tree: TagTree, parent: u64, tag: str) -> u64 {
+    let elem = tag_child(mut tree, parent, tag, "")
+    hold_tag(mut tree, elem)
+    elem
+}
+
+/// Makes an element that its parent does not hold yet.
+priv fn tag_child(mut tree: TagTree, parent: u64, tag: str, entries: str) -> u64 {
+    tree.elems.push(TagElem {
+        tag: tag.clone()
+        parent
+        kids: []
+        entries: entries.clone()
+        held: false
+        said: std.VecDeque.new()
+        numbered: .None
+        says: false
+    })
+    tree.elems.len() - 1
+}
+
+/// Puts an element after what its parent holds so far. The first
+/// element has no parent.
+priv fn hold_tag(mut tree: TagTree, elem: u64) {
+    if elem == TAG_ROOT || tree.elems[elem].held { return }
+    tree.elems[elem].held = true
+    tree.elems[tree.elems[elem].parent].kids.push(.Elem(elem))
+}
+
+/// The element that the content of a part of the body goes under.
+/// Each marker of a line is asked for once.
+priv fn tag_of_part(mut tree: TagTree, part: Part) -> Option<u64> {
+    match part {
+        .None => .None
+        .Text(line) => tree.texts.get_cloned(line)
+        .Cell { line, cell } => tree.cells.get_cloned((line, cell))
+        .Marker(line) => {
+            let at = tree.markers.index_of_opt(line)?
+            let queues = tree.markers.values_view_mut()
+            queues[at].pop_front()
+        }
+    }
+}
+
+/// What the next image of an element's text says.
+priv fn next_said(mut tree: TagTree, elem: u64) -> Option<str> { tree.elems[elem].said.pop_front() }
+
+/// Adds content of a page to an element.
+priv fn tag_mark(mut tree: TagTree, elem: u64, page: u64, mark: u64) {
+    tree.elems[elem].kids.push(.Marked { page, mark })
+}
+
+/// Adds an object of a page to an element.
+priv fn tag_object(mut tree: TagTree, elem: u64, page: u64, object: u64) {
+    tree.elems[elem].kids.push(.Object { page, object })
+}
+
+/// The line of the body that a line of the file is.
+priv fn tag_line(tree: TagTree, line: u64) -> u64 { line.saturating_sub(tree.before) }
+
+/// The language that an attribute block gives its element.
+priv fn tag_lang(mut tree: TagTree, elem: u64, attrs: pmd.Attrs) {
+    if attrs.value("lang") is .Some(lang) {
+        tree.elems[elem].entries.push(" /Lang ${text_string(lang)}")
+    }
+}
+
+priv fn tag_text(mut tree: TagTree, elem: u64, line: u64, inlines: [pmd.Inline]) {
+    images_said(inlines, mut tree.elems[elem].said)
+    tree.texts.insert(tag_line(tree, line), elem)
+}
+
+priv fn tag_blocks(mut tree: TagTree, parent: u64, blocks: [pmd.Block]) {
+    for block in blocks {
+        let line = block.line
+        match block.kind {
+            .Heading { level, attrs, content } => {
+                let heading = add_tag(mut tree, parent, "H${std.num.min(std.num.max(level, 1), 6)}")
+                tag_lang(mut tree, heading, attrs)
+                tag_text(mut tree, heading, line, content)
+            }
+            .Paragraph(content) => {
+                let paragraph = add_tag(mut tree, parent, "P")
+                tag_text(mut tree, paragraph, line, content)
+            }
+            .Code { .. } | .Html(_) => {
+                let paragraph = add_tag(mut tree, parent, "P")
+                let code = add_tag(mut tree, paragraph, "Code")
+                tag_text(mut tree, code, line, [])
+            }
+            .Quote(children) => {
+                let quote = add_tag(mut tree, parent, "BlockQuote")
+                tag_blocks(mut tree, quote, children)
+            }
+            .List { start, items, ticked } => {
+                let list = add_tag(mut tree, parent, "L")
+                tree.elems[list].numbered = .Some(start.is_some())
+                for index in 0..items.len() {
+                    // An item starts where its first block does.
+                    let from = if items[index].is_empty() { line } else { items[index][0].line }
+                    tag_item(mut tree, list, from, pmd.ticked(ticked, index), items[index])
+                }
+            }
+            .Rule => {}
+            .Directive { name, attrs, children } => {
+                if name == "table" && tag_directive(mut tree, parent, line, attrs, children) {
+                    continue
+                }
+                let part = add_tag(mut tree, parent, "Div")
+                tag_lang(mut tree, part, attrs)
+                tag_blocks(mut tree, part, children)
+            }
+            .Table { .. } => {
+                if pmd.Table.bare(block) is .Some(table) { tag_table(mut tree, parent, table) }
+            }
+        }
+    }
+}
+
+/// Adds the table of a `table` directive, if nothing is wrong with it.
+priv fn tag_directive(
+    mut tree: TagTree,
+    parent: u64,
+    line: u64,
+    attrs: pmd.Attrs,
+    children: [pmd.Block],
+) -> bool {
+    try {
+        let elem = tag_table(mut tree, parent, pmd.Table.read(line, attrs, children)?)
+        tag_lang(mut tree, elem, attrs)
+        true
+    } catch {
+        pmd.Error { .. } => false
+    }
+}
+
+/// Adds an item of a list, which starts on a line of the file.
+priv fn tag_item(mut tree: TagTree, list: u64, from: u64, box: Option<bool>, blocks: [pmd.Block]) {
+    let item = add_tag(mut tree, list, "LI")
+    // The box of an item is rectangles, which say nothing: its label says
+    // a ballot box, U+2610, or one with a cross in it, U+2612. No marker
+    // of the page is of it.
+    if box is .Some(ticked) {
+        let says = if ticked { " /ActualText <FEFF2612>" } else { " /ActualText <FEFF2610>" }
+        let label = tag_child(mut tree, item, "Lbl", says)
+        tree.elems[label].says = true
+        hold_tag(mut tree, label)
+    } else {
+        let label = add_tag(mut tree, item, "Lbl")
+        let at = tree.markers.ensure(tag_line(tree, from), std.VecDeque.new())
+        let queues = tree.markers.values_view_mut()
+        queues[at].push_back(label)
+    }
+    let body = add_tag(mut tree, item, "LBody")
+    tag_blocks(mut tree, body, blocks)
+}
+
+priv fn tag_table(mut tree: TagTree, parent: u64, table: pmd.Table) -> u64 {
+    let elem = add_tag(mut tree, parent, "Table")
+    if table.caption is .Some(caption) && caption.above { tag_caption(mut tree, elem, caption) }
+    let spans = match move try table.spans() {
+        .Ok(.Some(found)) => found
+        // No cell is joined to another.
+        _ => pmd.Spans { head: [], rows: [] }
+    }
+    tag_rows(mut tree, elem, table, true, spans.head)
+    tag_rows(mut tree, elem, table, false, spans.rows)
+    if table.caption is .Some(caption) && !caption.above { tag_caption(mut tree, elem, caption) }
+    elem
+}
+
+priv fn tag_caption(mut tree: TagTree, table: u64, caption: pmd.Caption) {
+    let elem = add_tag(mut tree, table, "Caption")
+    tag_text(mut tree, elem, caption.line, caption.content)
+}
+
+/// Adds the header rows of a table, or the rows below them.
+priv fn tag_rows(
+    mut tree: TagTree,
+    elem: u64,
+    table: pmd.Table,
+    head: bool,
+    spans: [Vec<pmd.Span>],
+) {
+    let rows = if head { table.head } else { table.rows }
+    if rows.is_empty() { return }
+    let group = add_tag(mut tree, elem, if head { "THead" } else { "TBody" })
+    for index in 0..rows.len() {
+        let row = add_tag(mut tree, group, "TR")
+        tag_lang(mut tree, row, rows[index].attrs)
+        let line = tag_line(tree, rows[index].line)
+        for column in 0..rows[index].cells.len() {
+            let span = pmd.Span { columns: 1, rows: 1 }
+            if index < spans.len() { span = spans[index][column] }
+            // The place is part of another cell.
+            if span.columns == 0 { continue }
+            // A header says whether it is over a column or before a row.
+            let scope = ""
+            if head { scope = "Column" } else if column < table.header_columns { scope = "Row" }
+            let cell = add_tag(mut tree, row, if scope.is_empty() { "TD" } else { "TH" })
+            let says = if scope.is_empty() { "" } else { " /Scope /$scope" }
+            if span.columns > 1 { says.push(" /ColSpan ${span.columns}") }
+            if span.rows > 1 { says.push(" /RowSpan ${span.rows}") }
+            if !says.is_empty() { tree.elems[cell].entries = " /A << /O /Table$says >>" }
+            images_said(rows[index].cells[column].content, mut tree.elems[cell].said)
+            tree.cells.insert((line, column), cell)
+        }
+    }
+}
+
+/// Writes the tree. `pages` holds the object of each page, `marked`
+/// the element of each piece of marked content of each page, and
+/// `objects_of` the element of each object that is in the tree, in the
+/// order of the numbers the objects say they have, which come after
+/// those of the pages. Gives the object of the tree's root, or `None`
+/// if nothing of the pages is in the tree.
+priv fn write_tags(
+    mut objects: PdfObjects,
+    tree: TagTree,
+    pages: [u64],
+    marked: [Vec<u64>],
+    objects_of: [u64],
+) -> Option<u64> {
+    // An element is written if it holds something of a page. A cell is
+    // written though it is empty, so every row has its cells, and so is
+    // the label of a list item with a box.
+    let count = tree.elems.len()
+    let kept: Vec<bool> = Vec.filled(count, false)
+    let any = false
+    for back in 0..count {
+        let index = count - 1 - back
+        let elem = tree.elems[index]
+        let shown = elem.kids.any({ kid => !(kid is .Elem(_)) })
+        if shown { any = true }
+        if shown || elem.says || elem.tag is "TD" | "TH" { kept[index] = true }
+        if kept[index] { kept[elem.parent] = true }
+    }
+    if !any { return .None }
+    let root = pdf_reserve(mut objects)
+    let ids: Vec<u64> = Vec.with_capacity(count)
+    for index in 0..count { ids.push(if kept[index] { pdf_reserve(mut objects) } else { 0 }) }
+
+    for index in 0..count {
+        if !kept[index] { continue }
+        let elem = tree.elems[index]
+        let parent = if index == TAG_ROOT { root } else { ids[elem.parent] }
+        let body = "<< /S /${elem.tag} /P $parent 0 R"
+        // The page of the first thing of a page that the element holds.
+        let first: Option<u64> = .None
+        for kid in elem.kids {
+            if kid is .Marked { page, .. } | .Object { page, .. } {
+                first = .Some(page)
+                break
+            }
+        }
+        if first is .Some(page) { body.push(" /Pg ${pages[page]} 0 R") }
+        body.push(elem.entries)
+        // A list says how its items are marked, if they are.
+        if elem.numbered is .Some(numbered) && has_labels(tree, elem, kept) {
+            let numbering = if numbered { "Decimal" } else { "Disc" }
+            body.push(" /A << /O /List /ListNumbering /$numbering >>")
+        }
+        let kids: Vec<str> = Vec.with_capacity(elem.kids.len())
+        // What is of another page than the first says which.
+        for kid in elem.kids {
+            match kid {
+                .Elem(below) => if kept[below] { kids.push("${ids[below]} 0 R") }
+                .Marked { page, mark } => {
+                    let same = first == .Some(page)
+                    let on = "/Pg ${pages[page]} 0 R"
+                    kids.push(if same { "$mark" } else { "<< /Type /MCR $on /MCID $mark >>" })
+                }
+                .Object { page, object } => {
+                    let on = if first == .Some(page) { "" } else { "/Pg ${pages[page]} 0 R " }
+                    kids.push("<< /Type /OBJR $on/Obj $object 0 R >>")
+                }
+            }
+        }
+        if kids.len() == 1 { body.push(" /K ${kids[0]}") }
+        if kids.len() > 1 { body.push(" /K [${std.text.join(kids, " ")}]") }
+        body.push(" >>")
+        pdf_set(mut objects, ids[index], body)
+    }
+
+    // From a page and a number there, and from an object, to the element.
+    let parents = std.text.Builder.new()
+    for page in 0..marked.len() {
+        let elems: Vec<str> = ["${ids[elem]} 0 R" for elem in marked[page]]
+        parents.push_str(" $page [${std.text.join(elems, " ")}]")
+    }
+    for index in 0..objects_of.len() {
+        parents.push_str(" ${pages.len() + index} ${ids[objects_of[index]]} 0 R")
+    }
+    let next = pages.len() + objects_of.len()
+    let all = parents.finish()
+    let map = pdf_add(mut objects, "<< /Nums [${without_space(all)}] >>")
+    let tables = "/ParentTree $map 0 R /ParentTreeNextKey $next"
+    pdf_set(mut objects, root, "<< /Type /StructTreeRoot /K ${ids[TAG_ROOT]} 0 R $tables >>")
+    .Some(root)
+}
+
+/// Whether an item of a list has a label that is written.
+priv fn has_labels(tree: TagTree, list: TagElem, kept: [bool]) -> bool {
+    for kid in list.kids {
+        let .Elem(item) = kid else { continue }
+        for below in tree.elems[item].kids {
+            let .Elem(label) = below else { continue }
+            if kept[label] && tree.elems[label].tag == "Lbl" { return true }
+        }
+    }
+    false
+}
