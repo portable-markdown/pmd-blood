@@ -1,0 +1,33 @@
+namespace pmd
+
+test "the ranges are in order and apart" {
+    for at in 1..PUNCTUATION.len() {
+        if at % 2 == 1 {
+            assert PUNCTUATION[at - 1] <= PUNCTUATION[at]
+        } else {
+            assert PUNCTUATION[at - 1] + 1 < PUNCTUATION[at]
+        }
+    }
+    assert PUNCTUATION[0] > 0x7f
+}
+
+test "punctuation is the categories P and S" {
+    // Po, Sc, Pi, Pf, Pd, Sm, Sk, So, and one of the last range.
+    for c in std.text.chars("!£«»—×˜©。€😀\u{1fbca}") { assert is_punctuation(c) }
+    // Letters, digits, marks, spaces and what has no category.
+    for c in std.text.chars("aé中7٣\u{301} \u{a0}\u{378}\u{10ffff}") { assert !is_punctuation(c) }
+    let ascii: u64 = 0
+    for c in 0u32..0x80 {
+        if is_punctuation(c) { ascii += 1 }
+    }
+    assert ascii == 32
+}
+
+test "whitespace is four controls and the category Zs" {
+    for c in std.text.chars("\t\n\u{c}\r \u{a0}\u{1680}\u{2000}\u{200a}\u{202f}\u{205f}\u{3000}") {
+        assert is_whitespace(c)
+    }
+    // A line tabulation, a next line, a zero width space, a line separator:
+    // whitespace for Unicode or for no one, not for CommonMark.
+    for c in std.text.chars("\u{b}\u{85}\u{200b}\u{2028}a") { assert !is_whitespace(c) }
+}
