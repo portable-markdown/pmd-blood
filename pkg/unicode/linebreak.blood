@@ -1,0 +1,202 @@
+/// Where a line of text may end: the rules of Unicode Standard Annex #14,
+/// <https://www.unicode.org/reports/tr14/>, version 15.0.0.
+///
+/// The class of a character decides alone. So where the annex asks for more,
+/// the rules are simpler here:
+///
+/// - LB1: every character of the class SA is a letter, also a mark.
+/// - LB30: it holds for wide parentheses too.
+/// - LB30b: it holds for the class EB only, and for no unassigned character.
+namespace pmd.unicode
+
+/// A place where a line may end.
+@derive(Copy, Eq, Show)
+pub struct LineBreak {
+    /// The byte offset of the character after the break.
+    pub at: u64
+    /// The line must end here.
+    pub mandatory: bool
+}
+
+/// The classes that rule LB1 leaves, by their names in the annex. `ZJ` is ZWJ.
+@derive(Copy, Eq, Show)
+priv enum Class {
+    // The end of a line: mandatory break, carriage return, line feed, next line.
+    BK, CR, LF, NL
+    // Space, zero width space, zero width joiner, word joiner, glue, mark.
+    SP, ZW, ZJ, WJ, GL, CM
+    // A break before and after, after or before, a hyphen, an object.
+    B2, BA, BB, HY, CB
+    // Closing punctuation, closing parenthesis, exclamation mark, ellipsis,
+    // what starts no line, opening punctuation, quotation mark.
+    CL, CP, EX, IN, NS, OP, QU
+    // Separator in a number, digit, sign after and before a number, slash.
+    IS, NU, PO, PR, SY
+    // Letter, Hebrew letter, ideograph, emoji, its modifier, half of a flag.
+    AL, HL, ID, EB, EM, RI
+    // Hangul: syllables of two and of three letters; first, middle and last
+    // letters.
+    H2, H3, JL, JV, JT
+}
+
+priv fn class_of(ch: u32) -> Class {
+    let runs: [u8] = CLASS_RUNS
+    let at = value_at(runs, 10, ch)
+    match (runs[at], runs[at + 1]) {
+        ('A', 'L') => .AL
+        ('B', '2') => .B2
+        ('B', 'A') => .BA
+        ('B', 'B') => .BB
+        ('B', 'K') => .BK
+        ('C', 'B') => .CB
+        ('C', 'L') => .CL
+        ('C', 'M') => .CM
+        ('C', 'P') => .CP
+        ('C', 'R') => .CR
+        ('E', 'B') => .EB
+        ('E', 'M') => .EM
+        ('E', 'X') => .EX
+        ('G', 'L') => .GL
+        // Of the 28 syllables that differ in the last letter, the first has none.
+        ('H', '2') => if (ch - 0xac00) % 28 == 0 { .H2 } else { .H3 }
+        ('H', 'L') => .HL
+        ('H', 'Y') => .HY
+        ('I', 'D') => .ID
+        ('I', 'N') => .IN
+        ('I', 'S') => .IS
+        ('J', 'L') => .JL
+        ('J', 'T') => .JT
+        ('J', 'V') => .JV
+        ('L', 'F') => .LF
+        ('N', 'L') => .NL
+        ('N', 'S') => .NS
+        ('N', 'U') => .NU
+        ('O', 'P') => .OP
+        ('P', 'O') => .PO
+        ('P', 'R') => .PR
+        ('Q', 'U') => .QU
+        ('R', 'I') => .RI
+        ('S', 'P') => .SP
+        ('S', 'Y') => .SY
+        ('W', 'J') => .WJ
+        ('Z', 'J') => .ZJ
+        ('Z', 'W') => .ZW
+        _ => .AL
+    }
+}
+
+/// What the rules ask about the text before a character.
+@derive(Copy)
+priv struct Before {
+    /// The class of the last character. A mark has that of the character it is on.
+    last: Class
+    /// The class of the last character that is no space.
+    solid: Class
+    /// The last character is a zero width joiner.
+    joiner: bool
+    /// The last character is a hyphen after a Hebrew letter.
+    hebrew_hyphen: bool
+    /// The last character is the first half of a flag.
+    half_flag: bool
+}
+
+/// The places where a line of `text` may end, in order: Unicode Standard
+/// Annex #14. The last is the end of the text, which is mandatory.
+pub fn line_breaks(text: str) -> Vec<LineBreak> {
+    let found: Vec<LineBreak> = []
+    let before = Before { last: .BK, solid: .BK, joiner: false, hebrew_hyphen: false, half_flag: false }
+    for (at, c) in std.text.char_indices(text) {
+        let class = class_of(c)
+        // LB2: no line ends at the start of the text.
+        if at > 0 {
+            let mandatory = must_end(before.last, class)
+            if mandatory || may_end(before, class) { found.push(LineBreak { at, mandatory }) }
+        }
+        before = followed(before, class)
+    }
+    // LB3
+    if text.len() > 0 { found.push(LineBreak { at: text.len(), mandatory: true }) }
+    found
+}
+
+/// What `before` is after one more character.
+priv fn followed(before: Before, class: Class) -> Before {
+    let mark = class is .CM | .ZJ
+    let joiner = class is .ZJ
+    // LB9
+    if mark && carries_marks(before.last) { return Before { joiner, ..before } }
+    // LB10
+    let last: Class = if mark { .AL } else { class }
+    Before {
+        last
+        solid: if last is .SP { before.solid } else { last }
+        joiner
+        hebrew_hyphen: before.last is .HL && last is .HY | .BA
+        half_flag: last is .RI && !before.half_flag
+    }
+}
+
+/// Whether a mark after a character of this class belongs to it: rule LB9.
+priv fn carries_marks(class: Class) -> bool { !(class is .BK | .CR | .LF | .NL | .SP | .ZW) }
+
+/// Whether a line must end between two characters.
+priv fn must_end(last: Class, next: Class) -> bool {
+    // LB4, LB5
+    last is .BK | .LF | .NL || last is .CR && !(next is .LF)
+}
+
+/// Whether a line may end between `before` and `next`, where it need not. The
+/// first rule that speaks of the two decides.
+priv fn may_end(before: Before, next: Class) -> bool {
+    match (before.last, next) {
+        // LB6, LB7
+        (_, .BK | .CR | .LF | .NL | .SP | .ZW) => false
+        // LB8, LB8a
+        _ if before.solid is .ZW => true
+        _ if before.joiner => false
+        // LB9, LB10
+        (_, .CM | .ZJ) => !carries_marks(before.last) && may_end(before, .AL)
+        // LB11
+        (_, .WJ) | (.WJ, _) => false
+        // LB12, LB12a
+        (.GL, _) => false
+        (last, .GL) if !(last is .SP | .BA | .HY) => false
+        // LB13
+        (_, .CL | .CP | .EX | .IS | .SY) => false
+        // LB14, LB15, LB16, LB17
+        _ if before.solid is .OP => false
+        (_, .OP) if before.solid is .QU => false
+        (_, .NS) if before.solid is .CL | .CP => false
+        (_, .B2) if before.solid is .B2 => false
+        // LB18
+        (.SP, _) => true
+        // LB19
+        (_, .QU) | (.QU, _) => false
+        // LB20
+        (_, .CB) | (.CB, _) => true
+        // LB21, LB21a, LB21b
+        (_, .BA | .HY | .NS) | (.BB, _) => false
+        _ if before.hebrew_hyphen => false
+        (.SY, .HL) => false
+        // LB22
+        (_, .IN) => false
+        // LB23, LB23a
+        (.AL | .HL, .NU) | (.NU, .AL | .HL) => false
+        (.PR, .ID | .EB | .EM) | (.ID | .EB | .EM, .PO) => false
+        // LB24
+        (.PR | .PO, .AL | .HL) | (.AL | .HL, .PR | .PO) => false
+        // LB25
+        (.CL | .CP | .NU, .PO | .PR) | (.PO | .PR, .OP | .NU) | (.HY | .IS | .NU | .SY, .NU) => false
+        // LB26, LB27
+        (.JL, .JL | .JV | .H2 | .H3) | (.JV | .H2, .JV | .JT) | (.JT | .H3, .JT) => false
+        (.JL | .JV | .JT | .H2 | .H3, .PO) | (.PR, .JL | .JV | .JT | .H2 | .H3) => false
+        // LB28, LB29
+        (.AL | .HL | .IS, .AL | .HL) => false
+        // LB30, LB30a, LB30b
+        (.AL | .HL | .NU, .OP) | (.CP, .AL | .HL | .NU) => false
+        (_, .RI) if before.half_flag => false
+        (.EB, .EM) => false
+        // LB31
+        _ => true
+    }
+}

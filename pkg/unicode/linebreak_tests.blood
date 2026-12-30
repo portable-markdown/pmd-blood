@@ -1,0 +1,220 @@
+namespace pmd.unicode
+
+/// The text with a `|` at each place where a line may end, and a `!` where it
+/// must.
+priv fn with_breaks(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for found in line_breaks(text) {
+        out.push(text[from..found.at])
+        out.push(if found.mandatory { "!" } else { "|" })
+        from = found.at
+    }
+    assert from == text.len()
+    out
+}
+
+test "the places are given in bytes" {
+    assert line_breaks("a b \nc") == [
+        LineBreak { at: 2, mandatory: false },
+        LineBreak { at: 5, mandatory: true },
+        LineBreak { at: 6, mandatory: true },
+    ]
+    assert line_breaks("Hello world!") == [
+        LineBreak { at: 6, mandatory: false },
+        LineBreak { at: 12, mandatory: true },
+    ]
+    assert line_breaks("è ù") == [LineBreak { at: 3, mandatory: false }, LineBreak { at: 5, mandatory: true }]
+}
+
+test "a character has its class" {
+    let cases: Vec<(u32, Class)> = [
+        ('\u{b}', .BK), ('\r', .CR), ('\n', .LF), ('\u{85}', .NL),
+        (' ', .SP), ('\u{200b}', .ZW), ('\u{200d}', .ZJ), ('\u{2060}', .WJ), ('\u{a0}', .GL), ('\u{301}', .CM),
+        ('\u{2014}', .B2), ('\u{ad}', .BA), ('\u{b4}', .BB), ('-', .HY), ('\u{fffc}', .CB),
+        ('}', .CL), (')', .CP), ('!', .EX), ('\u{2026}', .IN), ('\u{3005}', .NS), ('(', .OP), ('"', .QU),
+        ('.', .IS), ('7', .NU), ('%', .PO), ('$', .PR), ('/', .SY),
+        ('a', .AL), ('\u{5d0}', .HL), ('\u{4e2d}', .ID), ('\u{1f44d}', .EB), ('\u{1f3fd}', .EM), ('\u{1f1ee}', .RI),
+        ('\u{ac00}', .H2), ('\u{ac01}', .H3), ('\u{ac1b}', .H3), ('\u{ac1c}', .H2), ('\u{d7a3}', .H3),
+        ('\u{1100}', .JL), ('\u{1161}', .JV), ('\u{11a8}', .JT),
+        // LB1: ambiguous, small kana, Thai, not assigned, and the last one.
+        ('\u{a7}', .AL), ('\u{3041}', .NS), ('\u{e01}', .AL), ('\u{e31}', .AL), ('\u{378}', .AL), ('\u{10ffff}', .AL),
+        ('\u{e01ef}', .CM),
+    ]
+    let shown: Set<str> = []
+    for (ch, class) in cases {
+        assert class_of(ch) == class
+        shown.insert("$class")
+    }
+    // No class of the table is left out.
+    for name in check_runs(CLASS_RUNS, 10) { assert shown.contains("Class.$name") }
+}
+
+test "a text ends with a break and does not start with one, LB2 and LB3" {
+    assert with_breaks("") == ""
+    assert with_breaks("a") == "a!"
+    assert with_breaks(" ") == " !"
+    assert with_breaks("\n") == "\n!"
+    assert with_breaks("\u{fffc}") == "\u{fffc}!"
+}
+
+test "a line must end after a line end, LB4 and LB5" {
+    assert with_breaks("a\nb") == "a\n!b!"
+    assert with_breaks("a\r\nb") == "a\r\n!b!"
+    assert with_breaks("a\rb") == "a\r!b!"
+    assert with_breaks("a\n\rb") == "a\n!\r!b!"
+    assert with_breaks("a\u{b}b\u{c}c\u{85}d\u{2028}e\u{2029}f") == "a\u{b}!b\u{c}!c\u{85}!d\u{2028}!e\u{2029}!f!"
+}
+
+test "no line ends before a line end or a space, LB6 and LB7" {
+    assert with_breaks("a \n b") == "a \n! |b!"
+    assert with_breaks("a   b") == "a   |b!"
+    assert with_breaks("中\n") == "中\n!"
+    assert with_breaks("中 \u{200b}中") == "中 \u{200b}|中!"
+}
+
+test "a line may end after a zero width space, LB8" {
+    assert with_breaks("a\u{200b}b") == "a\u{200b}|b!"
+    assert with_breaks("a\u{200b}  )") == "a\u{200b}  |)!"
+    assert with_breaks("a\u{200b}\u{301}b") == "a\u{200b}|\u{301}b!"
+    assert with_breaks("a\u{200b}\u{2060}b") == "a\u{200b}|\u{2060}b!"
+}
+
+test "a zero width joiner joins, LB8a" {
+    assert with_breaks("中\u{200d}中") == "中\u{200d}中!"
+    assert with_breaks("中\u{200d}\u{fffc}") == "中\u{200d}\u{fffc}!"
+    assert with_breaks("👩\u{200d}🚀 👩") == "👩\u{200d}🚀 |👩!"
+    assert with_breaks("a\u{200d}\nb") == "a\u{200d}\n!b!"
+}
+
+test "a mark belongs to the character before it, LB9 and LB10" {
+    assert with_breaks("中\u{301}\u{302}中") == "中\u{301}\u{302}|中!"
+    assert with_breaks("(\u{301}中") == "(\u{301}中!"
+    assert with_breaks("1\u{301}%") == "1\u{301}%!"
+    // After a space or at the start of a line it is a letter.
+    assert with_breaks("a \u{301}b") == "a |\u{301}b!"
+    assert with_breaks("\u{301}中") == "\u{301}|中!"
+    assert with_breaks("\n\u{301}1") == "\n!\u{301}1!"
+}
+
+test "a word joiner joins, LB11" {
+    assert with_breaks("中\u{2060}中") == "中\u{2060}中!"
+    assert with_breaks("中 \u{2060}中") == "中 \u{2060}中!"
+    assert with_breaks("中\u{2060} 中") == "中\u{2060} |中!"
+}
+
+test "a no-break space joins, LB12 and LB12a" {
+    assert with_breaks("中\u{a0}中") == "中\u{a0}中!"
+    assert with_breaks("中 \u{a0}中") == "中 |\u{a0}中!"
+    assert with_breaks("a-\u{a0}b") == "a-|\u{a0}b!"
+    assert with_breaks("a\u{ad}\u{a0}b") == "a\u{ad}|\u{a0}b!"
+}
+
+test "no line starts with what closes, LB13" {
+    assert with_breaks("中) 中} 中! 中, 中/") == "中) |中} |中! |中, |中/!"
+    assert with_breaks("中 ) } ! , /") == "中 ) } ! , /!"
+}
+
+test "spaces do not part what holds together over them, LB14 to LB17" {
+    assert with_breaks("(  中") == "(  中!"
+    assert with_breaks("( \u{301}中") == "( \u{301}|中!"
+    assert with_breaks("\"  (") == "\"  (!"
+    assert with_breaks("\"  中") == "\"  |中!"
+    assert with_breaks("}  々 )  々") == "}  々 )  々!"
+    assert with_breaks("中  々") == "中  |々!"
+    assert with_breaks("—  — 中") == "—  — |中!"
+    assert with_breaks("—中") == "—|中!"
+}
+
+test "a line may end after spaces, LB18" {
+    assert with_breaks("a b") == "a |b!"
+    assert with_breaks(" a") == " |a!"
+    assert with_breaks("a (b") == "a |(b!"
+    assert with_breaks("a -b") == "a |-|b!"
+}
+
+test "a quotation mark holds on to both sides, LB19" {
+    assert with_breaks("中\"中") == "中\"中!"
+    assert with_breaks("中 \"中") == "中 |\"中!"
+    assert with_breaks("\u{fffc}\"\u{fffc}") == "\u{fffc}\"\u{fffc}!"
+}
+
+test "a line may end before and after an object, LB20" {
+    assert with_breaks("a\u{fffc}b") == "a|\u{fffc}|b!"
+    assert with_breaks("´\u{fffc}…") == "´|\u{fffc}|…!"
+    assert with_breaks("א-\u{fffc}") == "א-|\u{fffc}!"
+}
+
+test "a hyphen holds on to what is before it, LB21, LB21a and LB21b" {
+    assert with_breaks("中-中") == "中-|中!"
+    assert with_breaks("a\u{ad}b") == "a\u{ad}|b!"
+    assert with_breaks("中々中") == "中々|中!"
+    assert with_breaks("中´中") == "中|´中!"
+    // Not so in Hebrew, where the hyphen holds on to both sides.
+    assert with_breaks("א-א") == "א-א!"
+    assert with_breaks("א\u{301}-\u{301}中") == "א\u{301}-\u{301}中!"
+    assert with_breaks("א\u{ad}\u{a0}") == "א\u{ad}\u{a0}!"
+    assert with_breaks("א--א") == "א--|א!"
+    assert with_breaks("א- א") == "א- |א!"
+    assert with_breaks("a/b") == "a/|b!"
+    assert with_breaks("a/א") == "a/א!"
+}
+
+test "an ellipsis holds on to what is before it, LB22" {
+    assert with_breaks("中…中") == "中…|中!"
+    assert with_breaks("中 …") == "中 |…!"
+}
+
+test "numbers hold on to letters and signs, LB23 to LB25" {
+    assert with_breaks("a1א1a") == "a1א1a!"
+    assert with_breaks("1中1") == "1|中|1!"
+    assert with_breaks(r"$中% $👍% 中$") == r"$中% |$👍% |中|$!"
+    assert with_breaks(r"$a% a$") == r"$a% |a$!"
+    assert with_breaks(r"$(12.35/6)%") == r"$(12.35/6)%!"
+    assert with_breaks(r"$-5 }% }$ %(") == r"$-5 }% }$ |%(!"
+    assert with_breaks("中-5 中,5") == "中-5 |中,5!"
+    assert with_breaks(r"$$ %% -%") == r"$|$ |%|% |-|%!"
+}
+
+test "a Hangul syllable holds together, LB26 and LB27" {
+    assert with_breaks("\u{1100}\u{1100}\u{1161}\u{1161}\u{11a8}\u{11a8}") == "\u{1100}\u{1100}\u{1161}\u{1161}\u{11a8}\u{11a8}!"
+    assert with_breaks("\u{1100}가\u{1161}\u{11a8}") == "\u{1100}가\u{1161}\u{11a8}!"
+    assert with_breaks("\u{1100}각\u{11a8}") == "\u{1100}각\u{11a8}!"
+    assert with_breaks("각\u{1161}") == "각|\u{1161}!"
+    assert with_breaks("\u{11a8}\u{1161}") == "\u{11a8}|\u{1161}!"
+    assert with_breaks("한국어") == "한|국|어!"
+    assert with_breaks("$가% $각% $\u{1100}% $\u{1161}% $\u{11a8}%")
+        == "$가% |$각% |$\u{1100}% |$\u{1161}% |$\u{11a8}%!"
+}
+
+test "a word holds together, LB28 and LB29" {
+    assert with_breaks("abc") == "abc!"
+    assert with_breaks("aאa") == "aאa!"
+    assert with_breaks("e.g.") == "e.g.!"
+    assert with_breaks("中.中") == "中.|中!"
+}
+
+test "a parenthesis in a word holds on to it, LB30" {
+    assert with_breaks("a(s)b") == "a(s)b!"
+    assert with_breaks("1(2)3") == "1(2)3!"
+    assert with_breaks("中(中)中") == "中|(中)|中!"
+}
+
+test "a flag holds together, LB30a" {
+    assert with_breaks("🇮🇹🇫🇷🇩🇪") == "🇮🇹|🇫🇷|🇩🇪!"
+    assert with_breaks("🇮🇹🇫") == "🇮🇹|🇫!"
+    assert with_breaks("a🇮🇹") == "a|🇮🇹!"
+    assert with_breaks("🇮\u{301}🇹🇫") == "🇮\u{301}🇹|🇫!"
+    assert with_breaks("🇮 🇹🇫") == "🇮 |🇹🇫!"
+}
+
+test "an emoji holds on to its modifier, LB30b" {
+    assert with_breaks("👍🏽👍🏽") == "👍🏽|👍🏽!"
+    assert with_breaks("中🏽") == "中|🏽!"
+}
+
+test "a line may end anywhere else, LB31" {
+    assert with_breaks("中文") == "中|文!"
+    assert with_breaks("a中a") == "a|中|a!"
+    assert with_breaks("👍👍") == "👍|👍!"
+}
