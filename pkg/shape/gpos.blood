@@ -1,8 +1,8 @@
 /// The lookups of the table `GPOS`, which move glyphs and attach some to others.
 ///
-/// Each function here uses the subtable at `at` for the current glyph, which
-/// has the number `index` in the coverage of the subtable. It gives whether the
-/// subtable has something for that glyph.
+/// Each function here uses a subtable for the current glyph, which has the
+/// number `index` in the coverage of the subtable. It gives whether the subtable
+/// has something for that glyph.
 namespace pmd.shape
 
 /// The fields of a value that shaping uses: how far a glyph is moved to the
@@ -36,18 +36,27 @@ priv fn add_value(mut b: ShapeBuffer, table: [u8], i: u64, at: u64, format: u64)
 }
 
 /// Moves the glyph. All glyphs of the subtable have the same value.
-priv fn adjust_all(source: LookupSource, mut b: ShapeBuffer, at: u64) -> bool {
-    let format = std.bytes.load_u16_be(source.table, at + 4).to_u64()
-    let _ = add_value(mut b, source.table, b.idx, at + 6, format)
+priv fn adjust_all(source: LookupSource, mut b: ShapeBuffer, subtable: Subtable) -> bool {
+    let fields = fields_at(subtable)
+    let format = std.bytes.load_u16_be(source.table, fields).to_u64()
+    let _ = add_value(mut b, source.table, b.idx, fields + 2, format)
     b.idx += 1
     true
 }
 
 /// Moves the glyph by the value that it has in the subtable.
-priv fn adjust_each(source: LookupSource, mut b: ShapeBuffer, at: u64, index: u64) -> bool {
-    if index >= std.bytes.load_u16_be(source.table, at + 6) { return false }
-    let format = std.bytes.load_u16_be(source.table, at + 4).to_u64()
-    let _ = add_value(mut b, source.table, b.idx, at + 8 + index * value_len(format), format)
+priv fn adjust_each(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    subtable: Subtable,
+    index: u64,
+) -> bool {
+    let fields = fields_at(subtable)
+    let size = size_in(subtable)
+    if index >= number_of_size(source.table, fields + 2, size) { return false }
+    let format = std.bytes.load_u16_be(source.table, fields).to_u64()
+    let value = fields + 2 + size + index * value_len(format)
+    let _ = add_value(mut b, source.table, b.idx, value, format)
     b.idx += 1
     true
 }

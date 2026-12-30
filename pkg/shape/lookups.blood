@@ -237,6 +237,7 @@ priv fn usual_formats(lookup_type: u64, is_gsub: bool) -> u64 {
 priv fn has_wide_form(kind: SubtableKind) -> bool {
     kind is .SingleDelta | .SingleList | .Multiple | .Alternate | .Ligature | .ReverseChain
         | .ContextGlyphs | .ContextClasses | .ContextCoverages | .ChainGlyphs | .ChainClasses
+        | .AdjustAll | .AdjustEach
 }
 
 priv fn subtable_kind(format: u64, lookup_type: u64, is_gsub: bool) -> Option<SubtableKind> {
