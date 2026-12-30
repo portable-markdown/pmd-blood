@@ -1,0 +1,109 @@
+namespace pmd.shape
+
+/// Features written as in a style: `liga=0 aalt=2`.
+priv fn features_in(text: str) -> Vec<Feature> {
+    let features: Vec<Feature> = []
+    for part in text.split(" ") {
+        if part == "" { continue }
+        let b: [u8] = part
+        let value = (std.num.parse_u64(part[5..]) ?? 0).to_u32()
+        features.push(Feature { tag: [b[0], b[1], b[2], b[3]], value })
+    }
+    features
+}
+
+priv fn lookups_in(plan: [PlanLookup]) -> Vec<u32> { [lookup.index for lookup in plan] }
+
+priv fn mask_of_lookup(plan: [PlanLookup], index: u32) -> u32 {
+    let mask: u32 = 0
+    for lookup in plan { if lookup.index == index { mask |= lookup.mask } }
+    mask
+}
+
+test "the plan of a real font has the lookups of its features" {
+    provide { std.sys.SystemFs } {
+        let font = Font.read(pmd.testing.read("pkg/compile/fonts/whole/NotoSerif-Regular.ttf")?).get()?
+        let plan = shape_plan(font, .Some(b"Latn"), [])
+        assert lookups_in(plan.gsub) == [2, 3, 5, 25, 26, 27, 28, 29, 40]
+        assert lookups_in(plan.gpos) == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert mask_of_lookup(plan.gsub, 40) == GLOBAL_MASK && plan.global_mask == GLOBAL_MASK
+        assert plan.kern_mask == GLOBAL_MASK
+        // The lookups for fractions are for some glyphs only.
+        assert plan.numerator_mask != 0 && mask_of_lookup(plan.gsub, 25) == plan.numerator_mask
+        assert plan.denominator_mask != 0 && mask_of_lookup(plan.gsub, 26) == plan.denominator_mask
+        assert plan.fraction_mask != 0 && mask_of_lookup(plan.gsub, 28) == plan.fraction_mask
+        assert plan.uses_gpos && plan.zeroes_marks && !plan.places_marks
+        // Marks heed the joiners.
+        assert plan.gpos[0].passes_joiners && !plan.gpos[9].passes_joiners
+        // The font has other lookups for the script Cyrillic.
+        assert lookups_in(shape_plan(font, .Some(b"Cyrl"), []).gsub) == [2, 3, 5, 16, 25, 26, 27, 28, 29, 40]
+    }
+}
+
+test "a text can ask for features" {
+    provide { std.sys.SystemFs } {
+        let font = Font.read(pmd.testing.read("pkg/compile/fonts/whole/NotoSerif-Regular.ttf")?).get()?
+        let plan = shape_plan(font, .Some(b"Latn"), features_in("smcp=1 liga=0 frac=1 kern=0"))
+        assert lookups_in(plan.gsub) == [2, 3, 5, 25, 26, 27, 28, 29, 38]
+        assert lookups_in(plan.gpos) == [2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert plan.fraction_mask == GLOBAL_MASK && plan.kern_mask == 0
+        // The last value counts, and the mask has room for the greatest one.
+        plan = shape_plan(font, .Some(b"Latn"), features_in("aalt=9 aalt=2"))
+        let mask = mask_of_lookup(plan.gsub, 1)
+        assert mask.popcount() == 2 && mask != GLOBAL_MASK
+        assert (plan.global_mask & mask) >> mask.trailing_zeros() == 2
+        // A name that no font has, and an empty one.
+        let unknown = [Feature { tag: b"zzzz", value: 7 }, Feature { tag: [0, 0, 0, 0], value: 1 }]
+        plan = shape_plan(font, .Some(b"Latn"), unknown)
+        assert plan.global_mask == GLOBAL_MASK && plan.gsub.len() == 9
+    }
+}
+
+test "features without bits are left out" {
+    let scripts = "1 latn 8 | 4 0 | 0 65535 5 0 1 2 3 4"
+    let features = "5 aaaa 32 bbbb 38 cccc 44 dddd 50 liga 56 | 0 1 0 | 0 1 1 | 0 1 2 | 0 1 3 | 0 1 4"
+    let font = font_with_layout([scripts, features, "5 12 12 12 12 12 | 1 0 0"])?
+    let plan = shape_plan(font, .None, features_in("aaaa=300 bbbb=127 cccc=4095 dddd=15"))
+    // Eight, seven and eight bits, and then four are left, of which the
+    // fourth one takes all.
+    let masks: Vec<u32> = [lookup.mask for lookup in plan.gsub]
+    assert masks == [0xff0, 0x7_f000, 0x7f8_0000, 0x7800_0000, GLOBAL_MASK]
+    assert plan.global_mask == GLOBAL_MASK | 300 << 4 & 0xff0 | 0x7_f000 | 0x7f8_0000 | 0x7800_0000
+    plan = shape_plan(font, .None, features_in("aaaa=300 bbbb=255 cccc=255 dddd=15"))
+    assert lookups_in(plan.gsub) == [0, 1, 2, 4]
+}
+
+test "the forms of a font with axes come first" {
+    let scripts = "1 latn 8 | 4 0 | 0 REQUIRED 3 0 1 2"
+    let features = "4 ccmp 26 liga 32 rvrn 38 zzzz 46 | 0 1 2 | 0 1 0 | 0 2 3 1 | 0 1 1"
+    let lookups = "4 10 10 10 10 | 1 0 0"
+    let font = font_with_layout([scripts.replace("REQUIRED", "65535"), features.clone(), lookups.clone()])?
+    assert lookups_in(shape_plan(font, .None, []).gsub) == [1, 3, 0, 2]
+    // A feature that the language always needs comes first too, if its name is
+    // not known.
+    font = font_with_layout([scripts.replace("REQUIRED", "3"), features, lookups])?
+    assert lookups_in(shape_plan(font, .None, []).gsub) == [1, 3, 0, 2]
+    assert lookups_in(shape_plan(font, .None, features_in("zzzz=1 rvrn=0")).gsub) == [0, 1, 2]
+    assert lookups_in(shape_plan(font, .None, features_in("zzzz=0 rvrn=0")).gsub) == [1, 0, 2]
+}
+
+test "Korean has features for the parts of its syllables" {
+    let scripts = "1 hang 8 | 4 0 | 0 65535 4 0 1 2 3"
+    let features = "4 calt 26 ljmo 32 tjmo 38 vjmo 44 | 0 1 0 | 0 1 1 | 0 1 2 | 0 1 3"
+    let font = font_with_layout([scripts, features, "4 10 10 10 10 | 1 0 0"])?
+    let plan = shape_plan(font, .Some(b"Hang"), [])
+    assert plan.shapes_jamo && !plan.zeroes_marks
+    let masks: Vec<u32> = [lookup.mask for lookup in plan.gsub]
+    assert masks == [plan.alternates_mask, plan.jamo_masks[0], plan.jamo_masks[2], plan.jamo_masks[1]]
+    // The alternates are on, but have a bit of their own to be turned off.
+    assert plan.global_mask == GLOBAL_MASK | plan.alternates_mask
+    assert !shape_plan(font, .Some(b"Kana"), []).shapes_jamo
+}
+
+test "a font without the tables gets the steps in their place" {
+    let none: Vec<MadeTable> = []
+    let plan = shape_plan(Font.read(made_font(none)).get()?, .Some(b"Latn"), [])
+    assert plan.gsub.len() == 0 && plan.gpos.len() == 0 && plan.global_mask == GLOBAL_MASK
+    assert plan.kern_mask == GLOBAL_MASK
+    assert !plan.uses_gpos && plan.places_marks && plan.moves_zeroed_marks && plan.zeroes_marks
+}

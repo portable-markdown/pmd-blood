@@ -1,0 +1,339 @@
+/// The plan for a text: which lookups of the font change its glyphs, in which
+/// order and for which glyphs, and which other steps are needed.
+namespace pmd.shape
+
+/// An OpenType feature and the value it is set to, for the whole text.
+@derive(Copy, Eq, Show)
+pub struct Feature {
+    pub tag: [u8; 4]
+    pub value: u32
+}
+
+/// A lookup that a plan uses.
+@derive(Copy, Eq, Show)
+priv struct PlanLookup {
+    index: u32
+    /// It is for the glyphs that have one of these bits in their own mask.
+    mask: u32
+    /// Whether the characters that keep letters from joining, or join them, are
+    /// passed over if a rule does not name them.
+    passes_joiners: bool = true
+    /// Whether one of several glyphs is taken at random.
+    is_random: bool = false
+}
+
+@derive(Default)
+priv struct ShapePlan {
+    gsub: Vec<PlanLookup> = []
+    gpos: Vec<PlanLookup> = []
+    /// The mask that every glyph starts with.
+    global_mask: u32 = 0
+    /// The bits of features that shaping turns on for some glyphs only.
+    fraction_mask: u32 = 0
+    numerator_mask: u32 = 0
+    denominator_mask: u32 = 0
+    /// Those of the first, the second and the third part of a Korean syllable.
+    jamo_masks: [u32; 3] = [0, 0, 0]
+    alternates_mask: u32 = 0
+    /// The bits of the glyphs that are kerned.
+    kern_mask: u32 = 0
+    /// Whether the parts of Korean syllables get features of their own.
+    shapes_jamo: bool = false
+    /// Whether `GPOS` moves the glyphs.
+    uses_gpos: bool = false
+    /// Whether marks take no room.
+    zeroes_marks: bool = false
+    /// Whether a mark that loses its width is moved back by it.
+    moves_zeroed_marks: bool = false
+    /// Whether marks are placed by the shapes of the glyphs, since no table
+    /// places them.
+    places_marks: bool = false
+}
+
+/// For all glyphs, unless the text says otherwise.
+priv const FEATURE_GLOBAL: u8 = 1
+/// Its glyphs are marked even if the font does not have the feature, for the
+/// steps that do the same without it.
+priv const FEATURE_HAS_FALLBACK: u8 = 2
+/// The joiners between two characters keep them apart.
+priv const FEATURE_HEEDS_JOINERS: u8 = 4
+priv const FEATURE_RANDOM: u8 = 8
+
+/// The features that every text is shaped with, sorted by their tags.
+priv const USUAL_FEATURES: [(str, u8); 26] = [
+    ("BUZZ", 1), ("Buzz", 1), ("HARF", 1), ("Harf", 1), ("abvm", 1), ("blwm", 1), ("calt", 1),
+    ("ccmp", 1), ("clig", 1), ("curs", 1), ("dist", 1), ("dnom", 0), ("frac", 0), ("kern", 3),
+    ("liga", 1), ("locl", 1), ("ltra", 1), ("ltrm", 1), ("mark", 5), ("mkmk", 5), ("numr", 0),
+    ("rand", 9), ("rclt", 1), ("rlig", 1), ("rvrn", 1), ("trak", 3),
+]
+
+/// A mask has one bit for all features that every glyph has, and up to eight
+/// bits for the value of each other one.
+priv const GLOBAL_MASK: u32 = 0x8000_0000
+priv const FIRST_FEATURE_BIT: u32 = 4
+priv const END_OF_FEATURE_BITS: u32 = 31
+priv const MOST_VALUE_BITS: u32 = 8
+
+/// A feature that a text is to be shaped with.
+@derive(Copy)
+priv struct FeatureRequest {
+    tag: u32
+    flags: u8
+    /// The greatest value that a glyph has for it, and that of the glyphs that
+    /// are not told another one.
+    most: u32
+    usual: u32
+    /// Its number in the lists of `GSUB` and `GPOS`, if the language has it.
+    listed: [u32; 2] = [NOT_LISTED, NOT_LISTED]
+    /// Whether it is on, and there are bits for it.
+    is_known: bool = false
+    /// The bits of a mask that are for it, if it is used.
+    mask: u32 = 0
+}
+
+priv const NOT_LISTED: u32 = 0xffff_ffff
+
+priv fn feature_request(tag: u32, flags: u8, value: u32) -> FeatureRequest {
+    FeatureRequest { tag, flags, most: value, usual: if flags & FEATURE_GLOBAL != 0 { value } else { 0 } }
+}
+
+/// The features for a text, sorted by their tags. `features` are those that the
+/// text asks for: the last value for a tag counts.
+priv fn feature_requests(features: [Feature], shapes_jamo: bool) -> Vec<FeatureRequest> {
+    let requests: Vec<FeatureRequest> = Vec.with_capacity(30 + features.len())
+    for usual in USUAL_FEATURES {
+        let most: u32 = if usual.1 & FEATURE_RANDOM != 0 { 255 } else { 1 }
+        requests.push(feature_request(tag_number(usual.0), usual.1, most))
+    }
+    if features.len() == 0 && !shapes_jamo { return requests }
+    if shapes_jamo {
+        for tag in JAMO_FEATURES { requests.push(feature_request(tag_number(tag), 0, 1)) }
+    }
+    for feature in features {
+        let tag = tag_number(feature.tag)
+        if tag != 0 { requests.push(feature_request(tag, FEATURE_GLOBAL, feature.value)) }
+    }
+    // The parts of syllables are left out of the alternates for a context.
+    if shapes_jamo { requests.push(feature_request(tag_number(b"calt"), 0, 1)) }
+    requests.sort_by({ a, b => a.tag.cmp(b.tag) })
+    merge_requests(mut requests)
+    requests
+}
+
+priv const JAMO_FEATURES: [str; 3] = ["ljmo", "vjmo", "tjmo"]
+
+/// Makes one request of those that have the same tag, which are next to each
+/// other. A later one for all glyphs takes the place of those before it.
+priv fn merge_requests(mut requests: Vec<FeatureRequest>) {
+    let last: u64 = 0
+    for i in 1..requests.len() {
+        let next = requests[i]
+        if next.tag != requests[last].tag {
+            last += 1
+            requests[last] = next
+            continue
+        }
+        let merged = requests[last]
+        if next.flags & FEATURE_GLOBAL != 0 {
+            merged.flags |= FEATURE_GLOBAL
+            merged.most = next.most
+            merged.usual = next.usual
+        } else {
+            merged.flags &= ~FEATURE_GLOBAL
+            merged.most = std.num.max(merged.most, next.most)
+        }
+        merged.flags |= next.flags & FEATURE_HAS_FALLBACK
+        requests[last] = merged
+    }
+    requests.truncate(last + 1)
+}
+
+/// The tag for a script in the lists of a font.
+priv fn script_tag(script: [u8; 4]) -> u32 {
+    // The two Japanese scripts share one.
+    if script == b"Hira" { return tag_number(b"kana") }
+    tag_number(script) | 0x2000_0000
+}
+
+/// The plan for texts of a script, with the features that they ask for.
+priv fn shape_plan(font: Font, script: Option<[u8; 4]>, features: [Feature]) -> ShapePlan {
+    let is_korean = script == .Some(b"Hang")
+    let plan = ShapePlan { shapes_jamo: is_korean }
+    let requests = feature_requests(features, plan.shapes_jamo)
+    let tag: Option<u32> = .None
+    if script is .Some(name) { tag = .Some(script_tag(name)) }
+    let in_gsub = find_features(font, font.shaping.gsub, 0, tag, mut requests)
+    let in_gpos = find_features(font, font.shaping.gpos, 1, tag, mut requests)
+    plan.global_mask = give_masks(mut requests)
+    if in_gsub is .Some(language) {
+        plan.gsub = plan_lookups(font, font.shaping.gsub, 0, language, requests)
+    }
+    if in_gpos is .Some(language) {
+        plan.gpos = plan_lookups(font, font.shaping.gpos, 1, language, requests)
+    }
+    keep_masks(mut plan, requests)
+    choose_steps(mut plan, font, is_korean)
+    plan
+}
+
+/// Finds the numbers of the features in a table, and returns the place of the
+/// language that has them. `slot` is 0 for `GSUB` and 1 for `GPOS`.
+priv fn find_features(
+    font: Font,
+    layout: view LayoutTable,
+    slot: u64,
+    script: Option<u32>,
+    mut requests: Vec<FeatureRequest>,
+) -> Option<u64> {
+    let table = layout_bytes(font, layout)
+    let language = language_at(table, script_at(table, layout, script)?)?
+    let features = features_of_language(table, language)
+    let count = feature_count(table, layout)
+    for i in 0..features.count {
+        let feature = std.bytes.load_u16_be(table, features.at + 2 * i)
+        if feature >= count { continue }
+        let tag = feature_tag(table, layout, feature.to_u64())
+        let at = place_of_request(requests, tag)
+        if at == requests.len() || requests[at].tag != tag { continue }
+        // The first one that is listed with a tag counts.
+        if requests[at].listed[slot] == NOT_LISTED { requests[at].listed[slot] = feature.to_u32() }
+    }
+    .Some(language)
+}
+
+/// The place of the first request whose tag is not less.
+priv fn place_of_request(requests: [FeatureRequest], tag: u32) -> u64 {
+    requests.partition_point({ request => request.tag < tag })
+}
+
+/// Gives the features that the font has their bits, and returns the mask that
+/// every glyph starts with.
+priv fn give_masks(mut requests: Vec<FeatureRequest>) -> u32 {
+    let global_mask = GLOBAL_MASK
+    let next_bit = FIRST_FEATURE_BIT
+    for i in 0..requests.len() {
+        let request = requests[i]
+        let is_plain = request.flags & FEATURE_GLOBAL != 0 && request.most == 1
+        let bits = if is_plain { 0 } else { std.num.min(MOST_VALUE_BITS, 32 - request.most.leading_zeros()) }
+        if request.most == 0 || next_bit + bits > END_OF_FEATURE_BITS { continue }
+        requests[i].is_known = true
+        let is_listed = request.listed[0] != NOT_LISTED || request.listed[1] != NOT_LISTED
+        if !is_listed && request.flags & FEATURE_HAS_FALLBACK == 0 { continue }
+        if is_plain {
+            requests[i].mask = GLOBAL_MASK
+            continue
+        }
+        let mask: u32 = ((1 << bits) - 1) << next_bit
+        requests[i].mask = mask
+        global_mask |= request.usual << next_bit & mask
+        next_bit += bits
+    }
+    global_mask
+}
+
+/// The lookups that are chosen from a table, in the order of their use.
+priv struct ChosenLookups {
+    lookups: Vec<PlanLookup> = []
+    /// Where those of this round start.
+    start: u64 = 0
+    /// For each lookup of the table, one more than its place in the list, if it
+    /// was chosen.
+    places: Vec<u64>
+}
+
+/// The lookups that the features of a language have in one table.
+priv fn plan_lookups(
+    font: Font,
+    layout: view LayoutTable,
+    slot: u64,
+    language: u64,
+    requests: [FeatureRequest],
+) -> Vec<PlanLookup> {
+    let table = layout_bytes(font, layout)
+    let chosen = ChosenLookups { places: Vec.filled(layout.lookups.len(), 0) }
+    // `GSUB` has two rounds. The first one is for the forms of a font with axes,
+    // and for a feature that the language always needs if it has no known name.
+    let first_tag = tag_number(b"rvrn")
+    let required = required_feature(table, layout, language)
+    let is_required_first = false
+    if required is .Some(feature) {
+        let tag = feature_tag(table, layout, feature)
+        is_required_first = tag == first_tag || !requests.any({ request => request.tag == tag && request.is_known })
+    }
+    for is_first in [true, false] {
+        if slot == 1 && is_first { continue }
+        if required is .Some(feature) && (slot == 1 || is_first == is_required_first) {
+            let lookup = PlanLookup { index: 0, mask: GLOBAL_MASK }
+            choose_lookups(mut chosen, table, lookups_of_feature(table, layout, feature), lookup)
+        }
+        for request in requests {
+            if request.mask == 0 || request.listed[slot] == NOT_LISTED { continue }
+            if slot == 0 && (request.tag == first_tag) != is_first { continue }
+            let lookup = PlanLookup {
+                index: 0
+                mask: request.mask
+                passes_joiners: request.flags & FEATURE_HEEDS_JOINERS == 0
+                is_random: request.flags & FEATURE_RANDOM != 0
+            }
+            let lookups = lookups_of_feature(table, layout, request.listed[slot].to_u64())
+            choose_lookups(mut chosen, table, lookups, lookup)
+        }
+        // Within a round the order of the lookups is that of the font.
+        let end = chosen.lookups.len()
+        std.slice.sort_unstable_by(mut chosen.lookups[chosen.start..end], { a, b => a.index.cmp(b.index) })
+        chosen.start = end
+    }
+    chosen.lookups
+}
+
+/// Adds the lookups of a list. One that is there already is used once, for the
+/// glyphs of all its features.
+priv fn choose_lookups(mut chosen: ChosenLookups, table: [u8], list: NumberList, lookup: PlanLookup) {
+    for i in 0..list.count {
+        let index = std.bytes.load_u16_be(table, list.at + 2 * i).to_u64()
+        if index >= chosen.places.len() { continue }
+        let place = chosen.places[index]
+        if place > chosen.start {
+            let merged = chosen.lookups[place - 1]
+            merged.mask |= lookup.mask
+            merged.passes_joiners = merged.passes_joiners && lookup.passes_joiners
+            merged.is_random = merged.is_random && lookup.is_random
+            chosen.lookups[place - 1] = merged
+        } else {
+            chosen.lookups.push(PlanLookup { index: index.to_u32(), ..lookup })
+            chosen.places[index] = chosen.lookups.len()
+        }
+    }
+}
+
+/// Keeps the bits of the features that shaping turns on for some glyphs.
+priv fn keep_masks(mut plan: ShapePlan, requests: [FeatureRequest]) {
+    plan.fraction_mask = first_bit_of(requests, b"frac")
+    plan.numerator_mask = first_bit_of(requests, b"numr")
+    plan.denominator_mask = first_bit_of(requests, b"dnom")
+    plan.kern_mask = mask_of(requests, b"kern")
+    if !plan.shapes_jamo { return }
+    plan.alternates_mask = first_bit_of(requests, b"calt")
+    for i in 0..3 { plan.jamo_masks[i] = first_bit_of(requests, JAMO_FEATURES[i]) }
+}
+
+/// The request for a feature, which must be there.
+priv fn request_for(requests: [FeatureRequest], tag: [u8]) -> FeatureRequest {
+    requests[place_of_request(requests, tag_number(tag))]
+}
+
+priv fn mask_of(requests: [FeatureRequest], tag: [u8]) -> u32 { request_for(requests, tag).mask }
+
+priv fn first_bit_of(requests: [FeatureRequest], tag: [u8]) -> u32 {
+    let mask = mask_of(requests, tag)
+    mask & ~(mask & mask.saturating_sub(1))
+}
+
+/// Decides which steps are needed besides the lookups.
+priv fn choose_steps(mut plan: ShapePlan, font: Font, is_korean: bool) {
+    plan.uses_gpos = font.shaping.gpos.end != 0
+    // The parts of Korean syllables that take no room are not marks.
+    plan.zeroes_marks = !is_korean
+    plan.places_marks = !plan.uses_gpos
+    plan.moves_zeroed_marks = plan.places_marks
+}
