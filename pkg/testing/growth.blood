@@ -1,0 +1,60 @@
+/// For the tests that a text is read in a time in line with its length.
+namespace pmd.testing
+
+/// Into how many short texts the work of the long one is divided.
+priv const PARTS: u64 = 16
+
+/// How many times as long as the short texts together the long one may take:
+/// about once if the time grows with the length, and `PARTS` times if it
+/// grows with the square of the length.
+priv const LIMIT: u64 = 3
+
+/// How many nanoseconds it is measured again before it is called too slow.
+priv const PATIENCE: u64 = 10_000_000_000
+
+/// The long text took much longer than the short ones together.
+@derive(Eq, Show)
+pub struct TooSlow {
+    /// How the text starts.
+    pub start: str
+    /// Its length in bytes.
+    pub bytes: u64
+    /// The nanoseconds it took at once, and those the short ones took.
+    pub whole: u64
+    pub parts: u64
+}
+
+/// Reads the text that `make` gives for `n`, and `PARTS` times the one for
+/// that part of `n`, and fails if the long text takes much longer than the
+/// short ones together. Gives what was read from the long one.
+///
+/// A number of seconds would depend on the machine and on what else it does.
+/// Here both sides are the same work if the time grows with the length, so
+/// a slow machine slows both. A busy one can hold up either side for a
+/// moment, so the least time of each counts, and one good try is enough.
+pub fn in_line_with_length<T>(n: u64, make: u64 -> str, read: str -> T) -> T fails { TooSlow } {
+    measured(n, make, read, { => std.perf.now_ns() })?
+}
+
+priv fn measured<T>(n: u64, make: u64 -> str, read: str -> T, clock: () -> u64) -> T fails { TooSlow } {
+    let long = make(n)
+    let short = make(n / PARTS)
+    let whole = std.u64.MAX
+    let parts = std.u64.MAX
+    let started = clock()
+    loop {
+        let before = clock()
+        for _ in 0..PARTS { let _ = read(short) }
+        let between = clock()
+        let given = read(long)
+        let after = clock()
+        parts = std.num.min(parts, between - before)
+        whole = std.num.min(whole, after - between)
+        if whole <= parts * LIMIT { return given }
+        if after - started > PATIENCE {
+            let end = std.num.min(long.len(), 40)
+            while !long.is_char_boundary(end) { end -= 1 }
+            fail TooSlow { start: long[..end].clone(), bytes: long.len(), whole, parts }
+        }
+    }
+}

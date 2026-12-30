@@ -1,0 +1,31 @@
+namespace pmd.testing
+
+/// Measures a reader that takes `cost` nanoseconds for a length, by a clock
+/// that nothing else moves.
+priv fn with_cost(cost: u64 -> u64) -> u64 fails { TooSlow } {
+    let now = std.cell.Cell.new(0u64)
+    measured(
+        1600,
+        { n => "a".repeat(n) },
+        { text =>
+            now.set(now.get() + cost(text.len()))
+            text.len()
+        },
+        { => now.get() },
+    )?
+}
+
+test "a time that grows with the length is in line with it" {
+    assert with_cost({ length => length })? == 1600
+    assert with_cost({ length => 5_000 + length })? == 1600
+}
+
+test "a time that grows with the square of the length is not" {
+    let found = (try with_cost({ length => length * length * 1_000_000 })).err()
+    assert found == .Some(TooSlow {
+        start: "a".repeat(40)
+        bytes: 1600
+        whole: 2_560_000_000_000
+        parts: 160_000_000_000
+    })
+}
