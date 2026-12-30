@@ -8,3 +8,75 @@ priv fn glyph_advance(font: Font, glyph: u32) -> i32 {
     let (advance, _) = pen_move(font.data, font.shaping.widths, font.outlines.count, glyph)
     advance
 }
+
+/// The box around what a glyph shows.
+@derive(Copy, Eq, Show, Default)
+priv struct GlyphBox {
+    left: i32 = 0
+    top: i32 = 0
+    width: i32 = 0
+    /// From the top up to the bottom, so that it is never above zero.
+    height: i32 = 0
+}
+
+/// The box of a glyph. It is empty if the glyph shows nothing, and `None` if the
+/// glyph cannot be drawn.
+priv fn glyph_box(font: Font, glyph: u32) -> Option<GlyphBox> {
+    match font.outlines.source {
+        .Nothing => .None
+        .Points(glyphs) => box_of_points(font, glyphs, glyph)
+        .Programs(glyphs) => box_of_program(font.data, glyphs, glyph)
+    }
+}
+
+/// The box that the glyph has in the table `glyf`. It starts where the widths
+/// say that the glyph does.
+priv fn box_of_points(font: Font, glyphs: PointGlyphs, glyph: u32) -> Option<GlyphBox> {
+    if glyph >= glyphs.count { return .None }
+    let bytes = glyph_bytes(font.data, glyphs, glyph)?
+    if bytes.len() == 0 || std.bytes.load_i16_be(bytes, 0) == 0 { return .Some(GlyphBox {}) }
+    // The sides of a broken glyph may have changed places.
+    let sides = [std.bytes.load_i16_be(bytes, at).to_i32() for at in [2u64, 4, 6, 8]]
+    let (_, left) = pen_move(font.data, font.shaping.widths, glyphs.count, glyph)
+    .Some(GlyphBox {
+        left
+        top: std.num.max(sides[1], sides[3])
+        width: (sides[2] - sides[0]).abs()
+        height: -(sides[3] - sides[1]).abs()
+    })
+}
+
+/// The box around the points of a glyph that a program draws, also around those
+/// that only pull its curves.
+priv fn box_of_program(data: [u8], glyphs: ProgramGlyphs, glyph: u32) -> Option<GlyphBox> {
+    let cff = data[glyphs.table.start..glyphs.table.end]
+    let font = font_of_glyph(cff, glyphs, glyph.to_u64())?
+    let program = cff_entry(cff, glyphs.programs, glyph.to_u64())?
+    let run = program_run(font)
+    run_glyph(cff, glyphs, program, mut run)?
+    end_contour(mut run.pen)
+    let .Some(bounds) = run.pen.bounds else { return .Some(GlyphBox {}) }
+    // Each side goes outward to a whole unit.
+    let left = (bounds.left >> 16).to_i32()
+    let top = -(-bounds.top >> 16).to_i32()
+    let right = -(-bounds.right >> 16).to_i32()
+    let bottom = (bounds.bottom >> 16).to_i32()
+    .Some(GlyphBox { left, top, width: right - left, height: bottom - top })
+}
+
+/// The sides of a box around points, which count 65536ths.
+@derive(Copy)
+priv struct PathBounds { left: i64, bottom: i64, right: i64, top: i64 }
+
+priv fn bounds_with_point(bounds: Option<PathBounds>, x: i32, y: i32) -> PathBounds {
+    let (across, up) = (x.to_i64(), y.to_i64())
+    let .Some(old) = bounds else {
+        return PathBounds { left: across, bottom: up, right: across, top: up }
+    }
+    PathBounds {
+        left: std.num.min(old.left, across)
+        bottom: std.num.min(old.bottom, up)
+        right: std.num.max(old.right, across)
+        top: std.num.max(old.top, up)
+    }
+}

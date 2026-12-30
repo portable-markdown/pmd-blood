@@ -39,7 +39,13 @@ priv fn program_outline(data: [u8], glyphs: ProgramGlyphs, glyph: u32) -> str {
     let cff = data[glyphs.table.start..glyphs.table.end]
     let .Some(font) = font_of_glyph(cff, glyphs, glyph.to_u64()) else { return "" }
     let .Some(program) = cff_entry(cff, glyphs.programs, glyph.to_u64()) else { return "" }
-    let run = ProgramRun {
+    let run = program_run(font)
+    if run_glyph(cff, glyphs, program, mut run).is_some() { end_contour(mut run.pen) }
+    run.pen.path.finish()
+}
+
+priv fn program_run(font: ProgramFont) -> ProgramRun {
+    ProgramRun {
         stack: CffStack.default(),
         subrs: font.subrs,
         pen: ProgramPen {
@@ -48,8 +54,6 @@ priv fn program_outline(data: [u8], glyphs: ProgramGlyphs, glyph: u32) -> str {
             scale: font.scale,
         },
     }
-    if run_glyph(cff, glyphs, program, mut run).is_some() { end_contour(mut run.pen) }
-    run.pen.path.finish()
 }
 
 /// Runs the program of a glyph, or gives `None` where it makes no sense.
@@ -575,6 +579,8 @@ priv fn draw_next_curves(mut run: ProgramRun) {
 /// steps show nothing: a move before another one, and a line without a length.
 priv struct ProgramPen {
     path: std.text.Builder
+    /// The box around the points of the path.
+    bounds: Option<PathBounds> = .None
     /// What makes font units of the program's units, as in [[ProgramFont]].
     matrix: Option<[i32; 6]>
     scale: Option<i32>
@@ -639,28 +645,29 @@ priv fn write_step(mut pen: ProgramPen, is_last: bool) {
         .Nothing => {}
         .Move(x, y) => if !is_last {
             push_path_command(mut pen.path, "M")
-            push_fixed_point(mut pen.path, x, y)
+            push_fixed_point(mut pen, x, y)
             pen.start_x = x
             pen.start_y = y
             pen.is_open = true
         }
         .Line(x, y) => if !is_last || pen.start_x != x || pen.start_y != y {
             push_path_command(mut pen.path, "L")
-            push_fixed_point(mut pen.path, x, y)
+            push_fixed_point(mut pen, x, y)
         }
         .Curve(points) => {
             push_path_command(mut pen.path, "C")
-            push_fixed_point(mut pen.path, points[0], points[1])
+            push_fixed_point(mut pen, points[0], points[1])
             pen.path.push_str(" ")
-            push_fixed_point(mut pen.path, points[2], points[3])
+            push_fixed_point(mut pen, points[2], points[3])
             pen.path.push_str(" ")
-            push_fixed_point(mut pen.path, points[4], points[5])
+            push_fixed_point(mut pen, points[4], points[5])
         }
     }
 }
 
-priv fn push_fixed_point(mut path: std.text.Builder, x: i32, y: i32) {
-    push_path_point(mut path, x.to_f32() / 65536.0, y.to_f32() / 65536.0)
+priv fn push_fixed_point(mut pen: ProgramPen, x: i32, y: i32) {
+    push_path_point(mut pen.path, x.to_f32() / 65536.0, y.to_f32() / 65536.0)
+    pen.bounds = .Some(bounds_with_point(pen.bounds, x, y))
 }
 
 /// The point (x, y) of a program in font units.
