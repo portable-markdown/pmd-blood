@@ -1,0 +1,259 @@
+/// One pass of layout: the flow of the body, painted on numbered pages.
+/// Sections 3.7, 8 and 10.2 of `LAYOUT.md`.
+namespace pmd.layout
+
+/// What one pass of layout gives.
+priv struct Pass {
+    pages: Vec<Vec<Item>>
+    labels: Vec<str>
+    warnings: Vec<pmd.Error>
+    images: Vec<Image>
+    refs: Vec<FoundLabel>
+}
+
+/// For a page reference: the id it names, the label of the page that id is
+/// on, and the line of the reference.
+priv struct FoundLabel { id: str, label: str, line: u64 }
+
+/// Section 10.2 of `LAYOUT.md`: leaves a part only where it is needed,
+/// before the first thing that is of another part than the thing before it.
+/// Every marker is stated, since two markers may be of one line. A language
+/// is left in the same way, before the first text or image that is in
+/// another than the one before it.
+priv fn settle_parts(move items: Vec<Item>) -> Vec<Item> {
+    let wanted: Part = .None
+    let stated: Part = .None
+    let again = false
+    let lang: Option<str> = .None
+    let said: Option<str> = .None
+    let settled: Vec<Item> = Vec.with_capacity(items.len())
+    for item in move items {
+        if item is .Part(part) {
+            wanted = part
+            again = part is .Marker(_)
+            continue
+        }
+        if item is .Lang(tag) {
+            lang = tag.clone()
+            continue
+        }
+        let is_said = item is .Text(_) | .Image { .. }
+        let has_part = is_said || item is .Field(_) | .Link { .. }
+        if has_part && (wanted != stated || again) {
+            settled.push(.Part(wanted))
+            stated = wanted
+            again = false
+        }
+        if is_said && lang != said {
+            settled.push(.Lang(lang.clone()))
+            said = lang.clone()
+        }
+        settled.push(move item)
+    }
+    settled
+}
+
+/// Numbers the pages: section 3.7. `starts` holds the first row of each block
+/// that has a `page-label`, in the order of the body.
+@overflow(wrap)
+priv fn number_pages(pages: [RowRange], starts: [LabelStart]) -> Vec<PageNumber> {
+    let numbers: Vec<PageNumber> = Vec.with_capacity(pages.len())
+    // The first page of each run of numbers.
+    let runs: Vec<u64> = [0]
+    let style: pmd.style.CounterStyle = .Decimal
+    let number: u64 = 1
+    let next: u64 = 0
+    for index in 0..pages.len() {
+        let restarted = false
+        while next < starts.len() && starts[next].row < pages[index].end {
+            style = starts[next].label.style
+            number = starts[next].label.start
+            restarted = true
+            next += 1
+        }
+        if restarted && index > 0 { runs.push(index) }
+        numbers.push(PageNumber { number, style, last: number })
+        number += 1
+    }
+    runs.push(numbers.len())
+    for run in 1..runs.len() {
+        for index in runs[run - 1]..runs[run] { numbers[index].last = numbers[runs[run] - 1].number }
+    }
+    numbers
+}
+
+/// The rows of one page and where they are on it.
+@derive(Copy)
+priv struct PlacedSheet {
+    sheet: view Sheet
+    spots: [Spot]
+    rows: [Row]
+    columns: [Columns]
+    /// The top of the page's content area.
+    down: i64
+}
+
+/// The column that a row of the page is in, if it is in one.
+priv fn column_of(sheet: Sheet, row: u64) -> Option<Strip> {
+    for strip in sheet.strips {
+        if strip.rows.start <= row && row < strip.rows.end {
+            return if strip.columns.is_some() { .Some(strip) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Paints the part of a box that is in the rows `part`, which are `right` of
+/// where they were laid out.
+@overflow(wrap)
+priv fn paint_deco(mut items: Vec<Item>, deco: Deco, on: PlacedSheet, part: RowRange, right: i64) {
+    // Section 8.3: a box that is cut has its top and bottom
+    // borders and padding only at its real start and end.
+    let starts_here = deco.rows.start >= part.start
+    let ends_here = deco.rows.end <= part.end
+    let first = std.num.max(deco.rows.start, part.start)
+    let last = std.num.min(deco.rows.end, part.end) - 1
+    let top = on.spots[first].top + if starts_here { deco.lead_before } else { 0i64 }
+    let under = deco.trail_before + deco.padding_bottom + border_width(deco.borders.bottom)
+    let bottom: i64 = 0
+    // Section 8.5: a box around columns ends under the tallest of them.
+    let around: Option<Strip> = if deco.columns.is_none() { column_of(on.sheet, last) } else { .None }
+    if around is .Some(column) {
+        let inside: i64 = if column.columns is .Some(id) { on.columns[id].trail } else { 0 }
+        bottom = if ends_here { column.floor + under - inside } else { column.bottom }
+    } else {
+        bottom = if ends_here { on.spots[last].content + on.rows[last].height + under } else { on.spots[last].bottom }
+    }
+    let borders = deco.borders.clone()
+    if !starts_here { borders.top = .None }
+    if !ends_here { borders.bottom = .None }
+    let across = Area { x: deco.x + right, width: deco.width }
+    paint_box(mut items, across, on.down + top, on.down + bottom, deco.background, borders)
+}
+
+/// Paints a box on a page, or as much of it as is there.
+priv fn paint_deco_on(mut items: Vec<Item>, deco: Deco, on: PlacedSheet) {
+    if deco.columns.is_none() {
+        paint_deco(mut items, deco, on, on.sheet.rows, 0)
+        return
+    }
+    // A box in the columns of a block is painted in each column that
+    // has rows of it. Any other box is painted once on the page.
+    for strip in on.sheet.strips {
+        let has_rows = deco.rows.start < strip.rows.end && deco.rows.end > strip.rows.start
+        if has_rows && strip.columns == deco.columns { paint_deco(mut items, deco, on, strip.rows, strip.x) }
+    }
+}
+
+/// Lays the document out once. `refs` is the label each page reference
+/// shows, as the pass before found it.
+@overflow(wrap)
+priv fn lay_out_once(
+    doc: pmd.Document,
+    sheet: pmd.style.Stylesheet,
+    fonts: Fonts,
+    mut shaper: Shaper,
+    refs: std.BTreeMap<str, str>,
+) -> Pass fails { pmd.Error } {
+    let page = sheet.page
+    let area = Area { x: page.margin_left, width: page.width - page.margin_left - page.margin_right }
+    let content_height = page.height - page.margin_top - page.margin_bottom
+
+    let flow = new_flow(doc, fonts, sheet, std.mem.replace(mut shaper, new_shaper()), refs)
+    flow_body(mut flow, doc.body, area)?
+    std.mem.swap(mut shaper, mut flow.shaper)
+    let rows = std.mem.take(mut flow.rows)
+    let decos = std.mem.take(mut flow.decos)
+    let columns = std.mem.take(mut flow.columns)
+    let warnings = std.mem.take(mut flow.warnings)
+    let wanted = std.mem.take(mut flow.wanted)
+
+    // Outer boxes are painted before the boxes inside them.
+    decos.sort_by { a, b => a.rows.start.cmp(b.rows.start).then(b.rows.end.cmp(a.rows.end)) }
+
+    let pages: Vec<Vec<Item>> = []
+    let (sheets, spots) = paginate(rows, columns, content_height)
+    let numbers = number_pages([each.rows for each in sheets], flow.labels)
+    // The boxes that start before the end of the page, less those that end
+    // before its start: the boxes on the page.
+    let on_page: Vec<u64> = []
+    let next_deco: u64 = 0
+    for number in 0..sheets.len() {
+        let range = sheets[number].rows
+        if sheets[number].overfull {
+            let message = "page ${number + 1} is taller than the page's content area"
+            warnings.push(pmd.Error.new(0, "overfull-page", message))
+        }
+        let items: Vec<Item> = []
+        while next_deco < decos.len() && decos[next_deco].rows.start < range.end {
+            on_page.push(next_deco)
+            next_deco += 1
+        }
+        on_page.retain { deco => decos[deco].rows.end > range.start }
+        let placed = PlacedSheet { sheet: sheets[number], spots, rows, columns, down: page.margin_top }
+        for deco in on_page { paint_deco_on(mut items, decos[deco], placed) }
+        for strip in sheets[number].strips {
+            // A table that continues on this page or in this column starts
+            // with its header rows again.
+            let y = page.margin_top + spots[strip.rows.start].top
+            if rows[strip.rows.start].repeat is .Some(header) {
+                for at in header.start..header.end {
+                    for item in rows[at].items {
+                        // The header's ids stay where the header first is, and its cells
+                        // are cells of the table there only.
+                        if item is .Anchor { .. } | .Comment { .. } | .Part(_) { continue }
+                        items.push(moved_item(item.clone(), strip.x, y))
+                    }
+                    y += rows[at].height
+                }
+            }
+            for index in strip.rows.start..strip.rows.end {
+                let content = page.margin_top + spots[index].content
+                // A header row keeps its items, to be painted again.
+                let row_items = if rows[index].header {
+                    rows[index].items.clone()
+                } else {
+                    std.mem.take(mut rows[index].items)
+                }
+                for item in move row_items { items.push(moved_item(move item, strip.x, content)) }
+            }
+        }
+        // The margin boxes come after the body, and are no part of it.
+        items.push(.Part(.None))
+        pages.push(items)
+    }
+    if pages.is_empty() {
+        pages.push([])
+        numbers.push(PageNumber { number: 1, style: .Decimal, last: 1 })
+    }
+    let labels: Vec<str> = [number.style.format(number.number) for number in numbers]
+    let found = found_labels(pages, labels, move wanted)?
+    paint_margins(doc, sheet, fonts, mut shaper, page, numbers, mut pages, mut warnings)?
+    let settled: Vec<Vec<Item>> = Vec.with_capacity(pages.len())
+    for items in move pages { settled.push(settle_parts(move items)) }
+    Pass { pages: settled, labels, warnings, images: std.mem.take(mut flow.images.list), refs: found }
+}
+
+/// The label of the page that each page reference leads to.
+priv fn found_labels(
+    pages: [Vec<Item>],
+    labels: [str],
+    move wanted: Vec<WantedId>,
+) -> Vec<FoundLabel> fails { pmd.Error } {
+    let found: Vec<FoundLabel> = Vec.with_capacity(wanted.len())
+    if wanted.is_empty() { return found }
+    // The first page each id is on.
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for index in 0..pages.len() {
+        for item in pages[index] {
+            if item is .Anchor { id, .. } && !places.contains(id) { places.insert(id.clone(), index) }
+        }
+    }
+    for each in move wanted {
+        let .Some(index) = places.get_cloned(each.id) else {
+            fail pmd.Error.new(each.line, "unknown-id", "nothing in the document has the id `${each.id}`")
+        }
+        found.push(FoundLabel { id: move each.id, label: labels[index].clone(), line: each.line })
+    }
+    found
+}

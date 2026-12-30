@@ -1,0 +1,152 @@
+namespace pmd.layout
+
+priv fn test_label(row: u64, style: pmd.style.CounterStyle, start: u64) -> LabelStart {
+    LabelStart { row, label: pmd.style.PageLabel { style, start } }
+}
+
+const TEST_PAGES: [RowRange; 4] = [
+    RowRange { start: 0, end: 3 }, RowRange { start: 3, end: 5 }, RowRange { start: 5, end: 9 },
+    RowRange { start: 9, end: 10 },
+]
+
+test "pages are numbered from one" {
+    let numbers = number_pages(TEST_PAGES, [])
+    assert [n.number for n in numbers] == [1u64, 2, 3, 4]
+    assert numbers.all { n => n.last == 4 && n.style == .Decimal }
+}
+
+test "a page label starts a run of numbers on the page its block starts on" {
+    let numbers = number_pages(TEST_PAGES, [test_label(0, .LowerRoman, 1), test_label(6, .Decimal, 10)])
+    assert numbers[0] == PageNumber { number: 1, style: .LowerRoman, last: 2 }
+    assert numbers[1] == PageNumber { number: 2, style: .LowerRoman, last: 2 }
+    assert numbers[2] == PageNumber { number: 10, style: .Decimal, last: 11 }
+    assert numbers[3] == PageNumber { number: 11, style: .Decimal, last: 11 }
+}
+
+test "the last page label on a page counts" {
+    let numbers = number_pages(TEST_PAGES, [test_label(3, .UpperRoman, 7), test_label(4, .Decimal, 5)])
+    assert numbers[0] == PageNumber { number: 1, style: .Decimal, last: 1 }
+    assert numbers[1] == PageNumber { number: 5, style: .Decimal, last: 7 }
+    assert numbers[3] == PageNumber { number: 7, style: .Decimal, last: 7 }
+}
+
+priv fn test_word(x: i64, baseline: i64, text: str) -> Item {
+    .Text(TextRun {
+        x
+        baseline
+        face: 0
+        size: 10
+        color: pmd.Rgb { r: 0, g: 0, b: 0 }
+        features: []
+        text: text.clone()
+        glyphs: []
+    })
+}
+
+test "a part is stated only where something of it follows" {
+    let black = pmd.Rgb { r: 0, g: 0, b: 0 }
+    let items: Vec<Item> = [
+        .Part(.Text(3)),
+        test_rect(0, 0, 5, 5, black),
+        test_word(0, 0, "a"),
+        .Part(.Text(3)),
+        test_word(1, 0, "b"),
+        .Part(.Text(4)),
+        .Part(.Cell { line: 5, cell: 0 }),
+        test_word(2, 0, "c"),
+        .Part(.None),
+        test_rect(1, 1, 5, 5, black),
+    ]
+    let expected: Vec<Item> = [
+        test_rect(0, 0, 5, 5, black),
+        .Part(.Text(3)),
+        test_word(0, 0, "a"),
+        test_word(1, 0, "b"),
+        .Part(.Cell { line: 5, cell: 0 }),
+        test_word(2, 0, "c"),
+        test_rect(1, 1, 5, 5, black),
+    ]
+    assert settle_parts(move items) == expected
+}
+
+test "every marker is stated" {
+    let items: Vec<Item> = [
+        .Part(.Marker(3)), test_word(0, 0, "1."), .Part(.Marker(3)), test_word(1, 0, "2"), test_word(2, 0, "."),
+        .Part(.Marker(3)),
+    ]
+    let expected: Vec<Item> = [
+        .Part(.Marker(3)), test_word(0, 0, "1."), .Part(.Marker(3)), test_word(1, 0, "2"), test_word(2, 0, "."),
+    ]
+    assert settle_parts(move items) == expected
+}
+
+test "a language is stated before the first text in it" {
+    let link: Item = .Link { x: 0, y: 0, width: 1, height: 1, target: "#a" }
+    let items: Vec<Item> = [
+        .Lang(.Some("it")), link.clone(), test_word(0, 0, "a"), .Lang(.None), .Lang(.Some("it")), test_word(1, 0, "b"),
+        .Lang(.None), test_word(2, 0, "c"),
+    ]
+    let expected: Vec<Item> = [
+        link, .Lang(.Some("it")), test_word(0, 0, "a"), test_word(1, 0, "b"), .Lang(.None), test_word(2, 0, "c"),
+    ]
+    assert settle_parts(move items) == expected
+}
+
+priv fn test_deco(rows: RowRange) -> Deco {
+    Deco {
+        rows
+        x: 0
+        width: 100
+        lead_before: 0
+        trail_before: 0
+        background: .Some(pmd.Rgb { r: 9, g: 9, b: 9 })
+        borders: Borders { top: test_border(1), bottom: test_border(2) }
+        padding_bottom: 3
+        columns: .None
+    }
+}
+
+/// The rectangles of a box on the page of these rows that `number` counts.
+priv fn painted_deco(deco: Deco, rows: [Row], columns: [Columns], height: i64, number: u64) -> Vec<Item> {
+    let (sheets, spots) = paginate(rows, columns, height)
+    let items: Vec<Item> = []
+    paint_deco_on(mut items, deco, PlacedSheet { sheet: sheets[number], spots, rows, columns, down: 1000 })
+    items
+}
+
+test "a box that is cut has borders only at its start and its end" {
+    let grey = pmd.Rgb { r: 9, g: 9, b: 9 }
+    let black = pmd.Rgb { r: 0, g: 0, b: 0 }
+    // Rows of 100 with 10 between them, two to a page. The box has the
+    // second and the third, with its borders and its padding.
+    let rows = plain_rows(3)
+    rows[1].lead = 1
+    rows[2].trail = 5
+    let deco = test_deco(RowRange { start: 1, end: 3 })
+    assert painted_deco(deco, rows, [], 220, 0) == [
+        test_rect(0, 1111, 100, 100, grey), test_rect(0, 1110, 100, 1, black),
+    ]
+    assert painted_deco(deco, rows, [], 220, 1) == [
+        test_rect(0, 1000, 100, 103, grey), test_rect(0, 1103, 100, 2, black),
+    ]
+}
+
+test "a box around columns ends under the tallest of them" {
+    // Three rows in two columns: 210 and 100 tall. The box holds the block,
+    // and has a border of 2 and a padding of 3 under it.
+    let rows = plain_rows(3)
+    rows[2].trail = 5
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 3 }, true)
+    let deco = test_deco(RowRange { start: 0, end: 3 })
+    let painted = painted_deco(deco, rows, sets, 1000, 0)
+    assert painted[0] == test_rect(0, 1001, 100, 212, pmd.Rgb { r: 9, g: 9, b: 9 })
+
+    // A box in the columns is painted in each that has rows of it.
+    deco.columns = .Some(0)
+    deco.rows = RowRange { start: 1, end: 3 }
+    deco.borders = Borders {}
+    let painted = painted_deco(deco, rows, sets, 1000, 0)
+    assert painted.len() == 2
+    assert painted[0] == test_rect(0, 1110, 100, 100, pmd.Rgb { r: 9, g: 9, b: 9 })
+    assert painted[1] == test_rect(1000, 1000, 100, 103, pmd.Rgb { r: 9, g: 9, b: 9 })
+}
