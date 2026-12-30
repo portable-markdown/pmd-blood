@@ -1,4 +1,4 @@
-/// The numbers that wait for an operator in the table `CFF `.
+/// The numbers that wait for an operator in the tables `CFF ` and `CFF2`.
 namespace pmd.shape
 
 @derive(Copy)

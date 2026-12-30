@@ -1,21 +1,24 @@
-/// Finds the programs that draw the glyphs of a font, in its table `CFF `.
+/// Finds the programs that draw the glyphs of a font, in its table `CFF ` or
+/// `CFF2`.
 namespace pmd.shape
 
-/// The glyphs of the table `CFF `. All places in it count from its start.
+/// The glyphs of such a table. All places in it count from its start.
 priv struct ProgramGlyphs {
     /// Where the table is in the file.
     table: TableRange
+    /// Whether it is a `CFF2`, whose lists can be longer.
+    is_cff2: bool
     /// The program of each glyph.
     programs: CffIndex
     /// Programs that those of all glyphs can call.
     shared: CffIndex
-    /// Where the names of the glyphs are. A number below 3 stands for one of
-    /// the lists of names that every reader of fonts knows.
-    names: u64
+    /// What finds an accent and the letter under it, or `None` if no glyph can
+    /// have parts.
+    names: Option<GlyphNames>
     matrix: Option<ScaledMatrix>
     units_per_em: i32
     /// The DICT of each font that this font is made of, or `None` if it is
-    /// just one.
+    /// just one. A `CFF2` always has this list.
     dicts: Option<CffIndex>
     /// Where it says which glyph belongs to which of these fonts. Without that
     /// all of them belong to the first one.
@@ -38,13 +41,23 @@ priv struct ProgramFont {
 /// Of how many fonts what was read is kept.
 priv const MAX_KEPT_FONTS: u64 = 8
 
-/// The glyphs of a font with the table `CFF `, or `None` if nothing can be
-/// drawn with it.
+/// The glyphs of a font with one of the two tables, or `None` if nothing can be
+/// drawn with them.
 priv fn font_programs(font: Font) -> Option<ProgramGlyphs> {
-    let table = table_range(font, b"CFF ")?
-    // The first byte is the version.
-    if table.start == table.end || font.data[table.start] != 1 { return .None }
-    program_glyphs(font.data, table, .Some(font.units_per_em().to_i32()))
+    if table_programs(font, true) is .Some(glyphs) { return .Some(glyphs) }
+    table_programs(font, false)
+}
+
+/// The same with the table `CFF2`, or with the table `CFF `.
+priv fn table_programs(font: Font, is_cff2: bool) -> Option<ProgramGlyphs> {
+    let table = table_range(font, if is_cff2 { b"CFF2" } else { b"CFF " })?
+    let cff = font.data[table.start..table.end]
+    // The table has to start as its name says. How the rest is read, only its
+    // first byte says, which is the version.
+    if is_cff2 && cff2_start(cff).is_none() { return .None }
+    if !is_cff2 && cff_lists(cff).is_none() { return .None }
+    if cff[0] != 1 && cff[0] != 2 { return .None }
+    program_glyphs(font.data, table, cff[0] == 2, .Some(font.units_per_em().to_i32()))
 }
 
 /// Reads a file that has nothing around its table `CFF `, or gives `None` if
@@ -52,7 +65,7 @@ priv fn font_programs(font: Font) -> Option<ProgramGlyphs> {
 priv fn read_bare_programs(mut font: Font) -> Option<()> {
     if collection_start(font.data).is_some() || is_type1(font.data) { return .None }
     let table = TableRange { start: 0, end: font.data.len() }
-    let glyphs = program_glyphs(font.data, table, .None)?
+    let glyphs = program_glyphs(font.data, table, false, .None)?
     font.metrics = metrics_of_programs(font.data, glyphs.units_per_em)?
     font.outlines = Outlines { count: glyphs.programs.count.to_u32(), source: .Programs(glyphs) }
     .Some(())
@@ -108,20 +121,19 @@ priv fn metrics_of_programs(cff: [u8], units_per_em: i32) -> Option<FontMetrics>
 /// A number that counts 65536ths as the nearest whole one.
 priv fn whole_units(bits: i64) -> i64 { (bits + 0x8000) >> 16 }
 
-/// The glyphs of the table `CFF ` that is at `table` in the file, or `None` if
-/// nothing can be drawn with it. Without `units_per_em` its matrix says how
-/// many units an em has.
+/// The glyphs of the table that is at `table` in the file, or `None` if nothing
+/// can be drawn with it. Without `units_per_em` its matrix says how many units
+/// an em has.
 priv fn program_glyphs(
     data: [u8],
     table: TableRange,
+    is_cff2: bool,
     units_per_em: Option<i32>,
 ) -> Option<ProgramGlyphs> {
     let cff = data[table.start..table.end]
-    let (top, shared) = cff_start(cff)?
+    let (top, shared) = (if is_cff2 { cff2_start(cff) } else { cff_start(cff) })?
     let programs: Option<CffIndex> = .None
-    let names: u64 = 0
     let is_numbered = false
-    let has_names = true
     let private = TableRange { start: 0, end: 0 }
     let matrix: Option<ScaledMatrix> = .None
     let dicts: Option<CffIndex> = .None
@@ -129,33 +141,26 @@ priv fn program_glyphs(
     let reader = DictReader.default()
     while next_dict_entry(cff[top.start..top.end], mut reader) is .Some(entry) {
         match entry {
-            .Programs(at) => {
-                programs = last_cff_index(cff, at)
-                // Even if the programs are found later, the names are not.
-                if programs.is_none() { has_names = false }
-            }
-            .Charset(at) => names = at
-            .Numbered => {
-                is_numbered = true
-                has_names = false
-            }
+            .Programs(at) => programs = last_cff_index(cff, at, is_cff2)
+            .Numbered => is_numbered = true
             .Private(range) => {
                 if range.end > cff.len() { return .None }
                 private = range
             }
             .Matrix(own) => matrix = .Some(normal_matrix(own))
-            .Fonts(at) => dicts = last_cff_index(cff, at)
+            .Fonts(at) => dicts = last_cff_index(cff, at, is_cff2)
             .FontChoice(at) => choice = if has_font_choice(cff, at) { .Some(at) } else { .None }
             _ => {}
         }
     }
-    if is_numbered && dicts.is_none() { return .None }
+    if (is_numbered || is_cff2) && dicts.is_none() { return .None }
     let own_units: i32 = if matrix is .Some(matrix) { matrix.units_per_em } else { 1000 }
     let glyphs = ProgramGlyphs {
         table,
+        is_cff2,
         programs: programs?,
         shared,
-        names: if has_names { usable_names(cff, names) } else { 0 },
+        names: glyph_names(cff),
         matrix,
         units_per_em: units_per_em ?? own_units,
         dicts,
@@ -174,14 +179,31 @@ priv fn program_glyphs(
 /// Where the first DICT of the table is, and the programs that all glyphs can
 /// call.
 priv fn cff_start(cff: [u8]) -> Option<(TableRange, CffIndex)> {
+    let (dicts, shared) = cff_lists(cff)?
+    .Some((cff_entry(cff, dicts, 0)?, shared))
+}
+
+/// The DICTs of the fonts in a table `CFF `, and the programs that all glyphs
+/// can call.
+priv fn cff_lists(cff: [u8]) -> Option<(CffIndex, CffIndex)> {
     if cff.len() < 4 { return .None }
     // After the header, which says how long it is, there are the names of the
     // fonts, their DICTs, other text and the programs.
-    let names = cff_index(cff, std.num.max(cff[2].to_u64(), 4))?
-    let dicts = cff_index(cff, cff_index_end(cff, names)?)?
-    let text = cff_index(cff, cff_index_end(cff, dicts)?)?
-    let shared = cff_index(cff, cff_index_end(cff, text)?)?
-    .Some((cff_entry(cff, dicts, 0)?, shared))
+    let names = cff_index(cff, std.num.max(cff[2].to_u64(), 4), false)?
+    let dicts = cff_index(cff, cff_index_end(cff, names)?, false)?
+    let text = cff_index(cff, cff_index_end(cff, dicts)?, false)?
+    let shared = cff_index(cff, cff_index_end(cff, text)?, false)?
+    .Some((dicts, shared))
+}
+
+/// The same as [[cff_start]] for a table `CFF2`. It has just one DICT there,
+/// and the header says how long both are.
+priv fn cff2_start(cff: [u8]) -> Option<(TableRange, CffIndex)> {
+    if cff.len() < 5 { return .None }
+    let start = std.num.max(cff[2].to_u64(), 5)
+    let end = start + std.bytes.load_u16_be(cff, 3).to_u64()
+    let shared = cff_index(cff, end, true)?
+    .Some((TableRange { start, end }, shared))
 }
 
 /// Reads the font at the place `i` of the list of DICTs.
@@ -219,7 +241,7 @@ priv fn program_font(
             at = private.start + distance
         }
     }
-    if at != 0 { subrs = last_cff_index(cff, at)? }
+    if at != 0 { subrs = last_cff_index(cff, at, glyphs.is_cff2)? }
     let font = ProgramFont { subrs, matrix: .None, scale: .None }
     let matrix = match (glyphs.matrix, own_matrix) {
         (.Some(outer), .Some(inner)) => combined_matrix(outer, inner)
@@ -266,7 +288,7 @@ priv fn chosen_font(cff: [u8], choice: Option<u64>, glyph: u64) -> Option<u64> {
     // after the last range ends the list.
     let is_large = format == 4
     let width: u64 = if is_large { 4 } else { 2 }
-    let count = choice_number(cff, at, is_large)
+    let count = cff_number(cff, at, is_large)
     let step = width + width / 2
     let list = at + width
     let end = list + step * count
@@ -274,12 +296,12 @@ priv fn chosen_font(cff: [u8], choice: Option<u64>, glyph: u64) -> Option<u64> {
     let first: u64 = 0
     while count > 1 {
         let half = count / 2
-        if choice_number(cff, list + step * (first + half), is_large) <= glyph { first += half }
+        if cff_number(cff, list + step * (first + half), is_large) <= glyph { first += half }
         count -= half
     }
     let range = list + step * first
-    if glyph < choice_number(cff, range, is_large) { return .None }
-    if glyph >= choice_number(cff, end, is_large) { return .None }
+    if glyph < cff_number(cff, range, is_large) { return .None }
+    if glyph >= cff_number(cff, end, is_large) { return .None }
     .Some(if is_large {
         std.bytes.load_u16_be(cff, range + width).to_u64()
     } else {
@@ -287,7 +309,8 @@ priv fn chosen_font(cff: [u8], choice: Option<u64>, glyph: u64) -> Option<u64> {
     })
 }
 
-priv fn choice_number(cff: [u8], at: u64, is_large: bool) -> u64 {
+/// A number of four bytes, or of two.
+priv fn cff_number(cff: [u8], at: u64, is_large: bool) -> u64 {
     if is_large {
         std.bytes.load_u32_be(cff, at).to_u64()
     } else {
@@ -295,10 +318,42 @@ priv fn choice_number(cff: [u8], at: u64, is_large: bool) -> u64 {
     }
 }
 
-/// The place of the names of the glyphs, or the number of a known list if the
-/// names there cannot be read.
-priv fn usable_names(cff: [u8], at: u64) -> u64 {
-    if at < 3 || (at < cff.len() && cff[at] < 3) { at } else { 0 }
+/// The names of the glyphs.
+@derive(Copy)
+priv struct GlyphNames {
+    /// Where they are. A number below 3 stands for one of the lists of names
+    /// that every reader of fonts knows.
+    at: u64 = 0
+    /// How many glyphs may have one.
+    count: u64 = 0
+}
+
+/// Finds the names of the glyphs in a table `CFF `. A `CFF2` has no names, and
+/// it is only by chance that it makes sense as a `CFF ` too.
+priv fn glyph_names(cff: [u8]) -> Option<GlyphNames> {
+    let (dicts, _) = cff_lists(cff)?
+    // Glyphs have the names of the known list 0 if nothing says better.
+    let usual = GlyphNames {}
+    let .Some(top) = cff_entry(cff, dicts, 0) else { return .Some(usual) }
+    let at: u64 = 0
+    let programs: Option<CffIndex> = .None
+    let reader = DictReader.default()
+    while next_dict_entry(cff[top.start..top.end], mut reader) is .Some(entry) {
+        match entry {
+            .Charset(place) => at = place
+            .Programs(place) => {
+                programs = cff_index(cff, place, false)
+                if programs.is_none() { return .Some(usual) }
+            }
+            .Numbered => return .Some(usual)
+            _ => {}
+        }
+    }
+    let is_readable = at < 3 || (at < cff.len() && cff[at] < 3)
+    if programs is .Some(programs) && is_readable {
+        return .Some(GlyphNames { at, count: programs.count })
+    }
+    .Some(usual)
 }
 
 /// The names of the characters from 161 to 251 in Adobe's standard encoding,
@@ -323,12 +378,12 @@ priv fn standard_program(cff: [u8], glyphs: ProgramGlyphs, code: i32) -> Option<
     let name: u64 = 0
     if code >= 32 && code <= 126 { name = (code - 31).to_u64() }
     if code >= 161 && code <= 251 { name = STANDARD_NAMES[(code - 161).to_u64()].to_u64() }
-    cff_entry(cff, glyphs.programs, named_glyph(cff, glyphs, name)?)
+    cff_entry(cff, glyphs.programs, named_glyph(cff, glyphs.names?, name)?)
 }
 
 /// The glyph whose name has this number. The font may not have it.
-priv fn named_glyph(cff: [u8], glyphs: ProgramGlyphs, name: u64) -> Option<u64> {
-    let at = glyphs.names
+priv fn named_glyph(cff: [u8], names: GlyphNames, name: u64) -> Option<u64> {
+    let at = names.at
     // The first glyph has the name 0 in every list. In the known list 0 all
     // glyphs have their own number.
     if name == 0 || at == 0 { return .Some(name) }
@@ -348,7 +403,7 @@ priv fn named_glyph(cff: [u8], glyphs: ProgramGlyphs, name: u64) -> Option<u64> 
     let glyph: u64 = 1
     if format == 0 {
         // The name of each glyph.
-        while glyph < glyphs.programs.count && at + 2 <= cff.len() {
+        while glyph < names.count && at + 2 <= cff.len() {
             if std.bytes.load_u16_be(cff, at).to_u64() == name { return .Some(glyph) }
             glyph += 1
             at += 2
@@ -357,7 +412,7 @@ priv fn named_glyph(cff: [u8], glyphs: ProgramGlyphs, name: u64) -> Option<u64> 
     }
     // Ranges of names, each with its first name and how many more there are.
     let width: u64 = if format == 1 { 3 } else { 4 }
-    while glyph < glyphs.programs.count && at + width <= cff.len() {
+    while glyph < names.count && at + width <= cff.len() {
         let first = std.bytes.load_u16_be(cff, at).to_u64()
         let more = if format == 1 {
             cff[at + 2].to_u64()
@@ -382,23 +437,26 @@ priv struct CffIndex {
     places: u64 = 0
 }
 
-/// The list at `at`, or `None` if nothing there says how long it is.
-priv fn cff_index(cff: [u8], at: u64) -> Option<CffIndex> {
-    if at > cff.len() || cff.len() - at < 3 { return .None }
-    let count = std.bytes.load_u16_be(cff, at).to_u64()
-    let width = cff[at + 2].to_u64()
-    let places = at + 3
+/// The list at `at`, or `None` if nothing there says how long it is. In a table
+/// `CFF2` four bytes say so, and in a `CFF ` two.
+priv fn cff_index(cff: [u8], at: u64, is_cff2: bool) -> Option<CffIndex> {
+    let head: u64 = if is_cff2 { 5 } else { 3 }
+    if at > cff.len() || cff.len() - at < head { return .None }
+    let count = cff_number(cff, at, is_cff2)
+    let places = at + head
+    let width = cff[places - 1].to_u64()
     if width > 4 || places + (count + 1) * width > cff.len() { width = 0 }
     .Some(CffIndex { count, width, places })
 }
 
 /// The same for a list that may be the last thing in the table. Then an empty
 /// one can be just its count.
-priv fn last_cff_index(cff: [u8], at: u64) -> Option<CffIndex> {
-    if at <= cff.len() && cff.len() - at == 2 && cff[at] == 0 && cff[at + 1] == 0 {
+priv fn last_cff_index(cff: [u8], at: u64, is_cff2: bool) -> Option<CffIndex> {
+    let len: u64 = if is_cff2 { 4 } else { 2 }
+    if at <= cff.len() && cff.len() - at == len && cff_number(cff, at, is_cff2) == 0 {
         return .Some(CffIndex {})
     }
-    cff_index(cff, at)
+    cff_index(cff, at, is_cff2)
 }
 
 /// Where the string `i` starts, and the one before it ends.

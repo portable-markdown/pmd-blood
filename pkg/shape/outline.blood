@@ -28,7 +28,7 @@ priv enum OutlineSource {
     Nothing
     /// Points that curves go through, in the table `glyf`.
     Points(PointGlyphs)
-    /// Programs that draw, in the table `CFF `.
+    /// Programs that draw, in the table `CFF ` or `CFF2`.
     Programs(ProgramGlyphs)
 }
 

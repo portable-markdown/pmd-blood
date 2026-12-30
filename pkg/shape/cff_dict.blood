@@ -1,5 +1,6 @@
-/// Reads the lists of the table `CFF ` that say what a font is like, which are
-/// called DICT. An entry is an operator with its numbers before it.
+/// Reads the lists of the tables `CFF ` and `CFF2` that say what a font is
+/// like, which are called DICT. An entry is an operator with its numbers before
+/// it.
 namespace pmd.shape
 
 /// What an entry says, as far as something here needs it.

@@ -1,8 +1,10 @@
 namespace pmd.shape
 
-/// What a made font has in its table `CFF `. Programs are written out as
-/// [[made_program]] takes them, and DICTs as [[made_dict]] does.
+/// What a made font has in its table `CFF `, or in its table `CFF2`. Programs
+/// are written out as [[made_program]] takes them, and DICTs as [[made_dict]]
+/// does.
 priv struct MadePrograms {
+    is_cff2: bool = false
     glyphs: Vec<str>
     /// Programs that only these glyphs can call, and those that all can.
     subrs: Vec<str> = []
@@ -19,19 +21,29 @@ priv struct MadePrograms {
 
 /// The tables of a font with these programs.
 priv fn program_tables(made: MadePrograms) -> Vec<MadeTable> {
+    let is_cff2 = made.is_cff2
     // What the DICTs name comes in this order: the names, the programs of the
     // glyphs, the DICT that belongs to them, and the programs they can call.
     let rest = made.names.clone()
     let programs = 1000 + rest.len()
-    rest.append_copy(cff_list([made_program(p) for p in made.glyphs]))
+    rest.append_copy(made_list([made_program(p) for p in made.glyphs], is_cff2))
     let start = 1000 + rest.len()
     let private = made_dict(made.private)
     rest.append_copy(private)
-    rest.append_copy(cff_list([made_program(p) for p in made.subrs]))
-    let entries = "$programs CharStrings ${private.len()} $start Private"
-    let top = made_dict("${made.top} $entries")
-    let cff = made_cff(top, [made_program(p) for p in made.shared], rest)
-    tables_around(cff, made.glyphs.len(), made.units_per_em)
+    rest.append_copy(made_list([made_program(p) for p in made.subrs], is_cff2))
+    let place = "${private.len()} $start Private"
+    if is_cff2 {
+        // It is in the DICT of the one font that this font is made of.
+        let fonts = 1000 + rest.len()
+        rest.append_copy(made_list([made_dict(place)], true))
+        place = "$fonts FDArray"
+    }
+    let top = made_dict("${made.top} $programs CharStrings $place")
+    let shared = [made_program(p) for p in made.shared]
+    let cff = if is_cff2 { made_cff2(top, shared, rest) } else { made_cff(top, shared, rest) }
+    let tables = tables_around(cff, made.glyphs.len(), made.units_per_em)
+    if is_cff2 { tables[0].name = "CFF2" }
+    tables
 }
 
 /// The tables of a font with this table `CFF `.
@@ -58,9 +70,25 @@ priv fn made_cff(top: Vec<u8>, shared: [Vec<u8>], rest: Vec<u8>) -> Vec<u8> {
     cff
 }
 
-/// A list of byte strings.
-priv fn cff_list(items: [Vec<u8>]) -> Vec<u8> {
+/// The same for a table `CFF2`, whose header has only the length of the DICT
+/// beside its own.
+priv fn made_cff2(top: [u8], shared: [Vec<u8>], rest: [u8]) -> Vec<u8> {
+    let cff = std.bytes.Bytes.from_vec([2, 0, 5])
+    cff.push_u16_be(top.len().to_u16())
+    cff.push_bytes(top)
+    cff.push_bytes(made_list(shared, true))
+    while cff.len() < 1000 { cff.push_byte(0) }
+    cff.push_bytes(rest)
+    cff.into_vec()
+}
+
+/// A list of byte strings in a table `CFF `.
+priv fn cff_list(items: [Vec<u8>]) -> Vec<u8> { made_list(items, false) }
+
+/// A list of byte strings. A `CFF2` has four bytes for the length of a list.
+priv fn made_list(items: [Vec<u8>], is_cff2: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
+    if is_cff2 { out.push_u16_be(0) }
     out.push_u16_be(items.len().to_u16())
     if items.len() == 0 { return out.into_vec() }
     out.push_byte(2)
@@ -247,36 +275,51 @@ test "hints do not change the place of the programs" {
 
 test "a list has places of one to four bytes" {
     let cff: Vec<u8> = [0, 2, 1, 1, 2, 4, 9, 8, 7]
-    let list = cff_index(cff, 0).get()?
+    let list = cff_index(cff, 0, false).get()?
     assert cff_entry(cff, list, 0) == .Some(TableRange { start: 6, end: 7 })
     assert cff_entry(cff, list, 1) == .Some(TableRange { start: 7, end: 9 })
     assert cff_entry(cff, list, 2) == .None
     assert cff_index_end(cff, list) == .Some(9)
     let cff: Vec<u8> = [0, 0, 1, 4, 0, 0, 0, 1, 0, 0, 0, 3, 9, 8]
-    assert cff_entry(cff, cff_index(cff, 1).get()?, 0) == .Some(TableRange { start: 12, end: 14 })
+    let list = cff_index(cff, 1, false).get()?
+    assert cff_entry(cff, list, 0) == .Some(TableRange { start: 12, end: 14 })
     let cff: Vec<u8> = [0, 1, 3, 0, 0, 1, 0, 0, 1]
-    assert cff_entry(cff, cff_index(cff, 0).get()?, 0) == .Some(TableRange { start: 9, end: 9 })
+    let list = cff_index(cff, 0, false).get()?
+    assert cff_entry(cff, list, 0) == .Some(TableRange { start: 9, end: 9 })
+}
+
+test "a list of the table `CFF2` can be longer" {
+    let cff: Vec<u8> = [0, 0, 0, 1, 1, 1, 3, 9, 8]
+    let list = cff_index(cff, 0, true).get()?
+    assert list.count == 1
+    assert cff_entry(cff, list, 0) == .Some(TableRange { start: 7, end: 9 })
+    // As above, only the last list may be nothing but its count.
+    assert cff_index([0, 0, 0, 0], 0, true).is_none()
+    assert last_cff_index([0, 0, 0, 0], 0, true).is_some()
+    assert last_cff_index([0, 0], 0, true).is_none()
+    // This one claims to have many more strings than fit into the table.
+    let large = cff_index([255, 255, 255, 255, 4, 0, 0, 0, 1], 0, true).get()?
+    assert large.count == 0xffff_ffff
+    assert cff_entry([255, 255, 255, 255, 4, 0, 0, 0, 1], large, 0) == .None
 }
 
 test "a string that is not in the table is not found" {
     // It ends before its start, beyond the table, or its place is zero.
-    for places in [[3u8, 2], [1, 9], [0, 2]] {
-        let cff: Vec<u8> = [0, 1, 1, places[0], places[1], 9, 9]
-        assert cff_entry(cff, cff_index(cff, 0).get()?, 0) == .None
-    }
     // The places are too wide, or not all there.
-    assert cff_entry([0, 1, 5, 1, 2, 9], cff_index([0, 1, 5, 1, 2, 9], 0).get()?, 0) == .None
-    assert cff_entry([0, 9, 1, 1, 2, 9], cff_index([0, 9, 1, 1, 2, 9], 0).get()?, 0) == .None
+    for head in [[1u8, 1, 3, 2], [1, 1, 1, 9], [1, 1, 0, 2], [1, 5, 1, 2], [9, 1, 1, 2]] {
+        let cff: Vec<u8> = [0, head[0], head[1], head[2], head[3], 9, 9]
+        assert cff_entry(cff, cff_index(cff, 0, false).get()?, 0) == .None
+    }
 }
 
 test "an empty list has only its count" {
-    let list = cff_index([0, 0, 7], 0).get()?
+    let list = cff_index([0, 0, 7], 0, false).get()?
     assert list.count == 0
     assert cff_index_end([0, 0, 7], list) == .Some(2)
     // At the end of the table there may be nothing behind it.
-    assert cff_index([0, 0], 0).is_none()
-    assert last_cff_index([0, 0], 0).is_some()
-    assert last_cff_index([0, 1], 0).is_none()
+    assert cff_index([0, 0], 0, false).is_none()
+    assert last_cff_index([0, 0], 0, false).is_some()
+    assert last_cff_index([0, 1], 0, false).is_none()
 }
 
 test "a font with a broken table has no outlines" {
@@ -291,6 +334,67 @@ test "a font with a broken table has no outlines" {
         let short = cff[..len].to_vec()
         assert (Font.read(made_font(tables_around(short, 1, 1000))).get()?).outline(0) == ""
     }
+}
+
+/// The programs of a font with the table `CFF2`. The first one calls one of
+/// each list.
+priv fn made_for_cff2() -> MadePrograms {
+    MadePrograms {
+        is_cff2: true
+        glyphs: ["-107 callsubr -107 callgsubr", "1 2 rmoveto 5 5 rlineto endchar"]
+        subrs: ["100 hlineto return"]
+        shared: ["200 vlineto return"]
+    }
+}
+
+test "a font can have the table `CFF2`" {
+    let made = made_for_cff2()
+    let font = Font.read(made_font(program_tables(made))).get()?
+    assert font.outline(0) == "M0,0 L100,0 L100,200 Z"
+    assert font.outline(1) == "M1,2 L6,7 Z"
+    assert font.outline(2) == ""
+    made.top = "0.0005 0 0 0.0005 0 0 FontMatrix"
+    assert drawn_with(made)? == "M0,0 L50,0 L50,100 Z"
+}
+
+test "the header of the table `CFF2` can be longer" {
+    let tables = program_tables(made_for_cff2())
+    let good = tables[0].bytes.clone()
+    for len in [0u8, 5, 9] {
+        let cff = good[..5].to_vec()
+        cff[2] = len
+        while cff.len() < len.to_u64() { cff.push(7) }
+        // What the DICT names stays at its place.
+        cff.append_copy(good[5..1005 - cff.len()].to_vec())
+        cff.append_copy(good[1000..].to_vec())
+        tables[0].bytes = cff
+        let font = Font.read(made_font(tables)).get()?
+        assert font.outline(0) == "M0,0 L100,0 L100,200 Z"
+    }
+}
+
+test "a font has one of three tables with outlines" {
+    let old = program_tables(MadePrograms { glyphs: ["5 hlineto 5 vlineto endchar"] })
+    let new = program_tables(made_for_cff2())
+    // Of these two the newer one counts, if it can be read.
+    old.push(MadeTable { name: "CFF2", bytes: new[0].bytes.clone() })
+    assert (Font.read(made_font(old)).get()?).outline(0) == "M0,0 L100,0 L100,200 Z"
+    old[3].bytes = new[0].bytes[..1000].to_vec()
+    assert (Font.read(made_font(old)).get()?).outline(0) == "M0,0 L5,0 L5,5 Z"
+}
+
+test "a table `CFF2` has to list its fonts" {
+    let programs = made_list([made_program("5 hlineto 5 vlineto")], true)
+    let place = "10 1000 Private 1000 CharStrings"
+    let tables = tables_around(made_cff2(made_dict(place), [], programs), 1, 1000)
+    tables[0].name = "CFF2"
+    assert (Font.read(made_font(tables)).get()?).outline(0) == ""
+}
+
+test "a program of the table `CFF2` cannot ask for an accent" {
+    let made = made_for_cff2()
+    made.glyphs = ["7 hlineto 7 vlineto 10 20 1 1 endchar", LETTER]
+    assert drawn_with(made)? == "M0,0 L7,0"
 }
 
 /// A file that is only the table `CFF `, with these entries in its first DICT

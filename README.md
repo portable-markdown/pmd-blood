@@ -99,7 +99,7 @@ blood run tools/compare.blood -- build/pmd ~/.cargo/bin/pmd spec/samples/*.pmd s
 
 These differences are known:
 
-- **Outlines in the tables `CFF2` and `VARC`.** The specification allows TrueType and CFF outlines only, and the Rust program draws these too. This one does not.
+- **Outlines in the table `VARC`.** The specification allows TrueType and CFF outlines only, and the Rust program draws these too. This one does not.
 - **Arcs in an SVG image.** The last digit of a point on an arc can differ, because a sine is rounded in another way.
 - **A reader that stops early.** When the program that reads the output ends first, as in `pmd json notes.pmd | head -1`, this one ends quietly and the Rust one panics.
 - **Disks on a Mac that are not APFS.** A file that is replaced there loses its Finder tags.

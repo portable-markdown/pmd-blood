@@ -1,6 +1,6 @@
-/// Runs the programs that draw the glyphs of the table `CFF `, which are
-/// called Type 2 charstrings. A program is a row of numbers and operators, and
-/// an operator works with the numbers before it.
+/// Runs the programs that draw the glyphs of the tables `CFF ` and `CFF2`,
+/// which are called Type 2 charstrings. A program is a row of numbers and
+/// operators, and an operator works with the numbers before it.
 namespace pmd.shape
 
 /// How deep programs may call each other.

@@ -1,5 +1,5 @@
-/// The matrices of the table `CFF `. They say how what a program draws becomes
-/// font units.
+/// The matrices of the tables `CFF ` and `CFF2`. They say how what a program
+/// draws becomes font units.
 namespace pmd.shape
 
 /// A matrix with an em of its own.
