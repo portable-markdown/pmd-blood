@@ -1,0 +1,168 @@
+namespace pmd.shape
+
+/// A font with these substitutions and no others. Without `classes` it does not
+/// say what its glyphs are.
+priv fn font_with_gsub(lookups: [MadeLookup], classes: [u32]) -> Font fails { std.NotFound } {
+    if classes.len() == 0 { return font_with_lookups(lookups, [], [])? }
+    font_with_lookups(lookups, [], made_classes(classes))?
+}
+
+test "a glyph takes the place of another" {
+    // By a difference, which goes round at the end, and by a list.
+    let font = font_with_gsub([MadeLookup { lookup_type: 1, subtable: "1 6 65535 | 1 2 0 5" }], [])?
+    assert substituted(font, [5, 6, 0]) == "4:0 6:1 65535:2"
+    font = font_with_gsub([MadeLookup { lookup_type: 1, subtable: "2 10 2 40 41 | 1 3 5 6 7" }], [])?
+    assert substituted(font, [6, 5, 7]) == "41:0 40:1 7:2"
+}
+
+test "a lookup is done after the one before it" {
+    let lookups: Vec<MadeLookup> = [
+        MadeLookup { lookup_type: 1, subtable: "1 6 1 | 1 2 5 6" }
+        MadeLookup { lookup_type: 1, subtable: "1 6 10 | 1 1 6" }
+    ]
+    assert substituted(font_with_gsub(lookups, [])?, [5, 6, 7]) == "16:0 7:1 7:2"
+}
+
+test "several glyphs take the place of one" {
+    // Two for 5, one for 6, none for 7, and for 8 a list that is not whole.
+    let subtable = table_of_lists([5, 6, 7, 8], ["2 40 41", "1 42", "0", "99 1"])
+    let font = font_with_gsub([MadeLookup { lookup_type: 2, subtable }], [])?
+    assert substituted(font, [5, 6, 8]) == "40:0 41:0 42:1 8:2"
+    // The text of a glyph that is left out goes to the one before, or after.
+    assert substituted(font, [9, 7, 6]) == "9:0 42:2"
+    assert substituted(font, [7, 6]) == "42:0"
+    assert substituted(font, [7]) == ""
+}
+
+/// What becomes of three glyphs 5 with this mask by a lookup for the features
+/// `mask`, which has the glyphs 40 to 42 for each of them.
+priv fn alternates(mask: u32, value: u32, is_random: bool) -> str fails { std.NotFound } {
+    let subtable = table_of_lists([5], ["3 40 41 42"])
+    let font = font_with_gsub([MadeLookup { lookup_type: 3, subtable }], [])?
+    let b = buffer_of_glyphs(font, [5, 5, 5])
+    for i in 0..3 { b.info[i].mask = value }
+    apply_lookups(mut b, font, [PlanLookup { index: 0, mask, is_random }], false)
+    glyph_texts(b)
+}
+
+test "the value of a feature chooses one of several glyphs" {
+    assert alternates(0xff0, 0x20, false)? == "41:0 41:1 41:2"
+    assert alternates(0xff0, 0x40, false)? == "5:0 5:1 5:2"
+    assert alternates(0xff0, 1, false)? == "5:0 5:1 5:2"
+    // The greatest value can leave the choice to chance.
+    assert alternates(0xff0, 0xff0, false)? == "5:0 5:1 5:2"
+    assert alternates(0xff0, 0xff0, true)? == "41:0 40:1 40:2"
+}
+
+test "the first ligature that fits is made" {
+    let ligatures = set_of(["20 3 2 3", "21 2 2", "22 1"])
+    let subtable = table_of_lists([1], [ligatures])
+    let font = font_with_gsub([MadeLookup { lookup_type: 4, subtable }], [])?
+    assert substituted(font, [1, 2, 3, 1, 2, 1, 1, 3]) == "20:0(3) 21:3(2) 22:5 22:6 3:7"
+}
+
+/// How many of 65 glyphs are left after a ligature of `count` glyphs.
+priv fn left_after_ligature(count: u64) -> u64 fails { std.NotFound } {
+    let ligature = "9 $count"
+    for _ in 1..count { ligature.push(" 2") }
+    let subtable = table_of_lists([1], [set_of([ligature])])
+    let font = font_with_gsub([MadeLookup { lookup_type: 4, subtable }], [])?
+    let glyphs: Vec<u32> = [2 for _ in 0..65]
+    glyphs[0] = 1
+    let b = buffer_of_glyphs(font, glyphs)
+    apply_lookups(mut b, font, all_lookups(font.shaping.gsub), false)
+    b.info.len()
+}
+
+test "a ligature has at most 64 glyphs" {
+    assert left_after_ligature(64)? == 2
+    assert left_after_ligature(65)? == 65
+}
+
+/// Letters from 1 to 3, marks from 4 to 6, and ligatures from 7 on.
+priv const LETTERS_AND_MARKS: [u32; 10] = [1, 1, 1, 3, 3, 3, 2, 2, 1, 3]
+
+/// A lookup that makes these ligatures and passes over marks. Each one is given
+/// as the first glyph and the rest, which is the ligature, the count of its
+/// glyphs and those after the first.
+priv fn ligature_lookup(ligatures: [(u32, str)]) -> MadeLookup {
+    let sets: Vec<str> = [set_of([rest.clone()]) for (_, rest) in ligatures]
+    let subtable = table_of_lists([first for (first, _) in ligatures], sets)
+    MadeLookup { lookup_type: 4, flags: 8, subtable }
+}
+
+test "marks stay on their letter of a ligature" {
+    let pair = ligature_lookup([(1, "7 2 2")])
+    let font = font_with_gsub([pair.clone()], LETTERS_AND_MARKS)?
+    assert substituted(font, [1, 4, 2, 5, 6]) == "7:0(2) 4:0/1 5:3 6:4"
+    // The ligature becomes a part of a longer one.
+    let longer = ligature_lookup([(7, "8 2 3")])
+    font = font_with_gsub([pair.clone(), longer], LETTERS_AND_MARKS)?
+    assert substituted(font, [1, 4, 2, 5, 6, 3, 4]) == "8:0(3) 4:0/1 5:0/2 6:0/2 4:6"
+    // The same as the last part, whose marks can follow.
+    let last = ligature_lookup([(3, "8 2 7")])
+    font = font_with_gsub([pair, last], LETTERS_AND_MARKS)?
+    assert substituted(font, [3, 5, 1, 4, 2, 6]) == "8:0(3) 5:0/1 4:0/2 6:5"
+}
+
+test "marks on different letters do not go together" {
+    let pair = ligature_lookup([(1, "7 2 2")])
+    // 10 is the marks 4 and 5 in one.
+    let marks = MadeLookup { lookup_type: 4, subtable: table_of_lists([4], [set_of(["10 2 5"])]) }
+    let font = font_with_gsub([pair.clone(), marks.clone()], LETTERS_AND_MARKS)?
+    assert substituted(font, [1, 4, 2, 5]) == "7:0(2) 4:0/1 5:3"
+    // It stays on the letter where the two were.
+    assert substituted(font, [1, 4, 5, 2]) == "7:0(2) 10:0/1"
+    let three = ligature_lookup([(1, "7 3 2 3")])
+    font = font_with_gsub([three.clone(), marks.clone()], LETTERS_AND_MARKS)?
+    assert substituted(font, [1, 4, 2, 5, 3]) == "7:0(3) 4:0/1 5:0/2"
+    // They do if the lookup does not see the ligature.
+    marks.flags = 4
+    font = font_with_gsub([three, marks], LETTERS_AND_MARKS)?
+    assert substituted(font, [1, 4, 2, 5, 3]) == "7:0(3) 10:0/1"
+}
+
+test "a mark on a ligature goes with nothing else" {
+    let pair = ligature_lookup([(1, "7 2 2")])
+    // 9 is 3 with the mark 4. The lookup does not see ligatures.
+    let subtable = table_of_lists([3], [set_of(["9 2 4"])])
+    let marked = MadeLookup { lookup_type: 4, flags: 4, subtable }
+    let font = font_with_gsub([pair.clone(), marked], LETTERS_AND_MARKS)?
+    assert substituted(font, [3, 1, 4, 2]) == "3:0 7:1(2) 4:1/1"
+    assert substituted(font, [3, 7, 4]) == "9:0 7:0"
+    // It goes with its own ligature.
+    let own = MadeLookup { lookup_type: 4, subtable: table_of_lists([7], [set_of(["8 2 4"])]) }
+    font = font_with_gsub([pair, own], LETTERS_AND_MARKS)?
+    assert substituted(font, [1, 4, 2, 5]) == "8:0(3) 5:3"
+}
+
+test "a letter with its mark is a letter" {
+    let marked = MadeLookup { lookup_type: 4, subtable: table_of_lists([1], [set_of(["9 2 4"])]) }
+    let font = font_with_gsub([marked.clone()], LETTERS_AND_MARKS)?
+    assert substituted(font, [1, 4, 5]) == "9:0 5:2"
+    // Without classes there is no telling, so that it is a ligature.
+    font = font_with_gsub([marked], [])?
+    let b = buffer_of_glyphs(font, [1, 4, 5])
+    apply_lookups(mut b, font, all_lookups(font.shaping.gsub), false)
+    assert glyph_texts(b) == "9:0(2) 5:2"
+    assert b.info[0].glyph_flags == GLYPH_LIGATURE | GLYPH_SUBSTITUTED | GLYPH_LIGATED
+}
+
+test "glyphs that were made of one count as one letter" {
+    // 1 becomes 2 3, which become the first letter of a ligature.
+    let split = MadeLookup { lookup_type: 2, subtable: table_of_lists([1], ["2 2 3"]) }
+    let joined = ligature_lookup([(2, "7 3 3 3")])
+    let font = font_with_gsub([split, joined], LETTERS_AND_MARKS)?
+    assert substituted(font, [1, 4, 3, 5]) == "7:0(2) 4:0/1 5:3"
+}
+
+test "a glyph is replaced between others, from the end" {
+    // 5 becomes 6 after 4 and before 1 or 6.
+    let subtable = "1 16 1 22 1 28 1 6 | 1 1 5 | 1 1 4 | 1 2 1 6"
+    let font = font_with_gsub([MadeLookup { lookup_type: 8, subtable }], [])?
+    assert substituted(font, [4, 5, 1, 5, 1, 4, 5]) == "4:0 6:1 1:2 5:3 1:4 4:5 5:6"
+    // From the end, the one before it finds the new glyph.
+    subtable = "1 14 0 1 20 1 6 | 1 1 5 | 1 2 1 6"
+    font = font_with_gsub([MadeLookup { lookup_type: 8, subtable }], [])?
+    assert substituted(font, [5, 5, 5, 1]) == "6:0 6:1 6:2 1:3"
+}

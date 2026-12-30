@@ -28,6 +28,7 @@ pub fn shape(font: Font, text: str, script: Option<[u8; 4]>, features: [Feature]
     normalize(mut b, font, !plan.shapes_jamo)
     mark_fractions(mut b, plan)
     classify_glyphs(mut b, font)
+    apply_lookups(mut b, font, plan.gsub, false)
     place_glyphs(mut b, font, plan)
     hide_ignorables(mut b, font)
     [shaped_glyph(b.info[i], b.positions[i]) for i in 0..b.info.len()]

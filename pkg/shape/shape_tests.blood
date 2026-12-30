@@ -63,6 +63,19 @@ test "characters that show nothing take no room" {
     assert shaped(font_of_chars("ab")?, "-", "", "a\u{200b}b") == "1:0:500:0:0 2:4:500:0:0"
 }
 
+test "a font chooses glyphs for some letters" {
+    provide { std.sys.SystemFs } {
+        let serif = built_in_font("whole/NotoSerif-Regular")?
+        assert shaped(serif, "Latn", "", "ffi") == "2146:0:1002:0:0"
+        assert shaped(serif, "Latn", "liga=0", "ffi") == "73:0:369:0:0 73:1:369:0:0 76:2:320:0:0"
+        // A character can keep letters apart. Others show nothing, and come
+        // after the ligature.
+        assert shaped(serif, "Latn", "", "f\u{200c}fi") == "73:0:369:0:0 3:1:0:0:0 2148:4:663:0:0"
+        assert shaped(serif, "Latn", "", "f\u{200d}fi") == "2146:0:1002:0:0 3:0:0:0:0"
+        assert shaped(serif, "Latn", "", "f\u{ad}fi") == "2146:0:1002:0:0 3:0:0:0:0"
+    }
+}
+
 /// Which of the features for fractions are on for each character: `f` for the
 /// whole, with `n` for the numerator, `d` for the denominator and `b` for both.
 priv fn fraction_parts(text: str) -> str {

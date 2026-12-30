@@ -1,0 +1,431 @@
+/// How the lookups of a plan go through a text, and how the rules of a lookup
+/// find their glyphs in it.
+///
+/// A rule is about some glyphs in a row. Between them there may be others that
+/// the lookup passes over, such as marks, and characters that show nothing.
+namespace pmd.shape
+
+/// The table whose lookups are in use.
+@derive(Copy)
+priv struct LookupSource {
+    font: view Font
+    table: [u8]
+    layout: view LayoutTable
+    /// Whether it is `GPOS`, which places the glyphs, and not `GSUB`.
+    is_gpos: bool
+}
+
+priv fn lookup_source(font: Font, is_gpos: bool) -> LookupSource from { font } {
+    if is_gpos {
+        let layout: view LayoutTable = font.shaping.gpos
+        LookupSource { font, table: layout_bytes(font, layout), layout, is_gpos }
+    } else {
+        let layout: view LayoutTable = font.shaping.gsub
+        LookupSource { font, table: layout_bytes(font, layout), layout, is_gpos }
+    }
+}
+
+/// The lookup in use, and what its rules have found.
+priv struct LookupState {
+    /// The bits of the features that the lookup is used for.
+    mask: u32 = 0
+    passes_joiners: bool = true
+    is_random: bool = false
+    /// Which glyphs are passed over, as in [[Lookup]].
+    flags: u32 = 0
+    /// How many more lookups may be used one inside the other.
+    nesting_left: u64 = MOST_NESTED
+    random: u32 = 1
+    /// Where the glyphs are that the rules in use have found. Each rule puts
+    /// its own at the end and takes them away again.
+    places: Vec<i64> = []
+    /// The glyphs of the text.
+    glyphs: GlyphNote = GlyphNote {}
+}
+
+/// Lookups can use others. This is how deep that goes.
+priv const MOST_NESTED: u64 = 64
+
+/// How many glyphs a rule can be about.
+priv const MOST_GLYPHS_OF_RULE: u64 = 64
+
+/// Takes the text through the lookups of a plan, one after the other.
+priv fn apply_lookups(mut b: ShapeBuffer, font: Font, lookups: [PlanLookup], is_gpos: bool) {
+    if lookups.len() == 0 || b.info.len() == 0 { return }
+    let source = lookup_source(font, is_gpos)
+    let state = LookupState {}
+    for info in b.info { state.glyphs = note_with_glyph(state.glyphs, info.glyph) }
+    for planned in lookups {
+        let at = planned.index.to_u64()
+        if at >= source.layout.lookups.len() { continue }
+        let lookup = source.layout.lookups[at]
+        if planned.mask == 0 || !do_notes_meet(lookup.note, state.glyphs) { continue }
+        state.mask = planned.mask
+        state.passes_joiners = planned.passes_joiners
+        state.is_random = planned.is_random
+        state.flags = lookup.flags
+        if !count_work(mut b, b.info.len() / 16) { return }
+        if lookup.is_reversed {
+            go_backward(source, mut b, mut state, lookup)
+            continue
+        }
+        if !is_gpos { start_output(mut b) }
+        b.idx = 0
+        go_forward(source, mut b, mut state, lookup)
+        if !is_gpos { end_output(mut b) }
+    }
+}
+
+priv fn go_forward(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    lookup: Lookup,
+) {
+    while b.ok {
+        let next = b.idx
+        while next < b.info.len() && !is_wanted(source, state, lookup, b.info[next]) { next += 1 }
+        if next > b.idx { next_glyphs(mut b, next - b.idx) }
+        if b.idx >= b.info.len() { return }
+        if !apply_at_glyph(source, mut b, mut state, lookup) { next_glyph(mut b) }
+    }
+}
+
+priv fn go_backward(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    lookup: Lookup,
+) {
+    let at = b.info.len()
+    while at > 0 {
+        at -= 1
+        if !is_wanted(source, state, lookup, b.info[at]) { continue }
+        b.idx = at
+        let _ = apply_at_glyph(source, mut b, mut state, lookup)
+        if !b.ok { return }
+    }
+}
+
+/// Whether a lookup may have a rule that starts with this glyph.
+@inline
+priv fn is_wanted(
+    source: LookupSource,
+    state: LookupState,
+    lookup: Lookup,
+    info: GlyphInfo,
+) -> bool {
+    may_have_glyph(lookup.note, info.glyph) && info.mask & state.mask != 0
+        && is_seen(source, state.flags, info)
+}
+
+/// Whether a lookup with these flags sees a glyph. It passes over the others.
+@inline
+priv fn is_seen(source: LookupSource, flags: u32, info: GlyphInfo) -> bool {
+    if info.glyph_flags & flags.to_u8() & (GLYPH_BASE | GLYPH_LIGATURE | GLYPH_MARK) != 0 { return false }
+    if !is_mark_glyph(info) { return true }
+    if flags & USES_MARK_SET != 0 {
+        return is_in_mark_set(source.font, (flags >> 16).to_u64(), info.glyph)
+    }
+    // Marks can be told apart by the place where they are attached.
+    let mark_class = flags >> 8 & 0xff
+    mark_class == 0 || mark_class == info.mark_class
+}
+
+/// Uses the first subtable of the lookup that has a rule for the current glyph
+/// and what is around it. Gives whether there is one.
+priv fn apply_at_glyph(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    lookup: Lookup,
+) -> bool {
+    let glyph = b.info[b.idx].glyph
+    for i in lookup.first.to_u64()..lookup.end.to_u64() {
+        let subtable: view Subtable = source.layout.subtables[i]
+        if !may_have_glyph(subtable.note, glyph) { continue }
+        let .Some(index) = coverage_index(source.table, subtable.coverage, glyph) else { continue }
+        if apply_subtable(source, mut b, mut state, subtable, index) { return true }
+        if !b.ok { return false }
+    }
+    false
+}
+
+/// Uses a subtable for the current glyph, which has the number `index` in its
+/// coverage. Gives whether it has a rule that fits.
+priv fn apply_subtable(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    subtable: Subtable,
+    index: u64,
+) -> bool {
+    let at = subtable.at.to_u64()
+    match subtable.kind {
+        .SingleDelta => replace_by_difference(source, mut b, mut state, at)
+        .SingleList => replace_by_list(source, mut b, mut state, at, index)
+        .Multiple => replace_by_several(source, mut b, mut state, at, index)
+        .Alternate => replace_by_alternate(source, mut b, mut state, at, index)
+        .Ligature => replace_by_ligature(source, mut b, mut state, at, index)
+        .ReverseChain => replace_between(source, mut b, mut state, at, index)
+        _ => false
+    }
+}
+
+/// The place that the offset with this number gives, in the list whose count is
+/// at `list`. Offsets count from `from`.
+priv fn place_in_list(table: [u8], from: u64, list: u64, index: u64) -> Option<u64> {
+    let offsets = number_list(table, list)
+    if index >= offsets.count { return .None }
+    place_at(table, from, offsets.at + 2 * index)
+}
+
+/// What the numbers in a rule tell about the glyphs that it is for.
+@derive(Copy, Eq, Show)
+priv enum RowKind {
+    /// There are no numbers, and every glyph fits that the lookup sees.
+    Any
+    /// Each is a glyph, or the class of glyphs, or gives a coverage.
+    Glyphs
+    Classes
+    Coverages
+}
+
+/// The numbers in a rule for glyphs that follow each other.
+@derive(Copy)
+priv struct GlyphRow {
+    kind: RowKind
+    /// Where the numbers are, of two bytes each.
+    at: u64 = 0
+    count: u64 = 0
+    /// Where the offsets of coverages count from.
+    from: u64 = 0
+    classes: GlyphClasses = GlyphClasses {}
+}
+
+/// Whether the number `i` of the row fits a glyph.
+priv fn fits_glyph(table: [u8], row: GlyphRow, i: u64, glyph: u32) -> bool {
+    let at = row.at + 2 * i
+    match row.kind {
+        .Any => true
+        .Glyphs => std.bytes.load_u16_be(table, at) == glyph
+        .Classes => std.bytes.load_u16_be(table, at) == class_of_glyph(table, row.classes, glyph)
+        .Coverages => covers(table, coverage_of_offset(table, row.from, at, 2), glyph)
+    }
+}
+
+/// Whether the search for the next glyph of a rule passes over a glyph.
+@derive(Copy, Eq, Show)
+priv enum Passing {
+    Never
+    /// Only if it is not the one that is looked for. So a rule may be about a
+    /// character that shows nothing, but need not.
+    Unless
+    Always
+}
+
+/// `is_around` tells that the search is for the glyphs around those that a rule
+/// changes.
+priv fn passing(
+    source: LookupSource,
+    state: LookupState,
+    info: GlyphInfo,
+    is_around: bool,
+) -> Passing {
+    if !is_seen(source, state.flags, info) { return .Always }
+    if !is_ignorable(info) { return .Never }
+    let is_passed = match info.kind {
+        .NonJoiner => source.is_gpos || is_around && state.passes_joiners
+        .Joiner => is_around || state.passes_joiners
+        _ => true
+    }
+    if is_passed && (source.is_gpos || !is_hidden(info)) { .Unless } else { .Never }
+}
+
+/// What the search for the next glyph of a rule does at a glyph.
+@derive(Copy, Eq, Show)
+priv enum Search { Found, GoesOn, Ends }
+
+priv fn search_at(
+    source: LookupSource,
+    state: LookupState,
+    row: GlyphRow,
+    i: u64,
+    info: GlyphInfo,
+    is_around: bool,
+) -> Search {
+    let passing = passing(source, state, info, is_around)
+    if passing is .Always { return .GoesOn }
+    // The features of the glyphs around do not matter.
+    let mask = if is_around { std.u32.MAX } else { state.mask }
+    if info.mask & mask != 0 && fits_glyph(source.table, row, i, info.glyph) { return .Found }
+    if passing is .Never { .Ends } else { .GoesOn }
+}
+
+/// The place of the next glyph after `from` that the number `i` of the row is
+/// for.
+priv fn find_next(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    state: LookupState,
+    row: GlyphRow,
+    i: u64,
+    from: u64,
+    is_around: bool,
+) -> Option<u64> {
+    let found: Option<u64> = .None
+    let place = from + 1
+    while place < b.info.len() {
+        match search_at(source, state, row, i, b.info[place], is_around) {
+            .Found => {
+                found = .Some(place)
+                break
+            }
+            .GoesOn => place += 1
+            .Ends => break
+        }
+    }
+    count_passed(mut b, place - from - 1)
+    found
+}
+
+/// The place of the last glyph before `from` in the output that the number `i`
+/// of the row is for.
+priv fn find_previous(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    state: LookupState,
+    row: GlyphRow,
+    i: u64,
+    from: u64,
+    is_around: bool,
+) -> Option<u64> {
+    let found: Option<u64> = .None
+    let after = from
+    while after > 0 {
+        match search_at(source, state, row, i, output_at(b, after - 1), is_around) {
+            .Found => {
+                found = .Some(after - 1)
+                break
+            }
+            .GoesOn => after -= 1
+            .Ends => break
+        }
+    }
+    count_passed(mut b, from - after)
+    found
+}
+
+/// Counts the work of passing over glyphs, which is little for each.
+@inline
+priv fn count_passed(mut b: ShapeBuffer, count: u64) {
+    if count >= 32 { let _ = count_work(mut b, count / 32) }
+}
+
+/// What a rule has found.
+@derive(Copy, Eq, Show)
+priv struct FoundGlyphs {
+    /// The place after the last glyph.
+    end: u64
+    /// How many letters the glyphs stand for.
+    letters: u64
+}
+
+/// Looks for the glyphs that a rule changes: the current one, and one for each
+/// number of the row. If all are there, their places are put at the end of
+/// `state.places`, from where the caller takes them away.
+///
+/// A mark on one letter of a ligature does not go together with one on another
+/// letter, or with a mark or a letter that is not on the ligature.
+priv fn find_glyphs(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    mut state: LookupState,
+    row: GlyphRow,
+) -> Option<FoundGlyphs> {
+    if row.count >= MOST_GLYPHS_OF_RULE { return .None }
+    let first = b.info[b.idx]
+    let bottom = state.places.len()
+    state.places.push(b.idx.to_i64())
+    let is_on_letter = ligature_id(first) != 0 && ligature_part(first) != 0
+    let is_free: Option<bool> = .None
+    let letters = ligature_letters(first).to_u64()
+    let place = b.idx
+    for i in 0..row.count {
+        let next = find_next(source, mut b, state, row, i, place, false)
+        let fits = false
+        if next is .Some(found) {
+            place = found
+            let info = b.info[place]
+            let is_same = ligature_id(info) == ligature_id(first)
+            if !is_on_letter {
+                fits = is_same || ligature_id(info) == 0 || ligature_part(info) == 0
+            } else if is_same && ligature_part(info) == ligature_part(first) {
+                fits = true
+            } else {
+                if is_free is .None {
+                    is_free = .Some(passes_ligature(source, mut b, state, ligature_id(first)))
+                }
+                fits = is_free ?? false
+            }
+            letters += ligature_parts(info).to_u64()
+        }
+        if !fits {
+            state.places.truncate(bottom)
+            return .None
+        }
+        state.places.push(place.to_i64())
+    }
+    .Some(FoundGlyphs { end: place + 1, letters })
+}
+
+/// Whether the lookup passes over the ligature with this number that the last
+/// glyphs of the output belong to. Then the marks on all of its letters go
+/// together.
+priv fn passes_ligature(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    state: LookupState,
+    id: u8,
+) -> bool {
+    let at = b.out_len
+    let is_passed = false
+    while at > 0 {
+        let info = output_at(b, at - 1)
+        if ligature_id(info) != id { break }
+        at -= 1
+        if ligature_part(info) == 0 {
+            is_passed = !is_seen(source, state.flags, info)
+            break
+        }
+    }
+    let _ = count_work(mut b, b.out_len - at)
+    is_passed
+}
+
+/// Looks for the glyphs of a row before the current one, the nearest first.
+/// Gives the place of the last one found.
+priv fn find_before(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    state: LookupState,
+    row: GlyphRow,
+) -> Option<u64> {
+    let place = glyphs_before(b)
+    for i in 0..row.count { place = find_previous(source, mut b, state, row, i, place, true)? }
+    .Some(place)
+}
+
+/// Looks for the glyphs of a row from `start` on. Gives the place after the
+/// last one.
+priv fn find_after(
+    source: LookupSource,
+    mut b: ShapeBuffer,
+    state: LookupState,
+    row: GlyphRow,
+    start: u64,
+) -> Option<u64> {
+    let place = start - 1
+    for i in 0..row.count { place = find_next(source, mut b, state, row, i, place, true)? }
+    .Some(place + 1)
+}

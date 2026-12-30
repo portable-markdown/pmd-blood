@@ -1,0 +1,138 @@
+namespace pmd.shape
+
+/// Parts of a table that are found by a list of offsets before them.
+priv fn set_of(parts: [str]) -> str {
+    let offsets = ""
+    let bodies = ""
+    let at = 2 + 2 * parts.len()
+    for part in parts {
+        offsets.push(" $at")
+        bodies.push(" | $part")
+        at += 2 * words_of(part).len()
+    }
+    "${parts.len()}$offsets$bodies"
+}
+
+/// A subtable that has a list for each of the glyphs that it is about.
+priv fn table_of_lists(glyphs: [u32], lists: [str]) -> str {
+    let header = "1 ${6 + 2 * lists.len()} ${lists.len()}"
+    let coverage = " | 1 ${glyphs.len()}"
+    for glyph in glyphs { coverage.push(" $glyph") }
+    let bodies = ""
+    let at = 6 + 2 * lists.len() + 4 + 2 * glyphs.len()
+    for list in lists {
+        header.push(" $at")
+        bodies.push(" | $list")
+        at += 2 * words_of(list).len()
+    }
+    "$header$coverage$bodies"
+}
+
+/// A lookup for a made table: its type, its flags, the number of its set of
+/// marks and its one subtable.
+priv struct MadeLookup { lookup_type: u64, flags: u64 = 0, mark_set: u64 = 0, subtable: str }
+
+priv fn lookup_list(lookups: [MadeLookup]) -> str {
+    let parts = [
+        "${made.lookup_type} ${made.flags} 1 10 ${made.mark_set} | ${made.subtable}" for made in lookups
+    ]
+    set_of(parts)
+}
+
+/// A font with the lookups `gsub` and `gpos`, and with a table `GDEF` if there
+/// is one.
+priv fn font_with_lookups(
+    gsub: [MadeLookup],
+    gpos: [MadeLookup],
+    definitions: Vec<u8>,
+) -> Font fails { std.NotFound } {
+    let tables: Vec<MadeTable> = []
+    if gsub.len() > 0 {
+        tables.push(MadeTable { name: "GSUB", bytes: made_layout(["", "", lookup_list(gsub)]) })
+    }
+    if gpos.len() > 0 {
+        tables.push(MadeTable { name: "GPOS", bytes: made_layout(["", "", lookup_list(gpos)]) })
+    }
+    if definitions.len() > 0 { tables.push(MadeTable { name: "GDEF", bytes: definitions.clone() }) }
+    Font.read(made_font(tables)).get()?
+}
+
+/// A table `GDEF` with the classes of the glyphs from 1 on: 1 for a letter, 2
+/// for a ligature and 3 for a mark.
+priv fn made_classes(classes: [u32]) -> Vec<u8> {
+    let list: Vec<u32> = [1, 1, classes.len().to_u32()]
+    for class in classes { list.push(class) }
+    made_definitions(list, [], [])
+}
+
+/// These glyphs before the first lookup, each a cluster of its own.
+priv fn buffer_of_glyphs(font: Font, glyphs: [u32]) -> ShapeBuffer {
+    let b = shape_buffer("")
+    for i in 0..glyphs.len() {
+        b.info.push(GlyphInfo { ch: 'a', glyph: glyphs[i], mask: 1, cluster: i.to_u32() })
+    }
+    classify_glyphs(mut b, font)
+    b
+}
+
+/// Uses all lookups of `GSUB`, one after the other, and returns the glyphs:
+/// each with its cluster and with what it is a part of. That is `/2` for a mark
+/// on the second letter of a ligature, and `(2)` for one of two letters.
+priv fn substituted(font: Font, glyphs: [u32]) -> str {
+    let b = buffer_of_glyphs(font, glyphs)
+    apply_lookups(mut b, font, all_lookups(font.shaping.gsub), false)
+    glyph_texts(b)
+}
+
+priv fn all_lookups(layout: view LayoutTable) -> Vec<PlanLookup> {
+    [PlanLookup { index: i.to_u32(), mask: 1 } for i in 0..layout.lookups.len()]
+}
+
+priv fn glyph_texts(b: ShapeBuffer) -> str {
+    let out = ""
+    for info in b.info {
+        if out != "" { out.push(" ") }
+        out.push("${info.glyph}:${info.cluster}")
+        if ligature_id(info) == 0 { continue }
+        let part = info.ligature & 15
+        out.push(if info.ligature & LIGATURE_ITSELF != 0 { "($part)" } else { "/$part" })
+    }
+    out
+}
+
+/// The glyphs from 3 to 8 that a lookup with these flags passes over. 3 is a
+/// letter, 4 a ligature, and the others are marks.
+priv fn passed_glyphs(flags: u64, mark_set: u64) -> str fails { std.NotFound } {
+    let classes: [u32; 11] = [1, 1, 8, 1, 1, 1, 2, 3, 3, 3, 3]
+    // 5 and 6 are marks of the class 1, and 7 of the class 2. 6 is in the first
+    // set of marks, and 8 in the second one.
+    let sets: [u32; 12] = [1, 2, 0, 12, 0, 18, 1, 1, 6, 1, 1, 8]
+    let definitions = made_definitions(classes, [1, 5, 3, 1, 1, 2], sets)
+    // The lookup makes the glyph 9 of 1 and 2.
+    let subtable = table_of_lists([1], [set_of(["9 2 2"])])
+    let lookup = MadeLookup { lookup_type: 4, flags, mark_set, subtable }
+    let font = font_with_lookups([lookup], [], definitions)?
+    let out = ""
+    let glyphs: [u32; 6] = [3, 4, 5, 6, 7, 8]
+    for glyph in glyphs {
+        let b = buffer_of_glyphs(font, [1, glyph, 2])
+        apply_lookups(mut b, font, all_lookups(font.shaping.gsub), false)
+        if b.info.len() == 2 { out.push("$glyph") }
+    }
+    out
+}
+
+test "a lookup passes over the glyphs that its flags name" {
+    assert passed_glyphs(0, 0)? == ""
+    // Without letters there is nothing to start with.
+    assert passed_glyphs(2, 0)? == ""
+    assert passed_glyphs(4, 0)? == "4"
+    assert passed_glyphs(8, 0)? == "5678"
+    assert passed_glyphs(12, 0)? == "45678"
+    // Of the marks only those of a class are seen, or those of a set.
+    assert passed_glyphs(0x100, 0)? == "78"
+    assert passed_glyphs(0x204, 0)? == "4568"
+    assert passed_glyphs(0x10, 0)? == "578"
+    assert passed_glyphs(0x110, 1)? == "567"
+    assert passed_glyphs(0x10, 2)? == "5678"
+}
