@@ -1,5 +1,6 @@
 /// The tables of Apple Advanced Typography, which fonts of the Mac have besides
-/// those of OpenType or instead of them: `morx` and `mort` choose glyphs.
+/// those of OpenType or instead of them: `morx` and `mort` choose glyphs, and
+/// `kern` moves them.
 namespace pmd.shape
 
 /// What is worked out once of these tables, when the font is read.
@@ -10,6 +11,8 @@ priv struct AppleTables {
     glyphs: GlyphChains = GlyphChains {}
     /// The flags of its chains for texts that ask for no features.
     usual_flags: Vec<u32> = []
+    /// What `kern` has, if it can be used.
+    kern: Option<KerningTable> = .None
 }
 
 /// `definitions_len` is the length of the `GDEF` table in use, or 0.
@@ -22,13 +25,16 @@ priv fn apple_tables(font: Font, definitions_len: u64) -> AppleTables {
         apple.glyphs = glyph_chains(font.data, range, is_old, glyph_count, mut allowance)
         apple.usual_flags = flags_of_chains(font, apple.glyphs, [])
     }
+    if table_range(font, b"kern") is .Some(range) {
+        apple.kern = plain_kerning(font.data, range, mut allowance)
+    }
     apple
 }
 
 /// How many bytes the tables have that notes are taken about.
 priv fn apple_tables_len(font: Font) -> u64 {
     let len: u64 = 0
-    for tag in ["morx", "mort"] {
+    for tag in ["morx", "mort", "kern"] {
         if table_range(font, tag) is .Some(range) { len += range.end - range.start }
     }
     len
@@ -80,6 +86,19 @@ priv fn flags_of_chains(font: Font, glyphs: GlyphChains, features: [Feature]) ->
 /// Whether `morx` or `mort` chooses the glyphs.
 priv fn has_apple_glyphs(font: Font) -> bool { font.shaping.apple.has_glyphs }
 
+/// Whether there is a `kern` table.
+priv fn has_plain_kerning(font: Font) -> bool { font.shaping.apple.kern is .Some(_) }
+
+/// Whether the `kern` table has a state machine.
+priv fn has_kerning_machine(font: Font) -> bool {
+    font.shaping.apple.kern is .Some(kern) && kern.has_machine
+}
+
+/// Whether the `kern` table moves glyphs up or down.
+priv fn has_cross_kerning(font: Font) -> bool {
+    font.shaping.apple.kern is .Some(kern) && kern.has_cross
+}
+
 /// Chooses glyphs with `morx` or `mort`. The glyphs have their classes.
 priv fn choose_apple_glyphs(mut b: ShapeBuffer, font: Font, features: [Feature]) {
     let apple: view AppleTables = font.shaping.apple
@@ -93,4 +112,10 @@ priv fn choose_apple_glyphs(mut b: ShapeBuffer, font: Font, features: [Feature])
 /// Leaves out the glyphs that were deleted.
 priv fn remove_deleted_glyphs(mut b: ShapeBuffer) {
     delete_glyphs(mut b, { info => info.char_flags & CHAR_DELETED != 0 })
+}
+
+/// Kerns with `kern`. Glyphs that have a bit of `mask` are kerned. `after_gpos`
+/// says whether `GPOS` has placed the glyphs before.
+priv fn apply_plain_kerning(mut b: ShapeBuffer, font: Font, mask: u32, after_gpos: bool) {
+    if font.shaping.apple.kern is .Some(kern) { apply_kerning(mut b, font, kern, mask, after_gpos) }
 }

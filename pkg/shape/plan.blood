@@ -41,8 +41,9 @@ priv struct ShapePlan {
     shapes_jamo: bool = false
     /// Whether the tables of Apple choose the glyphs, in place of `GSUB`.
     uses_apple_glyphs: bool = false
-    /// Whether `GPOS` moves the glyphs.
+    /// Which tables move the glyphs.
     uses_gpos: bool = false
+    uses_plain_kerning: bool = false
     /// Whether marks take no room.
     zeroes_marks: bool = false
     /// Whether a mark that loses its width is moved back by it.
@@ -175,7 +176,7 @@ priv fn shape_plan(font: Font, script: Option<[u8; 4]>, features: [Feature]) -> 
         plan.gpos = plan_lookups(font, font.shaping.gpos, 1, language, requests)
     }
     keep_masks(mut plan, requests)
-    choose_steps(mut plan, font, is_korean)
+    choose_steps(mut plan, font, is_korean, requests)
     plan
 }
 
@@ -332,12 +333,17 @@ priv fn first_bit_of(requests: [FeatureRequest], tag: [u8]) -> u32 {
     mask & ~(mask & mask.saturating_sub(1))
 }
 
-/// Decides which steps are needed besides the lookups.
-priv fn choose_steps(mut plan: ShapePlan, font: Font, is_korean: bool) {
+/// Decides which steps are needed besides the lookups. A font can say the same
+/// in several tables, and then only one of them is used.
+priv fn choose_steps(mut plan: ShapePlan, font: Font, is_korean: bool, requests: [FeatureRequest]) {
     plan.uses_gpos = font.shaping.gpos.end != 0
+    let kern = request_for(requests, b"kern")
+    let is_kerned = plan.uses_gpos && kern.mask != 0 && kern.listed[1] != NOT_LISTED
+    plan.uses_plain_kerning = !is_kerned && has_plain_kerning(font)
     // The parts of Korean syllables that take no room are not marks.
-    plan.zeroes_marks = !is_korean
-    plan.places_marks = !plan.uses_gpos
+    plan.zeroes_marks = !is_korean && (!plan.uses_plain_kerning || !has_kerning_machine(font))
+    let is_unplaced = !plan.uses_gpos && (!plan.uses_plain_kerning || !has_cross_kerning(font))
+    plan.places_marks = is_unplaced
     // The emoji of Apple count on it that marks are not moved back.
-    plan.moves_zeroed_marks = plan.places_marks && !plan.uses_apple_glyphs
+    plan.moves_zeroed_marks = is_unplaced && !plan.uses_apple_glyphs
 }

@@ -1,0 +1,523 @@
+namespace pmd.shape
+
+/// A table `kern` in the form of Apple, or in that of OpenType. Its subtables
+/// have these coverages and bodies.
+priv fn made_kern(is_apple: bool, subtables: [(u32, [u8])]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(if is_apple { 0x1_0000 } else { subtables.len().to_u32() })
+    if is_apple { out.push_u32_be(subtables.len().to_u32()) }
+    let header_len: u64 = if is_apple { 8 } else { 6 }
+    for (coverage, bytes) in subtables {
+        out.push_u32_be((header_len + bytes.len()).to_u32())
+        out.push_u16_be(coverage.to_u16())
+        if is_apple { out.push_u16_be(0) }
+        out.push_bytes(bytes)
+    }
+    out.into_vec()
+}
+
+/// The body of a subtable with these pairs: two glyphs and a value.
+priv fn made_pairs(pairs: [[i32; 3]]) -> Vec<u8> {
+    let words: Vec<u32> = [pairs.len().to_u32(), 0, 0, 0]
+    for pair in pairs { for n in pair { words.push(n.to_u32()) } }
+    table_words(words)
+}
+
+/// Reads a table `kern` by itself.
+priv fn kern_of_bytes(bytes: [u8]) -> Option<KerningTable> {
+    let allowance = apple_allowance(bytes.len())
+    plain_kerning(bytes, TableRange { start: 0, end: bytes.len() }, mut allowance)
+}
+
+/// The value that a subtable has for a pair of glyphs.
+priv fn value_in_subtable(bytes: [u8], subtable: KerningSubtable, left: u32, right: u32) -> Option<i32> {
+    value_of_pair(bytes[subtable.range.start..subtable.range.end], subtable.kerning, left, right)
+}
+
+/// A text of these glyphs, all of which are to be kerned and take 1000 units.
+priv fn placed_text(glyphs: [u32]) -> ShapeBuffer {
+    let b = apple_text(glyphs)
+    for i in 0..glyphs.len() { b.info[i].mask = 1 }
+    b.positions = Vec.filled(glyphs.len(), GlyphPosition { advance: 1000 })
+    b
+}
+
+/// How much each glyph takes, and how far it is moved to the right and up.
+priv fn places_of_glyphs(b: ShapeBuffer) -> Vec<[i32; 3]> { [[p.advance, p.x, p.y] for p in b.positions] }
+
+/// A text after a table `kern` in the form of Apple moved its glyphs.
+priv fn kerned_text(subtables: [(u32, [u8])], glyphs: [u32]) -> ShapeBuffer fails { std.NotFound } {
+    let font = font_of_tables([("kern", made_kern(true, subtables))])?
+    let b = placed_text(glyphs)
+    apply_plain_kerning(mut b, font, 1, false)
+    b
+}
+
+test "a table of OpenType has pairs" {
+    let words: Vec<u32> = [0, 1, 0, 32, 0x0001, 3, 12, 1, 6, 4, 12, 0xffd8, 4, 28, 0x28, 5, 40, 0xffce]
+    let bytes = table_words(words)
+    let kern = kern_of_bytes(bytes).get()?
+    assert kern.subtables.len() == 1 && !kern.has_machine && !kern.has_cross
+    assert kern.subtables[0].range == TableRange { start: 10, end: 36 }
+    assert has_example_pairs(bytes, kern.subtables[0])
+}
+
+test "a table of Apple has pairs" {
+    let words: Vec<u32> = [1, 0, 0, 1, 0, 34, 0, 0, 3, 12, 1, 6, 4, 12, 0xffd8, 4, 28, 0x28, 5, 40, 0xffce]
+    let bytes = table_words(words)
+    let kern = kern_of_bytes(bytes).get()?
+    assert kern.subtables.len() == 1 && !kern.has_machine && !kern.has_cross
+    assert kern.subtables[0].range == TableRange { start: 16, end: 42 }
+    assert has_example_pairs(bytes, kern.subtables[0])
+}
+
+priv fn has_example_pairs(bytes: [u8], subtable: KerningSubtable) -> bool {
+    let pairs: Vec<(u32, u32, i32)> = [(4, 12, -40), (4, 28, 40), (5, 40, -50)]
+    for (left, right, value) in pairs {
+        if value_in_subtable(bytes, subtable, left, right) != .Some(value) { return false }
+    }
+    value_in_subtable(bytes, subtable, 5, 12) is .None && subtable.kerning == .Pairs { list: 8, count: 3 }
+}
+
+test "glyphs have rows of values" {
+    let bytes = table_words(rows_example())
+    let kern = kern_of_bytes(bytes).get()?
+    assert kern.subtables.len() == 3
+    // The first subtable has pairs.
+    let first: Vec<(u32, u32, i32)> = [
+        (68, 60, -100), (68, 61, -20), (68, 88, -20), (69, 67, -30), (69, 69, -30), (69, 70, -30),
+        (69, 71, -30), (69, 73, -30), (69, 81, -30), (69, 83, -30), (72, 67, -20), (72, 69, -20),
+        (72, 70, -20), (72, 71, -20), (72, 73, -20), (72, 81, -20), (72, 83, -20), (81, 60, -100),
+        (81, 61, -20), (81, 88, -20), (82, 60, -100), (82, 61, -20), (82, 88, -20), (84, 67, -50),
+        (84, 69, -50), (84, 70, -50), (84, 71, -50), (84, 73, -50), (84, 81, -50), (84, 83, -50),
+        (88, 67, -20), (88, 69, -20), (88, 70, -20), (88, 71, -20), (88, 73, -20), (88, 81, -20),
+        (88, 83, -20),
+    ]
+    for (left, right, value) in first {
+        assert value_in_subtable(bytes, kern.subtables[1], left, right) == .Some(value)
+    }
+    let second: Vec<(u32, u32, i32)> = [
+        (60, 67, -100), (60, 69, -100), (60, 70, -100), (60, 71, -100), (60, 73, -100), (60, 81, -100),
+        (60, 83, -100),
+    ]
+    for (left, right, value) in second {
+        assert value_in_subtable(bytes, kern.subtables[2], left, right) == .Some(value)
+    }
+}
+
+// The table of a font, with one subtable of pairs and two with rows.
+priv fn rows_example() -> Vec<u32> {
+    [
+        1, 0, 0, 3, 0, 22, 0, 0, 1, 6, 0, 0, 36, 60, 65406, 0, 372, 2, 0, 18, 124, 176, 16, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 65516, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65516, 65516, 65466, 65436,
+        65496, 65506, 65406, 0, 65516, 0, 0, 0, 0, 0, 0, 0, 0, 65506, 0, 0, 0, 0, 0, 0, 0, 0,
+        65486, 0, 0, 0, 0, 0, 0, 0, 68, 24, 52, 88, 16, 16, 34, 16, 16, 16, 16, 16, 16, 16, 16, 52,
+        52, 16, 106, 16, 16, 16, 70, 16, 16, 70, 55, 96, 16, 0, 8, 14, 12, 10, 6, 0, 0, 0, 0, 0, 2,
+        0, 2, 2, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 900, 2, 0, 22, 324,
+        612, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65476, 65486, 65456, 0, 0, 0, 0, 0, 0, 0, 0,
+        65436, 65476, 65406, 0, 0, 0, 0, 0, 0, 0, 0, 65496, 65496, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        65506, 65496, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65406, 0, 0, 65376, 0, 0, 0, 0, 0, 0, 0, 65496, 0,
+        0, 0, 65506, 0, 0, 0, 0, 0, 0, 65496, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65496, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 65496, 0, 0, 0, 65386, 0, 0, 0, 0, 0, 65406, 65506, 65436, 65366, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 65486, 0, 0, 0, 65486, 65496, 65496, 0, 0, 0, 65486, 0, 0, 0, 65436,
+        65456, 0, 0, 65516, 0, 0, 0, 65516, 0, 0, 0, 0, 0, 0, 0, 36, 142, 280, 16, 16, 258, 16,
+        148, 16, 16, 16, 302, 16, 214, 16, 16, 258, 170, 16, 192, 16, 236, 302, 38, 104, 82, 60,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 126, 16, 258, 16, 16, 16, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 126, 16, 16, 16, 16, 16, 16, 16, 280, 16, 16, 126, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 126, 16, 126, 126, 16,
+        16, 16, 16, 16, 258, 36, 142, 6, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 4, 0, 0, 0, 0, 12,
+        20, 14, 16, 18, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 2, 2, 0, 2, 0, 0, 0, 0, 0, 10, 10, 2, 0, 2,
+        10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0,
+        0, 0, 6, 0, 0, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 4,
+    ]
+}
+
+/// A subtable with two rows for the glyphs 5 and 6 on the left, whose values
+/// are 10 and 20, and 30 and 40, for the glyphs 7 and 8 on the right.
+priv fn made_rows(header_len: u32) -> Vec<u32> {
+    let rows = 24 + header_len
+    [4, 8 + header_len, 16 + header_len, rows, 5, 2, rows, rows + 4, 7, 2, 0, 2, 10, 20, 30, 40]
+}
+
+test "a row counts from the header of the subtable" {
+    for is_apple in [true, false] {
+        let words = made_rows(if is_apple { 8 } else { 6 })
+        let bytes = made_kern(is_apple, [(if is_apple { 2 } else { 0x201 }, table_words(words))])
+        let kern = kern_of_bytes(bytes).get()?
+        let pairs: Vec<[u32; 2]> = [[5, 7], [5, 8], [6, 7], [6, 8], [4, 7], [7, 7], [0x1_0005, 7]]
+        let values: Vec<i32> = [
+            value_in_subtable(bytes, kern.subtables[0], pair[0], pair[1]) ?? 0 for pair in pairs
+        ]
+        assert values == [10, 20, 30, 40, 0, 0, 0]
+        // A glyph that is none of the right ones has the first value of a row,
+        // but it is not in a pair.
+        assert value_in_subtable(bytes, kern.subtables[0], 6, 9) == .Some(30)
+        assert numbers_of_set(kern.subtables[0].first, 100) == [5, 6]
+        assert numbers_of_set(kern.subtables[0].second, 100) == [7, 8]
+    }
+}
+
+test "rows whose glyphs are cut off have no values" {
+    let words = made_rows(8)
+    // The tables say that they have more glyphs than there is room for.
+    words[5] = 300
+    words[9] = 400
+    let bytes = made_kern(true, [(2, table_words(words))])
+    let kern = kern_of_bytes(bytes).get()?
+    assert value_in_subtable(bytes, kern.subtables[0], 5, 7) == .None
+    assert numbers_of_set(kern.subtables[0].first, 1000).len() == 300
+    assert numbers_of_set(kern.subtables[0].second, 1000).len() == 400
+    // A place in the header, or before the rows, is none.
+    for (at, place) in [(1u64, 7u32), (2, 7), (3, 7), (1, 200), (2, 200)] {
+        let words = made_rows(8)
+        words[at] = place
+        assert kern_of_bytes(made_kern(true, [(2, table_words(words))])).get()?.subtables.len() == 0
+    }
+    let words = made_rows(8)
+    words[6] = 30
+    let bytes = made_kern(true, [(2, table_words(words))])
+    let subtable: view KerningSubtable = kern_of_bytes(bytes).get()?.subtables[0]
+    assert value_in_subtable(bytes, subtable, 5, 7) == .None
+}
+
+/// A subtable by classes for five glyphs, of two classes on the right.
+priv fn made_pair_classes() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0, 5, 4, 3, 2, 0])
+    for value in [0i32, -10, -20, 12] { out.push_u16_be(value.to_u16()) }
+    out.push_bytes([0, 2, 1, 1, 2])
+    out.push_bytes([0, 1, 1, 0, 1])
+    out.push_bytes([0, 1, 2, 3, 2, 1])
+    out.into_vec()
+}
+
+test "classes of glyphs have values" {
+    let bytes = made_kern(true, [(3, made_pair_classes())])
+    let kern = kern_of_bytes(bytes).get()?
+    let values: Vec<[i32; 5]> = [
+        [0, -10, -10, 0, -10], [-20, -10, -10, -20, -10], [-20, 12, 12, -20, 12],
+        [-20, 12, 12, -20, 12], [-20, -10, -10, -20, -10],
+    ]
+    for left in 0..5 {
+        for right in 0..5 {
+            let value = value_in_subtable(bytes, kern.subtables[0], left.to_u32(), right.to_u32())
+            assert value == .Some(values[left][right])
+        }
+    }
+    assert value_in_subtable(bytes, kern.subtables[0], 5, 0) == .None
+    assert value_in_subtable(bytes, kern.subtables[0], 0, 5) == .None
+    assert numbers_of_set(kern.subtables[0].first, 100) == [0, 1, 2, 3, 4]
+    // A list that is cut off has no values.
+    let cut = made_pair_classes()
+    cut.truncate(cut.len() - 1)
+    let bytes = made_kern(true, [(3, cut)])
+    assert value_in_subtable(bytes, kern_of_bytes(bytes).get()?.subtables[0], 0, 1) == .None
+}
+
+test "a class or a value that is not there gives none" {
+    // The class of glyph 2 on the left, that on the right, and the number of the
+    // value for both.
+    for (at, number, value) in [(16u64, 9u8, 0i32), (21, 4, 0), (27, 4, 0), (21, 2, -20)] {
+        let classes = made_pair_classes()
+        classes[at] = number
+        let bytes = made_kern(true, [(3, classes)])
+        let found = value_in_subtable(bytes, kern_of_bytes(bytes).get()?.subtables[0], 2, 2)
+        // A class that is too high on the right is one for the next on the left.
+        assert found == (if value == 0 { .None } else { .Some(value) })
+    }
+}
+
+// The table of classes has only glyph 2, which is of class 4. A longer number
+// that ends in the same two bytes, or in those of the deleted glyph, is another
+// glyph.
+test "the class of a glyph is not that of one whose number ends the same" {
+    let table: Vec<u8> = [0, 1, 0, 10, 0, 15, 0, 16, 0, 16, 0, 2, 0, 1, 4, 0, 0]
+    let machine = old_machine(table, .Kern).get()?
+    assert class_in_machine(table, machine, 2) == 4
+    assert class_in_machine(table, machine, 65538) == OTHER_CLASS
+    assert class_in_machine(table, machine, 0x1_ffff) == OTHER_CLASS
+}
+
+test "the last subtable of OpenType goes on to the end of the table" {
+    let pairs = made_pairs([[1, 2, 50]])
+    let bytes = made_kern(false, [(1, pairs), (1, pairs), (1, pairs)])
+    let ranges = kern_ranges(bytes, TableRange { start: 0, end: bytes.len() }, false, 3)
+    assert [range.start for range in ranges] == [4u64, 24, 44]
+    assert ranges[2].end == bytes.len()
+    // The length of the last one does not matter, that of others does.
+    for (at, count) in [(47u64, 3u64), (27, 1), (7, 0)] {
+        for len in [0u8, 200] {
+            let broken = bytes.clone()
+            broken[at] = len
+            assert kern_ranges(broken, TableRange { start: 0, end: bytes.len() }, false, 3).len() == count
+        }
+    }
+    // One more would start at the end.
+    assert kern_ranges(bytes, TableRange { start: 0, end: bytes.len() }, false, 4).len() == 3
+    assert kern_ranges(bytes, TableRange { start: 0, end: bytes.len() }, false, 0).len() == 0
+}
+
+test "the subtables of Apple end where a length is wrong" {
+    let pairs = made_pairs([[1, 2, 50]])
+    let bytes = made_kern(true, [(0, pairs), (0, pairs)])
+    for (last, count) in [(22u8, 2u64), (0, 1), (23, 1), (21, 2)] {
+        bytes[33] = last
+        assert kern_ranges(bytes, TableRange { start: 0, end: bytes.len() }, true, 2).len() == count
+    }
+    // One that is too short for a header is passed over.
+    let bytes: Vec<u8> = [0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 4]
+    for byte in made_kern(true, [(0, pairs)])[8..] { bytes.push(byte) }
+    let kern = kern_of_bytes(bytes).get()?
+    assert kern.subtables.len() == 1 && kern.subtables[0].range.start == 20
+}
+
+test "a table with too many subtables or without a header cannot be used" {
+    for (count, can_be_used) in [(1024u32, true), (1025, false)] {
+        assert (kern_of_bytes(table_words([0, count])) is .Some(_)) == can_be_used
+        assert (kern_of_bytes(table_words([1, 0, 0, count])) is .Some(_)) == can_be_used
+    }
+    let shorts: Vec<Vec<u8>> = [[], [0], [0, 0, 0], [0, 1, 0, 0, 0, 0, 0]]
+    for bytes in shorts { assert kern_of_bytes(bytes) is .None }
+}
+
+test "subtables that are not used still say what the table has" {
+    let pairs = made_pairs([[1, 2, 50]])
+    // Coverages, how many subtables are used, whether there is a machine and
+    // whether glyphs are moved up or down.
+    let apple: Vec<(u32, u64, bool, bool)> = [
+        (0, 1, false, false), (0x8000, 0, false, false), (0x2000, 0, false, false),
+        (0x4000, 1, false, true), (0xc001, 0, true, true), (7, 0, false, false),
+    ]
+    for (coverage, count, has_machine, has_cross) in apple {
+        let kern = kern_of_bytes(made_kern(true, [(coverage, pairs)])).get()?
+        assert kern.subtables.len() == count
+        assert kern.has_machine == has_machine && kern.has_cross == has_cross
+    }
+    let others: Vec<(u32, u64, bool, bool)> = [
+        (1, 1, false, false), (0, 0, false, false), (3, 1, false, false), (5, 1, false, true),
+        (0x104, 0, true, true),
+    ]
+    for (coverage, count, has_machine, has_cross) in others {
+        let kern = kern_of_bytes(made_kern(false, [(coverage, pairs)])).get()?
+        assert kern.subtables.len() == count
+        assert kern.has_machine == has_machine && kern.has_cross == has_cross
+    }
+}
+
+test "subtables past the allowance are left out" {
+    let pairs = made_pairs([[1, 2, 50]])
+    let bytes = made_kern(true, [(0, pairs), (0x8000, pairs), (9, pairs), (0, pairs), (0x4001, pairs)])
+    let whole = TableRange { start: 0, end: bytes.len() }
+    // Pairs cost 824 and two sets of 80, and what cannot be read 312.
+    for (allowance, count, rest) in [(3264u64, 2u64, 0u64), (3263, 1, 983), (983, 0, 983)] {
+        let left = allowance
+        let kern = plain_kerning(bytes, whole, mut left).get()?
+        assert kern.subtables.len() == count && left == rest
+        assert kern.has_machine && kern.has_cross
+    }
+}
+
+test "a list of pairs that is cut off has none" {
+    let pairs = made_pairs([[1, 2, 50], [1, 3, 60]])
+    pairs.truncate(pairs.len() - 1)
+    let bytes = made_kern(true, [(0, pairs)])
+    let kern = kern_of_bytes(bytes).get()?
+    assert value_in_subtable(bytes, kern.subtables[0], 1, 2) == .None
+    assert numbers_of_set(kern.subtables[0].first, 100).len() == 0
+}
+
+test "pairs are found among many" {
+    let pairs: Vec<[i32; 3]> = []
+    for left in 1..20 {
+        for right in 1..left + 1 { pairs.push([left.to_i32(), right.to_i32(), (left * right).to_i32()]) }
+    }
+    let bytes = made_kern(true, [(0, made_pairs(pairs))])
+    let kern = kern_of_bytes(bytes).get()?
+    for left in numbers_below(21) {
+        for right in numbers_below(21) {
+            let is_there = left > 0 && left < 20 && right > 0 && right <= left
+            let value: Option<i32> = if is_there { .Some((left * right).to_i32()) } else { .None }
+            assert value_in_subtable(bytes, kern.subtables[0], left, right) == value
+        }
+    }
+    assert value_in_subtable(bytes, kern.subtables[0], 0x1_0001, 1) == .None
+}
+
+test "each glyph of a pair gets half of the value" {
+    let pairs = made_pairs([[1, 2, -41], [2, 3, 7]])
+    let b = kerned_text([(0, pairs)], [1, 2, 3, 1])?
+    assert places_of_glyphs(b) == [[979, 0, 0], [983, -20, 0], [1004, 4, 0], [1000, 0, 0]]
+    assert !b.has_attachments
+    // All subtables count.
+    let b = kerned_text([(0, pairs), (0, pairs)], [2, 3])?
+    assert places_of_glyphs(b) == [[1006, 0, 0], [1008, 8, 0]]
+}
+
+test "marks and what shows nothing are passed over between a pair" {
+    let font = font_of_tables([("kern", made_kern(true, [(0, made_pairs([[1, 2, 40], [2, 2, 40]]))]))])?
+    for (glyph_flags, char_flags, is_passed) in [
+        (GLYPH_MARK, 0u8, true), (GLYPH_BASE, CHAR_IGNORABLE, true), (GLYPH_BASE, 0, false),
+        (GLYPH_LIGATURE, 0, false), (GLYPH_SUBSTITUTED, CHAR_IGNORABLE, false),
+    ] {
+        let b = placed_text([1, 9, 2])
+        b.info[1].glyph_flags = glyph_flags
+        b.info[1].char_flags = char_flags
+        apply_plain_kerning(mut b, font, 1, false)
+        assert (b.positions[0].advance == 1020) == is_passed
+        assert (b.positions[2].x == 20) == is_passed
+        assert b.positions[1].advance == 1000
+    }
+}
+
+test "a glyph is kerned if the feature is on for it" {
+    let font = font_of_tables([("kern", made_kern(true, [(0, made_pairs([[1, 1, 40]]))]))])?
+    // The bits of the glyphs, and which of them are nearer to the one before.
+    let cases: Vec<([u32; 4], [bool; 4])> = [
+        ([2, 2, 2, 2], [false, true, true, true]), ([2, 1, 2, 3], [false, false, false, true]),
+        ([1, 2, 6, 0], [false, false, true, false]), ([1, 1, 1, 1], [false, false, false, false]),
+    ]
+    for (masks, is_moved) in cases {
+        let b = placed_text([1, 1, 1, 1])
+        for i in 0..4 { b.info[i].mask = masks[i] }
+        apply_plain_kerning(mut b, font, 2, false)
+        assert [position.x != 0 for position in b.positions] == is_moved
+    }
+}
+
+test "to pass over many glyphs is work" {
+    let font = font_of_tables([("kern", made_kern(true, [(0, made_pairs([[1, 2, 40]]))]))])?
+    for (passed, work, has_pair) in [(31u64, 0i64, true), (64, 2, true), (95, 2, false), (300, 9, true)] {
+        let glyphs: Vec<u32> = Vec.filled(passed + 1, 9)
+        glyphs[0] = 1
+        if has_pair { glyphs.push(2) }
+        let b = placed_text(glyphs)
+        for i in 1..passed + 1 { b.info[i].glyph_flags = GLYPH_MARK }
+        let before = b.work_left
+        apply_plain_kerning(mut b, font, 1, false)
+        // That the text cannot be parted between the two is work as well, if
+        // they are near each other.
+        let joined: i64 = if has_pair && passed < 254 { passed.to_i64() + 2 } else { 0 }
+        assert before - b.work_left == work + joined
+    }
+}
+
+test "a subtable moves the second glyph of a pair up or down" {
+    let pairs = made_pairs([[1, 2, 40], [2, 3, 50], [3, 4, -0x8000]])
+    let b = kerned_text([(0x4000, pairs)], [1, 2, 3, 4])?
+    assert places_of_glyphs(b) == [[1000, 0, 0], [1000, 0, 40], [1000, 0, 50], [1000, 0, 0]]
+    // Each glyph goes with the one before it, until one returns to the line.
+    assert [position.attached_to for position in b.positions] == [-1i32, -1, -1, 0]
+    assert b.has_attachments
+    // Nothing is attached before a value is found.
+    let b = kerned_text([(0x4000, pairs)], [1, 3, 2])?
+    assert [position.attached_to for position in b.positions] == [-1i32, -1, -1]
+    assert !b.has_attachments
+    // The subtable is not about these glyphs.
+    let b = kerned_text([(0x4000, pairs)], [7, 7])?
+    assert [position.attached_to for position in b.positions] == [0i32, 0]
+}
+
+/// A machine that notes glyph 1, and at glyph 2 moves the noted glyphs by a list
+/// of values. It also does so at glyph 3, which it notes before, and at the end
+/// of the text if it saw glyph 4.
+priv fn kerning_machine(values: [i32]) -> Vec<u8> {
+    let list: Vec<u32> = [value.to_u32() for value in values]
+    let at: u32 = 10 + 8 + 16 + 4 * 5
+    made_machine(
+        true,
+        8,
+        [4, 5, 6, 7],
+        [0, 0, 0, 0, 1, 2, 3, 4, 2, 0, 0, 0, 1, 2, 3, 4],
+        [[0, 0], [0, ENTRY_NOTES], [0, at], [0, ENTRY_NOTES | at], [1, 0]],
+        [list],
+    )
+}
+
+test "a machine moves the glyphs that it noted" {
+    // The last one is moved first. An odd number ends the list.
+    let b = kerned_text([(1, kerning_machine([10, 21, 30]))], [1, 1, 1, 2])?
+    assert places_of_glyphs(b) == [[1000, 0, 0], [1020, 20, 0], [1010, 10, 0], [1000, 0, 0]]
+    // The first glyph is still noted then.
+    let b = kerned_text([(1, kerning_machine([10, 21, 30]))], [1, 1, 1, 2, 2])?
+    assert places_of_glyphs(b)[0] == [1010, 10, 0]
+    // The current glyph can be noted and moved at once.
+    let b = kerned_text([(1, kerning_machine([-11]))], [1, 3])?
+    assert places_of_glyphs(b) == [[1000, 0, 0], [988, -12, 0]]
+    // Behind the end of the table there is no value, and none is odd.
+    let b = kerned_text([(1, kerning_machine([10, 20]))], [1, 1, 1, 2, 2])?
+    assert places_of_glyphs(b) == [[1000, 0, 0], [1020, 20, 0], [1010, 10, 0], [1000, 0, 0], [1000, 0, 0]]
+}
+
+test "a machine moves glyphs at the end of the text" {
+    let machine = kerning_machine([10, 21])
+    assert places_of_glyphs(kerned_text([(1, machine)], [1, 4])?) == [[1010, 10, 0], [1000, 0, 0]]
+    assert places_of_glyphs(kerned_text([(1, machine)], [1, 9])?) == [[1000, 0, 0], [1000, 0, 0]]
+    // If the end is noted itself, it takes a value of the list.
+    let noting = kerning_machine([10, 21])
+    noting[44] = 0x80
+    assert places_of_glyphs(kerned_text([(1, noting)], [1, 4])?) == [[1020, 20, 0], [1000, 0, 0]]
+}
+
+test "a machine forgets all glyphs when it notes too many" {
+    for (count, moved) in [(8u64, 2u64), (9, 0), (10, 1), (11, 2)] {
+        let glyphs: Vec<u32> = Vec.filled(count, 1)
+        glyphs.push(2)
+        let b = kerned_text([(1, kerning_machine([10, 21]))], glyphs)?
+        assert [position for position in b.positions if position.x != 0].len() == moved
+    }
+}
+
+test "a machine without a list forgets the glyphs" {
+    // The place of the list is behind the table.
+    let machine = kerning_machine([])
+    let b = kerned_text([(1, machine)], [1, 2])?
+    assert places_of_glyphs(b) == [[1000, 0, 0], [1000, 0, 0]] && b.ok
+}
+
+test "a machine moves glyphs up and down" {
+    let b = kerned_text([(0x4001, kerning_machine([10, 21]))], [1, 1, 2])?
+    assert places_of_glyphs(b) == [[1000, 0, 20], [1000, 0, 10], [1000, 0, 0]]
+    assert b.has_attachments
+    // A glyph that returned to the line stays there.
+    let b = kerned_text(
+        [(0x4001, kerning_machine([-0x8000, 21])), (0x4001, kerning_machine([50, 61]))], [1, 1, 2],
+    )?
+    assert places_of_glyphs(b) == [[1000, 0, 80], [1000, 0, 0], [1000, 0, 0]]
+    assert [position.attached_to for position in b.positions] == [-1i32, 0, -1]
+}
+
+test "after the glyphs are placed only pairs are kerned" {
+    let pairs = made_pairs([[1, 2, 40]])
+    let machine = kerning_machine([10, 21])
+    let subtables: [(u32, [u8]); 4] = [(1, machine), (0x4000, pairs), (0x4001, machine), (0, pairs)]
+    let font = font_of_tables([("kern", made_kern(true, subtables))])?
+    let b = placed_text([1, 2])
+    apply_plain_kerning(mut b, font, 1, true)
+    assert places_of_glyphs(b) == [[1020, 0, 0], [1020, 20, 0]]
+    assert !b.has_attachments && b.positions[1].attached_to == 0
+}
+
+test "a machine that goes on needs no work" {
+    // Only that the text cannot be parted before glyph 2 is work.
+    let font = font_of_tables([("kern", made_kern(true, [(1, kerning_machine([10, 21]))]))])?
+    let b = placed_text([0, 0, 1, 2])
+    b.work_left = 2
+    apply_plain_kerning(mut b, font, 1, false)
+    assert b.ok && b.work_left == 0
+    assert b.positions[2].advance != 1000
+}
+
+test "kerning stops when there was too much work" {
+    let pairs = made_pairs([[1, 2, 40]])
+    let font = font_of_tables([("kern", made_kern(true, [(0, pairs), (0, pairs)]))])?
+    let b = placed_text([1, 2])
+    b.work_left = 1
+    apply_plain_kerning(mut b, font, 1, false)
+    assert !b.ok && b.positions[0].advance == 1020
+}
