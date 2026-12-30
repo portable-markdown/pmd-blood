@@ -1,0 +1,95 @@
+/// Draws a laid-out page as SVG, for looking at. The SVG is a view of the
+/// layout, not part of the format.
+namespace pmd.layout
+
+/// Formats units as points with three decimal places.
+priv fn svg_points(units: i64) -> str {
+    let text = if units < 0 { "-" } else { "" }
+    let size = units.unsigned_abs()
+    text.push_u64(size / 1000)
+    text.push_byte('.')
+    text.push_u64_pad_start(size % 1000, 3, std.text.Char('0'))
+    text
+}
+
+/// Formats a number with the fewest digits that tell it from any other, and
+/// with all its zeros: a very small or very large one has no exponent.
+priv fn plain_number(value: f64) -> str {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, value)
+    let mark = text.find("e") ?? text.len()
+    if mark == text.len() { return text }
+    // Such a number has one digit before its point.
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let digits = text[sign.len()..mark].clone().replace(".", "")
+    let below = text.byte(mark + 1) == '-'
+    let power = std.num.parse_u64(text[if below { mark + 2 } else { mark + 1 }..]) ?? 0
+    if below { return "${sign}0.${"0".repeat(power - 1)}$digits" }
+    "$sign$digits${"0".repeat(power + 1 - digits.len())}"
+}
+
+/// Draws page `index` (from zero) as a standalone SVG document, for looking
+/// at. Glyphs are drawn as outlines, so the file needs no fonts. The SVG is a
+/// view of the layout, not part of the format.
+@overflow(wrap)
+pub fn Layout.page_svg(layout: Layout, index: u64) -> str {
+    let width = svg_points(layout.page.width)
+    let height = svg_points(layout.page.height)
+
+    // Each glyph outline is defined once, in font units, and reused.
+    let outlines: std.BTreeMap<(u64, u32), str> = std.BTreeMap.new()
+    for item in layout.pages[index] {
+        let .Text(run) = item else { continue }
+        for glyph in run.glyphs {
+            if outlines.contains((run.face, glyph.id)) { continue }
+            let outline = layout.fonts.faces[run.face].font.outline(glyph.id)
+            outlines.insert((run.face, glyph.id), outline)
+        }
+    }
+
+    let out = std.text.Builder.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $width $height\"")
+    out.push_str(" width=\"${width}pt\" height=\"${height}pt\">\n")
+    out.push_str("<rect width=\"$width\" height=\"$height\" fill=\"#fff\"/>\n<defs>\n")
+    for ((face, id), path) in outlines.entries_cloned() {
+        out.push_str("<path id=\"f${face}g$id\" d=\"$path\"/>\n")
+    }
+    out.push_str("</defs>\n")
+    for item in layout.pages[index] {
+        match item {
+            .Rect { x, y, width: across, height: down, color } => {
+                out.push_str("<rect ${svg_place(x, y, across, down)}")
+                out.push_str(" fill=\"#${hex_color(color)}\"/>\n")
+            }
+            .Text(run) => {
+                let em = layout.fonts.faces[run.face].units_per_em
+                let scale = plain_number(run.size.to_f64() / 1000.0 / em.to_f64())
+                out.push_str("<g fill=\"#${hex_color(run.color)}\">")
+                for glyph in run.glyphs {
+                    let (right, down) = (run.x + glyph.x, run.baseline - glyph.y)
+                    let place = "${svg_points(right)} ${svg_points(down)}"
+                    out.push_str("<use href=\"#f${run.face}g${glyph.id}\"")
+                    out.push_str(" transform=\"translate($place) scale($scale -$scale)\"/>")
+                }
+                out.push_str("</g>\n")
+            }
+            .Image { x, y, width: across, height: down, image } => {
+                let shown = layout.images[image]
+                out.push_str("<image ${svg_place(x, y, across, down)}")
+                out.push_str(" preserveAspectRatio=\"none\"")
+                out.push_str(" href=\"data:${shown.media_type};base64,")
+                out.push_str(std.enc.base64_str(shown.bytes, .Standard))
+                out.push_str("\"/>\n")
+            }
+            _ => {}
+        }
+    }
+    out.push_str("</svg>\n")
+    out.finish()
+}
+
+/// The attributes that say where a rectangle is and how large.
+priv fn svg_place(x: i64, y: i64, width: i64, height: i64) -> str {
+    let corner = "x=\"${svg_points(x)}\" y=\"${svg_points(y)}\""
+    "$corner width=\"${svg_points(width)}\" height=\"${svg_points(height)}\""
+}

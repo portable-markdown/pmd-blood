@@ -1,0 +1,76 @@
+namespace pmd.layout
+
+test "points have three decimal places" {
+    let cases: Vec<(i64, str)> = [
+        (0, "0.000"), (7, "0.007"), (70_866, "70.866"), (1050, "1.050"), (-500, "-0.500"),
+    ]
+    for (units, want) in cases { assert svg_points(units) == want }
+}
+
+test "a number has all its zeros and no exponent" {
+    let cases: Vec<(f64, str)> = [
+        (1.0, "1"),
+        (0.011, "0.011"),
+        (0.00001, "0.00001"),
+        (-1.5e-7, "-0.00000015"),
+        (1.0 / 2048.0 / 1000.0, "0.00000048828125"),
+        (1e16, "10000000000000000"),
+        (-1.2345678901234568e29, "-123456789012345680000000000000"),
+        (9007199254740993.0, "9007199254740992"),
+    ]
+    for (value, want) in cases { assert plain_number(value) == want }
+    assert plain_number(5e-324) == "0.${"0".repeat(323)}5"
+}
+
+test "a page holds its rectangles and images" {
+    let color = pmd.Rgb { r: 18, g: 171, b: 0 }
+    let image: fn(str) -> Image = { text =>
+        let bytes = std.bytes.of_str(text)
+        Image { id: "i", media_type: "image/png", bytes, width: 0, height: 0 }
+    }
+    let items: Vec<Item> = [
+        .Anchor { x: 0, y: 0, id: "top" },
+        .Rect { x: 1000, y: -2500, width: 3000, height: 1, color },
+        .Image { x: 0, y: 5000, width: 750, height: 1500, image: 2 },
+        .Image { x: 0, y: 5000, width: 750, height: 1500, image: 0 },
+    ]
+    let layout = Layout {
+        page: pmd.style.Page { width: 200_000, height: 100_500, ..pmd.style.Page.default() }
+        pages: [[], items]
+        labels: ["1", "2"]
+        warnings: []
+        // Three bytes are four letters, and fewer bytes are filled up.
+        images: [image("M"), image("Ma"), image("Man")]
+        fonts: Fonts { faces: [] }
+    }
+    let place = "x=\"0.000\" y=\"5.000\" width=\"0.750\" height=\"1.500\" preserveAspectRatio=\"none\""
+    let lines: Vec<str> = [
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200.000 100.500\" width=\"200.000pt\" height=\"100.500pt\">",
+        "<rect width=\"200.000\" height=\"100.500\" fill=\"#fff\"/>",
+        "<defs>",
+        "</defs>",
+        "<rect x=\"1.000\" y=\"-2.500\" width=\"3.000\" height=\"0.001\" fill=\"#12ab00\"/>",
+        "<image $place href=\"data:image/png;base64,TWFu\"/>",
+        "<image $place href=\"data:image/png;base64,TQ==\"/>",
+        "</svg>\n",
+    ]
+    assert layout.page_svg(1) == std.text.join(lines, "\n")
+}
+
+test "a glyph has one outline that is used where the glyph is" {
+    provide { std.sys.SystemFs } {
+        let doc = pmd.parse(pmd.testing.read_text("spec/samples/invoice.pmd")?)?
+        let laid_out = layout(doc)?
+        let glyphs: Set<(u64, u32)> = Set.new()
+        let used: u64 = 0
+        for item in laid_out.pages[0] {
+            let .Text(run) = item else { continue }
+            used += run.glyphs.len()
+            for glyph in run.glyphs { glyphs.insert((run.face, glyph.id)) }
+        }
+        assert used > glyphs.len()
+        let svg = laid_out.page_svg(0)
+        assert svg.count("<path id=\"f") == glyphs.len()
+        assert svg.count("<use href=\"#f") == used
+    }
+}
