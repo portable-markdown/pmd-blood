@@ -2,14 +2,14 @@ namespace pmd
 
 priv const NOT_BASE64: u8 = 0xff
 
-/// The 6-bit value of a byte, or `NOT_BASE64`.
-priv fn base64_value(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { return b - 'A' }
-    if b >= 'a' && b <= 'z' { return b - 'a' + 26 }
-    if b >= '0' && b <= '9' { return b - '0' + 52 }
-    if b == '+' { return 62 }
-    if b == '/' { return 63 }
-    NOT_BASE64
+/// The 6-bit value of each byte, or `NOT_BASE64`.
+priv const BASE64_VALUES: [u8; 256] = base64_values()
+
+priv fn base64_values() -> [u8; 256] {
+    let symbols = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let values: [u8; 256] = [NOT_BASE64; 256]
+    for i in 0..64 { values[symbols[i]] = i.to_u8() }
+    values
 }
 
 /// Decodes padded standard base64, ignoring line breaks.
@@ -22,22 +22,25 @@ priv fn decode_base64(s: str) -> Result<Vec<u8>, u64> {
     let quad: u32 = 0
     let symbols: u64 = 0
     let pads: u64 = 0
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        let value = base64_value(b)
+    let i: u64 = 0
+    while i < bytes.len() {
+        // Most symbols come four by four, with no line break between them.
+        if symbols == 0 && pads == 0 { i = decode_quads(mut out, bytes, i) }
+        if i >= bytes.len() { break }
+        let at = i
+        let value = BASE64_VALUES[bytes[at]]
+        i += 1
         if value == NOT_BASE64 {
-            if b == '\n' { continue }
-            if b != '=' { return .Err(i) }
+            if bytes[at] == '\n' { continue }
+            if bytes[at] != '=' { return .Err(at) }
             pads += 1
             continue
         }
-        if pads > 0 { return .Err(i) }
+        if pads > 0 { return .Err(at) }
         quad = quad << 6 | value.to_u32()
         symbols += 1
         if symbols == 4 {
-            out.push((quad >> 16).to_u8())
-            out.push((quad >> 8).to_u8())
-            out.push(quad.to_u8())
+            out.push_u24_be(quad)
             quad = 0
             symbols = 0
         }
@@ -53,4 +56,21 @@ priv fn decode_base64(s: str) -> Result<Vec<u8>, u64> {
         return .Ok(out)
     }
     .Err(bytes.len())
+}
+
+/// Decodes from `from` on as long as there are four symbols in a row. Gives where
+/// they end.
+priv fn decode_quads(mut out: Vec<u8>, bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 4 <= bytes.len() {
+        let a = BASE64_VALUES[bytes[i]]
+        let b = BASE64_VALUES[bytes[i + 1]]
+        let c = BASE64_VALUES[bytes[i + 2]]
+        let d = BASE64_VALUES[bytes[i + 3]]
+        // The upper bits are only there in `NOT_BASE64`.
+        if (a | b | c | d) > 63 { break }
+        out.push_u24_be(a.to_u32() << 18 | b.to_u32() << 12 | c.to_u32() << 6 | d.to_u32())
+        i += 4
+    }
+    i
 }

@@ -15,3 +15,25 @@ test "base64 rejects malformed input" {
     // Data after the padding.
     assert decode_base64("aG=sbG8=") == .Err(3)
 }
+
+test "a line can end after any symbol" {
+    let bytes: Vec<u8> = [(i * 37 & 0xff).to_u8() for i in 0..50]
+    let text = std.enc.base64_str(bytes, .Standard)
+    for width in 1..=9 {
+        let lines = ""
+        for i in 0..text.len() {
+            if i > 0 && i % width == 0 { lines.push("\n") }
+            lines.push(text[i..i + 1])
+        }
+        assert decode_base64(lines) == .Ok(bytes.clone())
+    }
+}
+
+test "an error has the place of the byte that is wrong" {
+    let cases: Vec<(str, u64)> = [
+        ("aGVs!G8h", 4), ("aGVsbG8!", 7), ("aGVs\nbG!h", 7), ("aGV\nsb!8h", 6), ("aGVsé", 4),
+        // What comes after the padding is wrong, and not the padding.
+        ("aGVsbG8=a", 8), ("aG==\naGVs", 5),
+    ]
+    for (text, at) in cases { assert decode_base64(text) == .Err(at) }
+}
