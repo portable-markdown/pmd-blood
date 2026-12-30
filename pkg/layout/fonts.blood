@@ -1,0 +1,111 @@
+namespace pmd.layout
+
+/// One embedded font face, with the metrics layout needs in font units.
+priv struct Face {
+    /// The id of the asset the face is read from.
+    asset: str
+    family: str
+    weight: u16
+    italic: bool
+    font: pmd.shape.Font
+    units_per_em: i64
+    /// Height above the baseline, from `hhea`.
+    ascent: i64
+    /// Depth below the baseline, from `hhea`, as a positive number.
+    descent: i64
+    /// Top of the underline above the baseline (usually negative), and its thickness.
+    underline: pmd.shape.Rule
+    /// Top of the line through text above the baseline, and its thickness.
+    strike: pmd.shape.Rule
+}
+
+/// The faces a document embeds, in the order its style declares them.
+pub struct Fonts { priv faces: Vec<Face> }
+
+/// Reads the face that the font asset `id` holds. `line` is where the
+/// document names the asset.
+priv fn read_face(doc: pmd.Document, id: str, line: u64) -> Face fails { pmd.Error } {
+    let .Some(asset) = doc.asset(id) else {
+        fail pmd.Error.new(line, "unknown-asset", "no asset has the id `$id`")
+    }
+    let media_type: view str = asset.media_type
+    if media_type != "font/ttf" && media_type != "font/otf" {
+        fail bad_font(line, id, "is `$media_type`, not `font/ttf` or `font/otf`")
+    }
+    let .Some(font) = pmd.shape.Font.read(asset.bytes()?) else {
+        fail bad_font(line, id, "is not a font this version can read")
+    }
+    if font.is_variable() { fail bad_font(line, id, "is a variable font; embed one fixed style") }
+    let .Some(extent) = font.line_extent() else { fail bad_font(line, id, "has no `hhea` table") }
+    Face {
+        asset: id.clone()
+        family: ""
+        weight: 400
+        italic: false
+        units_per_em: font.units_per_em()
+        ascent: extent.ascender
+        descent: -extent.descender
+        underline: font.underline() ?? pmd.shape.Rule {}
+        strike: font.strike_through() ?? pmd.shape.Rule {}
+        font
+    }
+}
+
+priv fn bad_font(line: u64, id: str, why: str) -> pmd.Error {
+    pmd.Error.new(line, "bad-font", "asset `$id` $why")
+}
+
+/// The fonts that a stylesheet declares.
+priv fn load_fonts(doc: pmd.Document, sheet: pmd.style.Stylesheet) -> Fonts fails { pmd.Error } {
+    let faces: Vec<Face> = []
+    for decl in sheet.fonts {
+        let face = read_face(doc, decl.asset, decl.line)?
+        faces.push(Face { family: decl.family.clone(), weight: decl.weight, italic: decl.italic, ..face })
+    }
+    Fonts { faces }
+}
+
+/// The faces of a layout section, which names each by its asset. `line` is
+/// the line of the first of them.
+priv fn asset_fonts(doc: pmd.Document, assets: [str], line: u64) -> Fonts fails { pmd.Error } {
+    let faces: Vec<Face> = []
+    for index in 0..assets.len() {
+        faces.push(read_face(doc, assets[index], line + index)?)
+    }
+    Fonts { faces }
+}
+
+/// The faces that match a style exactly, one per listed family, in order of
+/// preference.
+priv fn face_candidates(fonts: Fonts, style: pmd.style.Style) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for family in style.font_family {
+        let index = fonts.faces.find_index { face =>
+            face.family == family && face.weight == style.font_weight && face.italic == style.italic
+        }
+        if index is .Some(face) { found.push(face) }
+    }
+    found
+}
+
+/// The first candidate face with a glyph for `ch`.
+priv fn face_for_char(fonts: Fonts, candidates: [u64], style: pmd.style.Style, ch: u32) -> u64 fails { Problem } {
+    if candidates.is_empty() { fail no_face(style) }
+    for face in candidates {
+        if fonts.faces[face].font.glyph(ch).is_some() { return face }
+    }
+    let shown = std.text.from_scalar(ch)
+    let code = std.text.fmt_hex_u64_upper(ch.to_u64(), 4)
+    fail Problem { code: "missing-glyph", message: "no embedded font has a glyph for `$shown` (U+$code)" }
+}
+
+/// The document has no face at all for a style.
+priv fn no_face(style: pmd.style.Style) -> Problem {
+    let slant = if style.italic { " italic" } else { "" }
+    let families = if style.font_family.is_empty() {
+        "no `font-family` is set"
+    } else {
+        "`font-family` is ${std.text.join(style.font_family, ", ")}"
+    }
+    Problem { code: "no-font", message: "no embedded face at weight ${style.font_weight}$slant: $families" }
+}

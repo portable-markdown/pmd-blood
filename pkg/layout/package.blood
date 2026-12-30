@@ -4,9 +4,8 @@ Package {
     deps: [
         Dep { name: "pmd" }
         Dep { name: "pmd.flate" }
+        Dep { name: "pmd.shape" }
         Dep { name: "pmd.style" }
     ]
-    test_deps: []
     caps: []
-    test_caps: []
 }
