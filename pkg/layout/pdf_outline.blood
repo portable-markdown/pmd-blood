@@ -1,0 +1,79 @@
+/// The headings of a document as the outline of a PDF file.
+namespace pmd.layout
+
+/// Where a heading is: its number among the headings of the body, and its
+/// place as PDF writes one.
+priv struct HeadingPlace { heading: u64, place: str }
+
+priv struct OutlineEntry { level: u8, title: str, place: str }
+
+/// Writes the outline of the document: its headings, each under the nearest
+/// heading before it that has a lower level. `places` gives the place of a
+/// heading by its number. Returns the number of the outline's root, or
+/// `None` if no heading has both a place and words.
+priv fn write_outline(
+    mut objects: PdfObjects,
+    headings: [pmd.Heading],
+    places: [HeadingPlace],
+) -> Option<u64> {
+    let entries: Vec<OutlineEntry> = []
+    for place in places {
+        if place.heading >= headings.len() { continue }
+        let heading = headings[place.heading]
+        // What stands for an image or a field has no words.
+        let title = pmd.text_of(heading.content).replace("\u{fffc}", "")
+        title = without_space(title).to_owned()
+        if title.is_empty() { continue }
+        entries.push(OutlineEntry { level: heading.level, title, place: place.place.clone() })
+    }
+    if entries.is_empty() { return .None }
+    // The numbers of the entries, and of the root, which comes last here.
+    let top = entries.len()
+    let root = pdf_reserve(mut objects)
+    let ids: Vec<u64> = Vec.with_capacity(top + 1)
+    for _ in 0..top { ids.push(pdf_reserve(mut objects)) }
+    ids.push(root)
+    // The entries under each entry and under the root, what each entry is
+    // under, and its place there.
+    let under: Vec<Vec<u64>> = Vec.filled(top + 1, [])
+    let parents: Vec<u64> = Vec.with_capacity(top)
+    let beside: Vec<u64> = Vec.with_capacity(top)
+    let open: Vec<u64> = []
+    for index in 0..top {
+        while !open.is_empty() && entries[open[open.len() - 1]].level >= entries[index].level {
+            open.truncate(open.len() - 1)
+        }
+        let parent = if open.is_empty() { top } else { open[open.len() - 1] }
+        beside.push(under[parent].len())
+        under[parent].push(index)
+        parents.push(parent)
+        open.push(index)
+    }
+    // How many entries are below each one, at any depth.
+    let below: Vec<u64> = Vec.filled(top + 1, 0)
+    for back in 0..top {
+        let index = top - 1 - back
+        below[parents[index]] += 1 + below[index]
+    }
+    for index in 0..top {
+        let entry = entries[index]
+        let parent = parents[index]
+        let title = text_string(entry.title)
+        let body = "<< /Title $title /Parent ${ids[parent]} 0 R /Dest ${entry.place}"
+        let at = beside[index]
+        if at > 0 { body.push(" /Prev ${ids[under[parent][at - 1]]} 0 R") }
+        if at + 1 < under[parent].len() { body.push(" /Next ${ids[under[parent][at + 1]]} 0 R") }
+        body.push(outline_ends(ids, under[index], below[index]))
+        body.push(" >>")
+        pdf_set(mut objects, ids[index], body)
+    }
+    let ends = outline_ends(ids, under[top], below[top])
+    pdf_set(mut objects, root, "<< /Type /Outlines$ends >>")
+    .Some(root)
+}
+
+/// The first and the last of the entries under one, and how many are below it.
+priv fn outline_ends(ids: [u64], under: [u64], below: u64) -> str {
+    if under.is_empty() { return "" }
+    " /First ${ids[under[0]]} 0 R /Last ${ids[under[under.len() - 1]]} 0 R /Count $below"
+}

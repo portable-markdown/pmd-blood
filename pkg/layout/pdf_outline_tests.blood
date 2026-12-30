@@ -1,0 +1,35 @@
+namespace pmd.layout
+
+test "the outline puts each heading under the one it belongs to" {
+    let body = "# One\n\n## Two\n\n#### Three\n\n## Four *again*\n\n# ![x](asset:x)\n\n# Five (5)"
+    let doc = pmd.parse("%PMD-0.1\n%PMD:meta\ntitle: T\n%PMD:body\n$body\n%PMD:end\n")?
+    let headings = doc.heading_list()
+    // The heading that is only an image has no words, and the last
+    // heading of the body has no place.
+    let places: Vec<HeadingPlace> = [HeadingPlace { heading: n, place: "[$n]" } for n in 0..5]
+    let objects = PdfObjects {}
+    assert write_outline(mut objects, headings[..5], places) == .Some(1)
+    let bodies: Vec<str> = [body.to_str()? for body in objects.bodies]
+    assert bodies == [
+        "<< /Type /Outlines /First 2 0 R /Last 2 0 R /Count 4 >>",
+        "<< /Title (One) /Parent 1 0 R /Dest [0] /First 3 0 R /Last 5 0 R /Count 3 >>",
+        "<< /Title (Two) /Parent 2 0 R /Dest [1] /Next 5 0 R /First 4 0 R /Last 4 0 R /Count 1 >>",
+        "<< /Title (Three) /Parent 3 0 R /Dest [2] >>",
+        "<< /Title (Four again) /Parent 2 0 R /Dest [3] /Prev 3 0 R >>",
+    ]
+    // With the last heading in its place there are two at the top.
+    let places: Vec<HeadingPlace> = [
+        HeadingPlace { heading: 0, place: "[0]" }
+        HeadingPlace { heading: 5, place: "[5]" }
+    ]
+    let objects = PdfObjects {}
+    write_outline(mut objects, headings, places)
+    assert objects.bodies[2].to_str()?
+        == "<< /Title (Five \\(5\\)) /Parent 1 0 R /Dest [5] /Prev 2 0 R >>"
+    assert write_outline(mut objects, headings, []) == .None
+    let places: Vec<HeadingPlace> = [
+        HeadingPlace { heading: 4, place: "" }
+        HeadingPlace { heading: 9, place: "" }
+    ]
+    assert write_outline(mut objects, headings, places) == .None
+}
