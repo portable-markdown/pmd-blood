@@ -34,6 +34,7 @@ test "a matrix that shows nothing is left out" {
     assert matrix_of("1E5 0 0 1E5 0 0").is_none()
     assert matrix_of("1E-10 0 0 1E-10 0 0").is_none()
     assert matrix_of("1 0 0 1E-10 0 0").is_none()
+    assert matrix_of("32768 0 0 32768 0 0").is_none()
     // A number is missing.
     assert matrix_of("0.001 0 0 0.001 0").is_none()
 }
@@ -51,4 +52,7 @@ test "two matrices make one" {
     let turned = matrix_of("0 1 -1 0 0 0").get()?
     let moved = matrix_of("1 0 0 1 30 -4").get()?
     assert combined_matrix(turned, moved).numbers == [0, FIXED_ONE, -FIXED_ONE, 0, 4, 30]
+    // No height is left of these, so the em is as large as it can be.
+    let thin = matrix_of("0.0001 0 0 0.000005 0 0").get()?
+    assert combined_matrix(thin, thin).units_per_em == std.i32.MAX
 }

@@ -246,8 +246,8 @@ test "a program calculates" {
     assert worked_out("-7 abs")? == "7"
     assert worked_out("2 sqrt 100 mul")? == "141"
     // The opposite of the smallest number is almost 32768.
-    assert worked_out("-32768 neg 32000 sub")? == "768"
-    assert worked_out("-32768 abs 32000 sub")? == "768"
+    assert worked_out("-32768 neg 2 div")? == "16384"
+    assert worked_out("-32768 abs 2 div")? == "16384"
 }
 
 test "a program compares numbers" {
@@ -293,10 +293,22 @@ test "what makes no sense ends the outline" {
     ] {
         assert drawn("$start $wrong")? == "M0,0 L5,0"
     }
-    // An operator that is not known does nothing.
-    assert drawn("$start 1 #09 1 #0c #80 1 hlineto")? == "M0,0 L5,0 L5,5 L6,5 Z"
+    // An operator that is not known does nothing, and one of Type 1 leaves the
+    // numbers to the next one.
+    assert drawn("$start 1 #09 2 #0c #80 3 hlineto")? == "M0,0 L5,0 L5,5 L8,5 Z"
+    let path = drawn("$start 3 hsbw hlineto 4 dotsection vlineto")?
+    assert path == "M0,0 L5,0 L5,5 L8,5 L8,9 Z"
     // Half of an operator ends the program.
     assert drawn("$start 1 2 3 4 #0c")? == "M0,0 L5,0 L5,5 Z"
+}
+
+test "no more than 513 numbers can wait" {
+    let many = std.text.Builder.new()
+    for _ in 0..512 { many.push_str("1 ") }
+    let numbers = many.finish()
+    let start = "5 hlineto 5 vlineto"
+    assert drawn("$start $numbers 1 vmoveto endchar")? == "M0,0 L5,0 L5,5 Z"
+    assert drawn("$start $numbers 1 1 vmoveto endchar")? == "M0,0 L5,0"
 }
 
 test "an operator without enough numbers finds those from before" {

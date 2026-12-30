@@ -120,7 +120,8 @@ test "what makes no sense breaks an entry" {
     // A number without an end.
     assert entries_in([30, 0x12]) == [.Broken]
     // An operator that is not known takes its numbers along.
-    assert entries_of("300 unknown CharStrings") == [.Programs(300)]
+    let private = TableRange { start: 400, end: 420 }
+    assert entries_of("300 unknown 20 400 Private") == [.Private(private)]
 }
 
 test "an operator without numbers takes those from before" {
@@ -179,10 +180,17 @@ test "with a power of its own a number keeps its digits" {
     assert scaled_bits("0.00012345678")? == (809_086_353, -8)
     assert scaled_bits("5")? == (5 * FIXED_ONE, 0)
     assert scaled_bits("5E3")? == (5000 * FIXED_ONE, 0)
+    assert scaled_bits("1E4")? == (10000 * FIXED_ONE, 0)
     assert scaled_bits("5E4")? == (5000 * FIXED_ONE, 1)
     assert scaled_bits("40000")? == (4000 * FIXED_ONE, 1)
     assert scaled_bits("1E-99999")? == (0, 0)
     assert scaled_bits("-1E99999")? == (-std.i32.MAX, 0)
+}
+
+test "digits that do not fit are left out" {
+    assert scaled_bits("2.147483645")? == scaled_bits("2.14748364")?
+    assert scaled_bits("21474836451")? == scaled_bits("21474836400")?
+    assert scaled_bits("0.1234567899")? == scaled_bits("0.123456789")?
 }
 
 /// The same for a whole number, which has no half bytes.
@@ -196,9 +204,12 @@ test "a large whole number gets a power of ten too" {
     assert scaled_whole("-32768") == .Some((std.i32.MIN, 0))
     assert scaled_whole("32767") == .Some((32767 * FIXED_ONE, 0))
     assert scaled_whole("40000") == .Some((4000 * FIXED_ONE, 1))
+    assert scaled_whole("100000") == .Some((1000 * FIXED_ONE, 2))
     assert scaled_whole("2000000000") == .Some((2000 * FIXED_ONE, 6))
     // This one gets no power, and loses its highest bit.
     assert scaled_whole("32768") == .Some((std.i32.MIN, 0))
-    // An operator is no number.
+    // An operator is no number, and neither is a byte without a meaning.
     assert scaled_whole("charset") == .None
+    let at: u64 = 0
+    assert read_scaled_number([31, 5], mut at) == .None
 }

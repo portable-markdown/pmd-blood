@@ -96,8 +96,15 @@ test "a matrix can turn and move glyphs" {
     assert drawn_by(slanted, 1000, line)? == "M63,13 L163,13 L203,213 Z"
     let turned = "0 0.001 -0.001 0 0 0 FontMatrix"
     assert drawn_by(turned, 1000, line)? == "M-20,10 L-20,110 L-220,110 Z"
-    // A flat matrix is left out.
-    assert drawn_by("0.001 0 0 0 0 0 FontMatrix", 1000, line)? == "M10,20 L110,20 L110,220 Z"
+    // A matrix that is flat or too large is left out.
+    let flat = "0.001 0 0 0 0 0 FontMatrix"
+    let straight = "M10,20 L110,20 L110,220 Z"
+    assert drawn_by(flat, 1000, line)? == straight
+    assert drawn_by("32768 0 0 32768 0 0 FontMatrix", 1000, line)? == straight
+    // Of two matrices the first one is read twice.
+    let half = "0.0005 0 0 0.0005 0 0 FontMatrix"
+    assert drawn_by("$half $slanted", 1000, line)? == "M5,10 L55,10 L55,110 Z"
+    assert drawn_by("$flat $half", 1000, line)? == straight
 }
 
 /// The outlines of the four glyphs of a font that is made of two others.
@@ -161,6 +168,21 @@ test "a glyph of no font has no outline" {
     assert drawn_of_two([7, 0, 0], "", "")? == [OF_FIRST, OF_FIRST, OF_FIRST, OF_FIRST]
 }
 
+test "which font a glyph is of may be missing" {
+    // A byte for each glyph, up to the end of the table.
+    let cff: Vec<u8> = [9, 0, 1, 2]
+    assert has_font_choice(cff, 1)
+    assert chosen_font(cff, .Some(1), 1) == .Some(2)
+    assert chosen_font(cff, .Some(1), 2) == .None
+    assert !has_font_choice(cff, 4)
+    // Lists that are too short, one without its end, and one without ranges.
+    assert !has_font_choice([3, 0, 1, 0], 0)
+    assert !has_font_choice([4, 0, 0, 0, 0, 0, 0, 0], 0)
+    assert has_font_choice([3, 0, 1, 0, 0], 0)
+    assert chosen_font([3, 0, 1, 0, 0], .Some(0), 0) == .None
+    assert chosen_font([3, 0, 0, 0, 0], .Some(0), 0) == .None
+}
+
 /// What the second one of two fonts draws with these matrices.
 priv fn drawn_of_second(matrix: str, second_matrix: str) -> str fails { std.NotFound } {
     drawn_of_two([0, 1, 1, 1, 1], matrix, second_matrix)?[0].clone()
@@ -172,6 +194,10 @@ test "the matrix of a font goes through that of all fonts" {
     assert drawn_of_second(THOUSANDTH, "")? == OF_SECOND
     assert drawn_of_second("", thousandths)? == "M0,0 L0,400 L400,400 Z"
     assert drawn_of_second(THOUSANDTH, twice)? == "M0,0 L0,400 L400,400 Z"
+    // Of these two no height is left.
+    let thin = "0.0001 0 0 0.000005 0 0 FontMatrix"
+    let strange = "M0.015625,0.015625 L3.140625,3.140625 L6.265625,6.265625 Z"
+    assert drawn_of_second(thin, thin)? == strange
     // Two matrices that both say what a unit is make a very small glyph.
     let small = "M0,0 L0,0.40625 L0.40625,0.40625 Z"
     assert drawn_of_second(THOUSANDTH, thousandths)? == small
@@ -305,6 +331,8 @@ test "a file that starts like another kind of font is not read" {
 }
 
 test "a file without programs is not read" {
+    assert Font.read(bare_programs("10 1000 Private")).is_some()
+    assert Font.read(bare_programs("20 5000 Private")).is_none()
     assert Font.read(made_cff(made_dict("20 1000 Private"), [], [])).is_none()
     assert Font.read(made_cff([], [], [])).is_none()
 }
