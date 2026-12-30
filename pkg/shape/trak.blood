@@ -1,0 +1,99 @@
+/// The table `trak`, which spaces the letters of a text: the smaller they are,
+/// the further they are from each other.
+///
+/// It has tracks, each with a number: negative ones are for tighter text, and
+/// positive ones for looser text. A track has a value for each of some sizes.
+/// Here track 0 is taken, the usual one.
+namespace pmd.shape
+
+/// How many points a letter is high. A text is shaped once for all sizes, and
+/// other shapers take this one if they are not told the size.
+priv const TRACKING_SIZE: f32 = 12.0
+
+/// The parts of the table for lines from left to right.
+@derive(Copy, Eq, Show)
+priv struct TrackList {
+    /// Where the tracks are, sorted by their numbers.
+    tracks: u64
+    track_count: u64
+    /// Where the sizes are, from the smallest one on.
+    sizes: u64
+    size_count: u64
+}
+
+/// How many bytes a track has: its number, that of its name and the place of its
+/// values.
+priv const TRACK_LEN: u64 = 8
+
+/// How much more room each letter gets, in units of the font.
+priv fn tracking_of_table(table: [u8]) -> i32 {
+    let value = usual_tracking(table) ?? 0.0
+    (value.to_f64() + 0.5).floor().to_i32()
+}
+
+/// The value of track 0. If there is none, it is between two other tracks, or
+/// that of the first or the last one.
+priv fn usual_tracking(table: [u8]) -> Option<f32> {
+    let list = track_list(table)?
+    let low: u64 = 0
+    while low + 1 < list.track_count && track_number(table, list, low + 1) <= 0.0 { low += 1 }
+    let high = list.track_count - 1
+    while high > 0 && track_number(table, list, high - 1) >= 0.0 { high -= 1 }
+    let a = value_of_track(table, list, low)
+    if low == high { return .Some(a) }
+    let b = value_of_track(table, list, high)
+    let start = track_number(table, list, low)
+    let end = track_number(table, list, high)
+    if start == end { return .Some(((a.to_f64() + b.to_f64()) / 2.0).to_f32()) }
+    let part = (0.0 - start) / (end - start)
+    .Some(a + part * (b - a))
+}
+
+/// The tracks and the sizes, if there are some and both lists are whole.
+priv fn track_list(table: [u8]) -> Option<TrackList> {
+    if table.len() < 12 { return .None }
+    let start = place_at(table, 0, 6)?
+    if start + TRACK_LEN > table.len() { return .None }
+    let list = TrackList {
+        tracks: start + TRACK_LEN
+        track_count: std.bytes.load_u16_be(table, start).to_u64()
+        sizes: std.bytes.load_u32_be(table, start + 4).to_u64()
+        size_count: std.bytes.load_u16_be(table, start + 2).to_u64()
+    }
+    if list.track_count == 0 || list.tracks + TRACK_LEN * list.track_count > table.len() { return .None }
+    if list.size_count == 0 || list.sizes + 4 * list.size_count > table.len() { return .None }
+    .Some(list)
+}
+
+priv fn track_number(table: [u8], list: TrackList, track: u64) -> f32 {
+    fixed_number(table, list.tracks + TRACK_LEN * track)
+}
+
+/// The number at `at` with 16 bits before the point and 16 after it.
+priv fn fixed_number(table: [u8], at: u64) -> f32 { std.bytes.load_i32_be(table, at).to_f32() / 65536.0 }
+
+/// Where the values of a track are, if there is one for each size.
+priv fn values_of_track(table: [u8], list: TrackList, track: u64) -> Option<u64> {
+    let start = std.bytes.load_u16_be(table, list.tracks + TRACK_LEN * track + 6).to_u64()
+    if start + 2 * list.size_count > table.len() { .None } else { .Some(start) }
+}
+
+/// The value of a track at the size of the text. If the track has none for it,
+/// that is between those for the next sizes, or that of the first or the last
+/// one. A track without values has 0.
+priv fn value_of_track(table: [u8], list: TrackList, track: u64) -> f32 {
+    let .Some(values) = values_of_track(table, list, track) else { return 0.0 }
+    let before: f32 = 0.0
+    let value: f32 = 0.0
+    for i in 0..list.size_count {
+        before = value
+        value = std.bytes.load_i16_be(table, values + 2 * i).to_f32()
+        let size = fixed_number(table, list.sizes + 4 * i)
+        if size < TRACKING_SIZE { continue }
+        if i == 0 { return value }
+        let size_before = fixed_number(table, list.sizes + 4 * (i - 1))
+        let part = (TRACKING_SIZE - size_before) / (size - size_before)
+        return before + part * (value - before)
+    }
+    value
+}

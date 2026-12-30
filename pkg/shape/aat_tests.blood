@@ -110,3 +110,13 @@ test "all tables of a font have one allowance" {
     assert font.shaping.apple.glyphs.subtables.len() == 379
     assert font.shaping.apple.kerx is .Some(kerx) && kerx.subtables.len() == 7
 }
+
+test "trak spaces letters with their marks in a font with STAT" {
+    let tracks = made_tracks([24], [[0, -30]])
+    let font = font_to_kern([("trak", tracks.clone()), ("STAT", [])])?
+    assert has_tracking(font)
+    // The mark of Japanese has a width of its own.
+    assert shaped(font, "Latn", "", "AT\u{ff9e}A") == "1:0:470:0:0 2:1:670:0:0 0:1:500:0:0 1:5:470:0:0"
+    assert !has_tracking(font_to_kern([("trak", tracks)])?)
+    assert !has_tracking(font_to_kern([("STAT", [])])?)
+}

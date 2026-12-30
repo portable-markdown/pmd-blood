@@ -1,0 +1,109 @@
+namespace pmd.shape
+
+/// A table with three tracks, whose numbers are -1, 0 and 1, for 12 and 24
+/// points.
+priv fn example_tracks() -> Vec<u8> {
+    let words: Vec<u32> = [1, 0, 0, 12, 0, 0, 3, 2, 0, 44]
+    add_words(mut words, [0xffff, 0, 256, 52, 0, 0, 258, 60, 1, 0, 257, 56])
+    add_words(mut words, [12, 0, 24, 0])
+    for value in [-15i32, -7, 50, 20, 0, 0] { words.push(value.to_u32()) }
+    table_words(words)
+}
+
+/// A table with these tracks for these sizes, all counted in halves. A track is
+/// its number and its values.
+priv fn made_tracks(sizes: [i32], tracks: [Vec<i32>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(table_words([1, 0, 0, 12, 0, 0, tracks.len().to_u32(), sizes.len().to_u32()]))
+    let start = 20 + TRACK_LEN * tracks.len()
+    out.push_u32_be(start.to_u32())
+    let values = start + 4 * sizes.len()
+    for i in 0..tracks.len() {
+        out.push_u32_be((tracks[i][0] << 15).to_u32())
+        out.push_u16_be(256)
+        out.push_u16_be((values + 2 * sizes.len() * i).to_u16())
+    }
+    for size in sizes { out.push_u32_be((size << 15).to_u32()) }
+    for track in tracks { for value in track[1..] { out.push_u16_be(value.to_u16()) } }
+    out.into_vec()
+}
+
+/// Where the values of the three tracks of the example are.
+priv fn places_of_example(table: [u8]) -> Vec<Option<u64>> fails { std.NotFound } {
+    let list = track_list(table).get()?
+    [values_of_track(table, list, track) for track in 0..3]
+}
+
+test "parse tracks and sizes" {
+    let table = example_tracks()
+    let list = track_list(table).get()?
+    assert list == TrackList { tracks: 20, track_count: 3, sizes: 44, size_count: 2 }
+    assert [track_number(table, list, track) for track in 0..3] == [-1.0f32, 0.0, 1.0]
+    assert [fixed_number(table, list.sizes + 4 * i) for i in 0..2] == [12.0f32, 24.0]
+    assert places_of_example(table)? == [.Some(52), .Some(60), .Some(56)]
+    let values = [numbers_in_list(table[at..], 2) for at in [52u64, 60, 56]]
+    assert values == [[-15, -7], [0, 0], [50, 20]]
+    // At 12 points the first value of each counts, and track 0 is the usual one.
+    assert [value_of_track(table, list, track) for track in 0..3] == [-15.0f32, 0.0, 50.0]
+    assert tracking_of_table(table) == 0
+}
+
+test "insufficient data" {
+    let table = example_tracks()
+    // The last value of the second track is cut off.
+    table.truncate(table.len() - 1)
+    assert places_of_example(table)? == [.Some(52), .None, .Some(56)]
+    assert value_of_track(table, track_list(table).get()?, 1) == 0.0
+}
+
+test "bad offset" {
+    let table = example_tracks()
+    // The place of the values of the first track is behind the table.
+    table[26] = 255
+    assert places_of_example(table)? == [.None, .Some(60), .Some(56)]
+}
+
+test "a letter gets the value for its size" {
+    // The sizes and values of a track, and what comes out at 12 points.
+    let cases: Vec<(Vec<i32>, Vec<i32>, i32)> = [
+        ([24], [7], 7), ([40], [7], 7), ([4], [-7], -7),
+        // Between two sizes the value is between those for them. A half is
+        // rounded up.
+        ([12, 36], [0, 10], 5), ([12, 36], [0, 11], 6), ([12, 36], [0, -11], -5), ([18, 26], [0, 100], 75),
+        // The first size that is not too small counts.
+        ([24, 24], [1, 2], 1), ([2, 4, 6], [1, 2, 3], 3), ([26, 24], [1, 2], 1), ([22, 4, 26], [9, 0, 11], 10),
+    ]
+    for (sizes, values, tracking) in cases {
+        let track: Vec<i32> = [0]
+        for value in values { track.push(value) }
+        assert tracking_of_table(made_tracks(sizes, [track])) == tracking
+    }
+}
+
+test "the usual track is between others if it is missing" {
+    // The numbers of the tracks in halves, each with a value.
+    let cases: Vec<(Vec<Vec<i32>>, i32)> = [
+        ([[2, 70]], 70), ([[-2, 1], [0, 2], [2, 3]], 2), ([[2, 1], [4, 2]], 1), ([[-4, 1], [-2, 2]], 2),
+        ([[-2, 0], [2, 10]], 5), ([[-2, 0], [6, 100]], 25), ([[-6, 0], [2, 100]], 75),
+        // Two tracks with the same number.
+        ([[0, 10], [0, 20]], 15), ([[0, 10], [0, 21]], 16),
+        // Tracks that are not sorted.
+        ([[2, 0], [-2, 100]], 50), ([[2, 1], [-2, 20], [4, 50]], 30), ([[2, 100], [2, 0], [-2, 7], [2, 201]], 151),
+    ]
+    for (tracks, tracking) in cases { assert tracking_of_table(made_tracks([24], tracks)) == tracking }
+}
+
+test "a table without tracks or sizes spaces nothing" {
+    let table = made_tracks([24], [[0, 7]])
+    assert tracking_of_table(table) == 7
+    assert tracking_of_table(made_tracks([24], [])) == 0
+    assert tracking_of_table(made_tracks([], [[0]])) == 0
+    // Bytes of the table that are changed: the place of the tracks, how many
+    // tracks and sizes there are, and the place of the sizes.
+    for (at, byte) in [(7u64, 0u8), (6, 255), (13, 200), (15, 200), (19, 255), (16, 255)] {
+        let broken = table.clone()
+        broken[at] = byte
+        assert tracking_of_table(broken) == 0
+    }
+    for len in [0u64, 11, 12, 19, 27, 31, 33] { assert tracking_of_table(table[..len]) == 0 }
+}

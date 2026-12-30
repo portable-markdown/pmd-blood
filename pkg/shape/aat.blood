@@ -1,6 +1,6 @@
 /// The tables of Apple Advanced Typography, which fonts of the Mac have besides
-/// those of OpenType or instead of them: `morx` and `mort` choose glyphs, and
-/// `kerx`, with `ankr`, and `kern` move them.
+/// those of OpenType or instead of them: `morx` and `mort` choose glyphs,
+/// `kerx`, with `ankr`, and `kern` move them, `trak` spaces them.
 namespace pmd.shape
 
 /// What is worked out once of these tables, when the font is read.
@@ -14,6 +14,9 @@ priv struct AppleTables {
     /// What `kerx` has, if it can be used, and else what `kern` has.
     kerx: Option<KerningTable> = .None
     kern: Option<KerningTable> = .None
+    /// How much more room `trak` gives each letter. It is only used in fonts that
+    /// also have `STAT`.
+    tracking: i32 = 0
 }
 
 /// `definitions_len` is the length of the `GDEF` table in use, or 0.
@@ -32,6 +35,7 @@ priv fn apple_tables(font: Font, definitions_len: u64) -> AppleTables {
     if apple.kerx is .None && table_range(font, b"kern") is .Some(range) {
         apple.kern = plain_kerning(font.data, range, mut allowance)
     }
+    if table_range(font, b"STAT") is .Some(_) { apple.tracking = tracking_of_table(font.table(b"trak") ?? []) }
     apple
 }
 
@@ -106,6 +110,9 @@ priv fn has_cross_kerning(font: Font) -> bool {
     font.shaping.apple.kern is .Some(kern) && kern.has_cross
 }
 
+/// Whether `trak` spaces the letters.
+priv fn has_tracking(font: Font) -> bool { font.shaping.apple.tracking != 0 }
+
 /// Chooses glyphs with `morx` or `mort`. The glyphs have their classes.
 priv fn choose_apple_glyphs(mut b: ShapeBuffer, font: Font, features: [Feature]) {
     let apple: view AppleTables = font.shaping.apple
@@ -130,4 +137,14 @@ priv fn apply_apple_kerning(mut b: ShapeBuffer, font: Font, mask: u32, after_gpo
 /// Kerns with `kern`, as [[apply_apple_kerning]] with `kerx`.
 priv fn apply_plain_kerning(mut b: ShapeBuffer, font: Font, mask: u32, after_gpos: bool) {
     if font.shaping.apple.kern is .Some(kern) { apply_kerning(mut b, font, kern, mask, after_gpos) }
+}
+
+/// Spaces the letters with `trak`. A letter and its marks are spaced as one.
+priv fn apply_tracking(mut b: ShapeBuffer, font: Font) {
+    let start: u64 = 0
+    while start < b.info.len() {
+        let advance = b.positions[start].advance
+        b.positions[start].advance = advance.saturating_add(font.shaping.apple.tracking)
+        start = grapheme_end(b, start)
+    }
 }
