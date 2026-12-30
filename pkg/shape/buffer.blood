@@ -1,0 +1,525 @@
+/// The text that is being shaped, first as characters and then as glyphs.
+///
+/// A step of shaping reads the glyphs from `idx` on, and puts what it makes of
+/// them after what it has made so far, the output. As long as the output is no
+/// longer than what was read, it is kept in the same list. Glyphs that no step
+/// has a use for are not moved then.
+///
+/// Every glyph belongs to a cluster, which is named by the offset of its first
+/// byte in the text. Clusters never overlap and stay in order: where glyphs of
+/// two of them are mixed, the clusters become one.
+///
+/// Fonts can be written to keep a shaper busy for hours or to fill the memory,
+/// so there is a limit to the length of the list and to the work done. When it
+/// is reached the glyphs stay as they are.
+namespace pmd.shape
+
+@derive(Copy)
+priv struct GlyphInfo {
+    /// The character. A glyph in place of others has that of the first.
+    ch: u32
+    glyph: u32 = 0
+    /// The features that are on for this glyph, as bits.
+    mask: u32 = 0
+    cluster: u32 = 0
+    kind: CharKind = .Other
+    /// `CHAR_IGNORABLE` and the like.
+    char_flags: u8 = 0
+    /// The combining class of a mark, or the width of a space that the font
+    /// does not have.
+    detail: u8 = 0
+    /// `GLYPH_BASE` and the like.
+    glyph_flags: u8 = 0
+    /// The class of a mark by the place where it is attached.
+    mark_class: u8 = 0
+    /// Which ligature the glyph belongs to, and to which part of it.
+    ligature: u8 = 0
+    /// Which part of a syllable of Hangul the character is.
+    jamo: u8 = 0
+}
+
+/// The character shows nothing, unless a lookup makes a glyph of it.
+priv const CHAR_IGNORABLE: u8 = 1
+/// Lookups see the character, though it shows nothing.
+priv const CHAR_HIDDEN: u8 = 2
+/// The character is one with the one before, as marks are.
+priv const CHAR_CONTINUES: u8 = 4
+/// The glyph was deleted, but stays until all are placed.
+priv const CHAR_DELETED: u8 = 8
+
+/// The classes of glyphs have the same bits as the flags of a lookup that
+/// passes over them.
+priv const GLYPH_BASE: u8 = 2
+priv const GLYPH_LIGATURE: u8 = 4
+priv const GLYPH_MARK: u8 = 8
+/// What lookups have done to the glyph.
+priv const GLYPH_SUBSTITUTED: u8 = 0x10
+priv const GLYPH_LIGATED: u8 = 0x20
+priv const GLYPH_MULTIPLIED: u8 = 0x40
+
+/// Where a glyph goes, in font units.
+@derive(Copy)
+priv struct GlyphPosition {
+    advance: i32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    /// How many places away the glyph is that this one is attached to, or 0.
+    attached_to: i32 = 0
+    /// Whether it is attached as a mark, and not as the next letter of a
+    /// script whose letters are joined.
+    attached_as_mark: bool = false
+}
+
+priv struct ShapeBuffer {
+    info: Vec<GlyphInfo>
+    /// The output, once it is longer than what was read. What is after its end
+    /// is left from an earlier step.
+    out: Vec<GlyphInfo> = []
+    positions: Vec<GlyphPosition> = []
+    idx: u64 = 0
+    out_len: u64 = 0
+    has_output: bool = false
+    /// Whether the output is in `out`, and not at the start of `info`.
+    is_apart: bool = false
+    /// Whether no limit has been reached.
+    ok: bool = true
+    max_len: u64
+    work_left: i64
+    ligatures: u8 = 0
+    /// What the text or the glyphs have, so that steps can be left out.
+    has_ignorables: bool = false
+    has_continuations: bool = false
+    has_grapheme_joiner: bool = false
+    has_fraction_slash: bool = false
+    has_missing_spaces: bool = false
+    has_attachments: bool = false
+}
+
+priv fn shape_buffer(text: str) -> ShapeBuffer {
+    let info: Vec<GlyphInfo> = Vec.with_capacity(text.len())
+    for (at, ch) in text.char_indices() {
+        info.push(GlyphInfo { ch, cluster: at.to_u32() })
+    }
+    let len = info.len()
+    ShapeBuffer {
+        info
+        max_len: std.num.max(len * 512, 0x1_0000)
+        work_left: std.num.min(std.num.max(len * 0x1_0000, 0x8_0000), 0x3fff_ffff).to_i64()
+    }
+}
+
+/// Counts work, and stops the shaping if there was too much of it. Gives
+/// whether there is still work left to do.
+priv fn count_work(mut b: ShapeBuffer, work: u64) -> bool {
+    b.work_left -= work.to_i64()
+    if b.work_left < 0 { b.ok = false }
+    b.work_left >= 0
+}
+
+/// Counts the work of noting that a line cannot end between two glyphs. This
+/// shaper does not note it, but its limit is the same.
+priv fn count_joined(mut b: ShapeBuffer, start: u64, end: u64) {
+    if end < start || end - start > 255 { return }
+    let last = std.num.min(end, b.info.len())
+    if last >= start + 2 { let _ = count_work(mut b, last - start) }
+}
+
+/// Like [[count_joined]] for the glyphs of the output from `start` on and those
+/// from the current one to `end`.
+priv fn count_joined_to_output(mut b: ShapeBuffer, start: u64, end: u64) {
+    if end < start || end - start > 255 { return }
+    let last = std.num.min(end, b.info.len())
+    if !b.has_output {
+        if last > start { let _ = count_work(mut b, last - start) }
+        return
+    }
+    if b.out_len > start { let _ = count_work(mut b, b.out_len - start) }
+    if last > b.idx { let _ = count_work(mut b, last - b.idx) }
+}
+
+/// Whether a list of this length is allowed.
+priv fn allows_length(mut b: ShapeBuffer, len: u64) -> bool {
+    if len > b.max_len { b.ok = false }
+    len <= b.max_len
+}
+
+/// How many glyphs there are before the current one.
+priv fn glyphs_before(b: ShapeBuffer) -> u64 { if b.has_output { b.out_len } else { b.idx } }
+
+/// The glyph of the output at `i`.
+priv fn output_at(b: ShapeBuffer, i: u64) -> GlyphInfo {
+    if b.is_apart { b.out[i] } else { b.info[i] }
+}
+
+/// Changes the glyph of the output at `i`.
+priv fn set_output(mut b: ShapeBuffer, i: u64, info: GlyphInfo) {
+    if b.is_apart { b.out[i] = info } else { b.info[i] = info }
+}
+
+/// Puts a glyph at the end of the output, for which there is room.
+priv fn put_output(mut b: ShapeBuffer, info: GlyphInfo) {
+    if !b.is_apart {
+        b.info[b.out_len] = info
+    } else if b.out_len < b.out.len() {
+        b.out[b.out_len] = info
+    } else {
+        b.out.push(info)
+    }
+    b.out_len += 1
+}
+
+/// Starts a step that has an output.
+priv fn start_output(mut b: ShapeBuffer) {
+    b.has_output = true
+    b.idx = 0
+    b.out_len = 0
+    b.is_apart = false
+}
+
+/// Ends a step that has an output: the output takes the place of what was
+/// read, unless a limit was reached.
+///
+/// In that case one more lookup can be used, if it goes from the end to the
+/// start. It looks for the glyphs before one in the output that is given up.
+/// This makes little sense, but other shapers do the same.
+priv fn end_output(mut b: ShapeBuffer) {
+    if b.ok {
+        next_glyphs(mut b, b.info.len() - b.idx)
+        if b.is_apart { std.mem.swap(mut b.info, mut b.out) }
+        b.info.truncate(b.out_len)
+        b.is_apart = false
+    } else if b.is_apart {
+        while b.out.len() < b.info.len() { b.out.push(GlyphInfo { ch: 0 }) }
+    }
+    b.has_output = false
+    b.out_len = 0
+    b.idx = 0
+}
+
+/// Makes room to write `outputs` glyphs in place of the next `inputs`.
+priv fn make_room(mut b: ShapeBuffer, inputs: u64, outputs: u64) -> bool {
+    if !allows_length(mut b, b.out_len + outputs) { return false }
+    if !b.is_apart && b.out_len + outputs > b.idx + inputs {
+        b.is_apart = true
+        let len = b.out_len
+        b.out_len = 0
+        for i in 0..len { put_output(mut b, b.info[i]) }
+    }
+    true
+}
+
+/// Goes on to the next glyph, and leaves the current one as it is.
+@inline
+priv fn next_glyph(mut b: ShapeBuffer) {
+    if b.has_output {
+        if b.is_apart || b.out_len != b.idx {
+            if !allows_length(mut b, b.out_len + 1) { return }
+            put_output(mut b, b.info[b.idx])
+        } else {
+            b.out_len += 1
+        }
+    }
+    b.idx += 1
+}
+
+/// Goes on by `count` glyphs, and leaves them as they are.
+priv fn next_glyphs(mut b: ShapeBuffer, count: u64) {
+    if b.has_output {
+        if b.is_apart || b.out_len != b.idx {
+            if !allows_length(mut b, b.out_len + count) { return }
+            for i in b.idx..b.idx + count { put_output(mut b, b.info[i]) }
+        } else {
+            b.out_len += count
+        }
+    }
+    b.idx += count
+}
+
+/// Puts another glyph in place of the current one.
+priv fn replace_glyph(mut b: ShapeBuffer, glyph: u32) {
+    if !b.is_apart && b.out_len == b.idx {
+        b.info[b.idx].glyph = glyph
+        b.out_len += 1
+    } else {
+        if !make_room(mut b, 1, 1) { return }
+        put_output(mut b, GlyphInfo { glyph, ..b.info[b.idx] })
+    }
+    b.idx += 1
+}
+
+/// Puts out one more glyph for the current one, or for the last one at the
+/// end.
+priv fn output_glyph(mut b: ShapeBuffer, glyph: u32) {
+    if !make_room(mut b, 0, 1) { return }
+    let at_end = b.idx == b.info.len()
+    if at_end && b.out_len == 0 { return }
+    let from = if at_end { output_at(b, b.out_len - 1) } else { b.info[b.idx] }
+    put_output(mut b, GlyphInfo { glyph, ..from })
+}
+
+/// Puts out a character in place of the current one, but stays at that one.
+priv fn output_char(mut b: ShapeBuffer, ch: u32, glyph: u32) {
+    if !make_room(mut b, 0, 1) { return }
+    let info = read_char(mut b, GlyphInfo { ch, glyph, ..b.info[b.idx] })
+    put_output(mut b, info)
+}
+
+/// Puts characters in place of the next `count`.
+priv fn replace_chars(mut b: ShapeBuffer, count: u64, chars: [u32]) {
+    if !make_room(mut b, count, chars.len()) { return }
+    merge_clusters(mut b, b.idx, b.idx + count)
+    let from = b.info[b.idx]
+    for ch in chars { put_output(mut b, GlyphInfo { ch, ..from }) }
+    b.idx += count
+}
+
+/// Leaves out the current glyph. If it was the last one of its cluster, its
+/// text goes to a cluster beside it.
+priv fn delete_glyph(mut b: ShapeBuffer) {
+    let cluster = b.info[b.idx].cluster
+    let len = b.info.len()
+    let at = b.idx
+    let stays = at + 1 < len && b.info[at + 1].cluster == cluster
+        || b.out_len > 0 && output_at(b, b.out_len - 1).cluster == cluster
+    if !stays {
+        if b.out_len > 0 {
+            let before = output_at(b, b.out_len - 1).cluster
+            if cluster < before && b.work_left >= 0 {
+                let i = b.out_len
+                while i > 0 && output_at(b, i - 1).cluster == before {
+                    i -= 1
+                    set_output_cluster(mut b, i, cluster)
+                }
+                let _ = count_work(mut b, b.out_len - i)
+            }
+        } else if at + 1 < len {
+            merge_clusters(mut b, at, at + 2)
+        }
+    }
+    b.idx += 1
+}
+
+/// Leaves out the glyphs that go, with their positions if they have any. Their
+/// text goes to a cluster beside them, as in [[delete_glyph]].
+priv fn delete_glyphs(mut b: ShapeBuffer, goes: GlyphInfo -> bool) {
+    let len = b.info.len()
+    let has_positions = b.positions.len() == len
+    let kept: u64 = 0
+    for i in 0..len {
+        let info = b.info[i]
+        if !goes(info) {
+            if kept != i {
+                b.info[kept] = info
+                if has_positions { b.positions[kept] = b.positions[i] }
+            }
+            kept += 1
+        } else if i + 1 < len && b.info[i + 1].cluster == info.cluster {
+            // The cluster has another glyph.
+        } else if kept > 0 {
+            let before = b.info[kept - 1].cluster
+            if info.cluster < before && b.work_left >= 0 {
+                let k = kept
+                while k > 0 && b.info[k - 1].cluster == before {
+                    k -= 1
+                    b.info[k].cluster = info.cluster
+                }
+                let _ = count_work(mut b, kept - k)
+            }
+        } else if i + 1 < len {
+            merge_clusters(mut b, i, i + 2)
+        }
+    }
+    b.info.truncate(kept)
+    b.positions.truncate(kept)
+}
+
+/// Turns the order of the glyphs around, and of their positions if they have
+/// any.
+priv fn reverse_glyphs(mut b: ShapeBuffer) {
+    b.info.reverse()
+    b.positions.reverse()
+}
+
+/// Moves to a place counted over the output and what is left to read.
+priv fn move_to(mut b: ShapeBuffer, place: u64) -> bool {
+    if !b.has_output {
+        b.idx = place
+        return true
+    }
+    if !b.ok { return false }
+    if place > b.out_len {
+        let count = place - b.out_len
+        if !make_room(mut b, count, count) { return false }
+        if !count_work(mut b, count) { return false }
+        for i in b.idx..b.idx + count { put_output(mut b, b.info[i]) }
+        b.idx += count
+    } else if place < b.out_len {
+        // Back over glyphs that were put out: they are read again.
+        let count = b.out_len - place
+        if b.idx < count && !shift_input(mut b, count - b.idx) { return false }
+        if !count_work(mut b, count) { return false }
+        b.idx -= count
+        b.out_len = place
+        let i = count
+        while i > 0 {
+            i -= 1
+            b.info[b.idx + i] = output_at(b, place + i)
+        }
+    }
+    true
+}
+
+/// Moves what is left to read by `count` places toward the end.
+priv fn shift_input(mut b: ShapeBuffer, count: u64) -> bool {
+    let len = b.info.len()
+    if !allows_length(mut b, len + count) { return false }
+    if !count_work(mut b, len - b.idx) { return false }
+    for _ in 0..count { b.info.push(GlyphInfo { ch: 0 }) }
+    b.info.copy_within(b.idx + count, b.idx, len - b.idx)
+    b.idx += count
+    true
+}
+
+/// Makes one cluster of those of the glyphs from `start` to `end`.
+priv fn merge_clusters(mut b: ShapeBuffer, start: u64, end: u64) {
+    if end < start + 2 { return }
+    if !count_work(mut b, end - start) { return }
+    let cluster = b.info[start].cluster
+    for i in start + 1..end { cluster = std.num.min(cluster, b.info[i].cluster) }
+    // The clusters at both ends may go on outside.
+    let first = start
+    let after = end
+    let last_cluster = b.info[end - 1].cluster
+    if last_cluster != cluster {
+        while after < b.info.len() && b.info[after].cluster == last_cluster { after += 1 }
+    }
+    let first_cluster = b.info[start].cluster
+    if first_cluster != cluster {
+        while b.idx < first && b.info[first - 1].cluster == first_cluster { first -= 1 }
+    }
+    let i = b.out_len
+    if b.idx == first && first_cluster != cluster {
+        while i > 0 && output_at(b, i - 1).cluster == first_cluster {
+            i -= 1
+            set_output_cluster(mut b, i, cluster)
+        }
+    }
+    let _ = count_work(mut b, start - first + (after - end) + (b.out_len - i))
+    for i in first..after { b.info[i].cluster = cluster }
+}
+
+/// Makes one cluster of those of the glyphs of the output from `start` to
+/// `end`.
+priv fn merge_output_clusters(mut b: ShapeBuffer, start: u64, end: u64) {
+    if end < start + 2 { return }
+    if !count_work(mut b, end - start) { return }
+    let cluster = output_at(b, start).cluster
+    for i in start + 1..end { cluster = std.num.min(cluster, output_at(b, i).cluster) }
+    let first = start
+    let after = end
+    let first_cluster = output_at(b, start).cluster
+    if first_cluster != cluster {
+        while first > 0 && output_at(b, first - 1).cluster == first_cluster { first -= 1 }
+    }
+    let last_cluster = output_at(b, end - 1).cluster
+    if last_cluster != cluster {
+        while after < b.out_len && output_at(b, after).cluster == last_cluster { after += 1 }
+    }
+    let i = b.idx
+    if after == b.out_len && last_cluster != cluster {
+        while i < b.info.len() && b.info[i].cluster == last_cluster {
+            b.info[i].cluster = cluster
+            i += 1
+        }
+    }
+    let _ = count_work(mut b, start - first + (after - end) + (i - b.idx))
+    for i in first..after { set_output_cluster(mut b, i, cluster) }
+}
+
+priv fn set_output_cluster(mut b: ShapeBuffer, i: u64, cluster: u32) {
+    if b.is_apart { b.out[i].cluster = cluster } else { b.info[i].cluster = cluster }
+}
+
+/// Where the character at `start` ends, with all that are one with it.
+priv fn grapheme_end(b: ShapeBuffer, start: u64) -> u64 {
+    let end = start + 1
+    while end < b.info.len() && b.info[end].char_flags & CHAR_CONTINUES != 0 { end += 1 }
+    end
+}
+
+/// Works out what a character is, and what that means for the text.
+priv fn read_char(mut b: ShapeBuffer, info: GlyphInfo) -> GlyphInfo {
+    let ch = info.ch
+    let kind = char_kind(ch)
+    let flags: u8 = 0
+    if ch >= 0x80 && is_ignorable_char(ch) {
+        flags = CHAR_IGNORABLE
+        b.has_ignorables = true
+        // The selectors of Mongolian, the tags in the flags of regions and the
+        // grapheme joiner matter to lookups.
+        if ch >= 0x180b && ch <= 0x180f && ch != 0x180e || ch >= 0xe0020 && ch <= 0xe007f {
+            flags |= CHAR_HIDDEN
+        } else if ch == 0x34f {
+            flags |= CHAR_HIDDEN
+            b.has_grapheme_joiner = true
+        }
+    }
+    let detail: u8 = 0
+    if is_mark_kind(kind) {
+        flags |= CHAR_CONTINUES
+        b.has_continuations = true
+        detail = sorting_class(ch)
+    }
+    GlyphInfo { kind, char_flags: flags, detail, ..info }
+}
+
+/// Whether the glyph is still that of a character that shows nothing.
+priv fn is_ignorable(info: GlyphInfo) -> bool {
+    info.char_flags & CHAR_IGNORABLE != 0 && info.glyph_flags & GLYPH_SUBSTITUTED == 0
+}
+
+priv fn is_hidden(info: GlyphInfo) -> bool { info.char_flags & CHAR_HIDDEN != 0 }
+
+/// The combining class of a mark, and 0 for other characters.
+priv fn mark_order(info: GlyphInfo) -> u8 { if is_mark_kind(info.kind) { info.detail } else { 0 } }
+
+priv fn is_mark_glyph(info: GlyphInfo) -> bool { info.glyph_flags & GLYPH_MARK != 0 }
+
+priv fn is_multiplied(info: GlyphInfo) -> bool { info.glyph_flags & GLYPH_MULTIPLIED != 0 }
+
+/// Which ligature a glyph and the marks on it belong to is a number from 1 to
+/// 7 in the upper three bits of `ligature`, and 0 for none. The ligature has
+/// this bit and, below, how many parts it has. A mark has the number of the
+/// part it is on, from 1. The glyphs made of one glyph have no ligature and are
+/// numbered from 0.
+priv const LIGATURE_ITSELF: u8 = 0x10
+
+priv fn ligature_props(id: u8, parts: u64) -> u8 { id << 5 | LIGATURE_ITSELF | parts.to_u8() & 15 }
+
+priv fn ligature_part_props(id: u8, part: u64) -> u8 { id << 5 | part.to_u8() & 15 }
+
+priv fn ligature_id(info: GlyphInfo) -> u8 { info.ligature >> 5 }
+
+/// The part of a ligature that the mark is on, or the number of the glyph among
+/// those made of one.
+priv fn ligature_part(info: GlyphInfo) -> u8 {
+    if info.ligature & LIGATURE_ITSELF != 0 { 0 } else { info.ligature & 15 }
+}
+
+/// How many letters the glyph stands for.
+priv fn ligature_letters(info: GlyphInfo) -> u8 {
+    let is_ligature = info.glyph_flags & GLYPH_LIGATURE != 0 && info.ligature & LIGATURE_ITSELF != 0
+    if is_ligature { info.ligature & 15 } else { 1 }
+}
+
+/// How many letters the glyph adds to a ligature that it becomes a part of.
+priv fn ligature_parts(info: GlyphInfo) -> u8 {
+    // Of the glyphs that were made of one, the first stands for all.
+    if is_multiplied(info) && ligature_part(info) != 0 { 0 } else { ligature_letters(info) }
+}
+
+/// A number for a new ligature, other than those of the last ones.
+priv fn new_ligature_id(mut b: ShapeBuffer) -> u8 {
+    b.ligatures = b.ligatures % 7 + 1
+    b.ligatures
+}
