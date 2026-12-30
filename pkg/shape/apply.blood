@@ -170,7 +170,6 @@ priv fn apply_subtable(
     subtable: Subtable,
     index: u64,
 ) -> bool {
-    let at = subtable.at.to_u64()
     match subtable.kind {
         .SingleDelta => replace_by_difference(source, mut b, mut state, subtable)
         .SingleList => replace_by_list(source, mut b, mut state, subtable, index)
@@ -183,9 +182,9 @@ priv fn apply_subtable(
         .PairList => adjust_listed_pair(source, mut b, mut state, subtable, index)
         .PairClasses => adjust_pair_of_classes(source, mut b, mut state, subtable)
         .Cursive => join_letters(source, mut b, state, subtable, index)
-        .MarkToBase => put_mark_on_letter(source, mut b, mut state, at, index)
-        .MarkToLigature => put_mark_on_ligature(source, mut b, mut state, at, index)
-        .MarkToMark => put_mark_on_mark(source, mut b, mut state, at, index)
+        .MarkToBase => put_mark_on_letter(source, mut b, mut state, subtable, index)
+        .MarkToLigature => put_mark_on_ligature(source, mut b, mut state, subtable, index)
+        .MarkToMark => put_mark_on_mark(source, mut b, mut state, subtable, index)
         .ContextGlyphs => apply_context_of_glyphs(source, mut b, mut state, subtable, index, false)
         .ContextClasses => apply_context_of_classes(source, mut b, mut state, subtable, false)
         .ContextCoverages => apply_context_of_coverages(source, mut b, mut state, subtable, false)

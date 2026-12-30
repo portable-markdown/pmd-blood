@@ -311,19 +311,19 @@ priv fn put_mark_on_letter(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
 ) -> bool {
     let table = source.table
-    let letters = coverage_of_offset(table, at, at + 4, 2)
+    let size = size_in(subtable)
+    let letters = coverage_of_bases(table, subtable)
     let .Some(place) = find_base(source, mut b, mut state, letters, false) else { return false }
     let glyph = b.info[place].glyph
     let .Some(letter) = coverage_index(table, letters, glyph) else { return false }
-    let .Some(mark) = mark_anchor(table, at, index) else { return false }
-    let .Some(rows) = place_at(table, at, at + 10) else { return false }
-    let classes = std.bytes.load_u16_be(table, at + 6).to_u64()
-    let point = anchor_in_row(table, rows, letter, mark.class, classes)
-    let .Some(anchor) = point else { return false }
+    let .Some(mark) = mark_anchor(table, subtable, index) else { return false }
+    let .Some(list) = list_of_bases(table, subtable) else { return false }
+    let .Some(rows) = anchor_rows(table, subtable, list, size) else { return false }
+    let .Some(anchor) = anchor_in_row(table, rows, letter, mark.class) else { return false }
     attach_mark(mut b, place, anchor, mark.anchor)
     true
 }
@@ -334,29 +334,27 @@ priv fn put_mark_on_ligature(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
 ) -> bool {
     let table = source.table
-    let ligatures = coverage_of_offset(table, at, at + 4, 2)
+    let ligatures = coverage_of_bases(table, subtable)
     let .Some(place) = find_base(source, mut b, mut state, ligatures, true) else { return false }
     let info = b.info[place]
     let .Some(ligature) = coverage_index(table, ligatures, info.glyph) else { return false }
-    let .Some(list) = place_at(table, at, at + 10) else { return false }
+    let .Some(list) = list_of_bases(table, subtable) else { return false }
     // Each ligature has a row of anchors for each of its letters.
-    let .Some(rows) = place_in_list(table, list, number_list(table, list), ligature) else {
-        return false
-    }
-    let letter = number_at(table, rows) ?? 0
+    let offsets = list_for_glyphs(table, subtable, list)
+    let .Some(letters) = place_in_list(table, list, offsets, ligature) else { return false }
+    let .Some(rows) = anchor_rows(table, subtable, letters, 2) else { return false }
+    let letter = rows.count
     if letter == 0 { return false }
     let own = b.info[b.idx]
     if ligature_id(info) != 0 && ligature_id(info) == ligature_id(own) && ligature_part(own) > 0 {
         letter = std.num.min(letter, ligature_part(own).to_u64())
     }
-    let .Some(mark) = mark_anchor(table, at, index) else { return false }
-    let classes = std.bytes.load_u16_be(table, at + 6).to_u64()
-    let point = anchor_in_row(table, rows, letter - 1, mark.class, classes)
-    let .Some(anchor) = point else { return false }
+    let .Some(mark) = mark_anchor(table, subtable, index) else { return false }
+    let .Some(anchor) = anchor_in_row(table, rows, letter - 1, mark.class) else { return false }
     attach_mark(mut b, place, anchor, mark.anchor)
     true
 }
@@ -366,7 +364,7 @@ priv fn put_mark_on_mark(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
 ) -> bool {
     let table = source.table
@@ -378,13 +376,13 @@ priv fn put_mark_on_mark(
     let .Some(place) = found else { return false }
     let info = b.info[place]
     if !is_mark_glyph(info) || !are_on_same_letter(b.info[b.idx], info) { return false }
-    let marks = coverage_of_offset(table, at, at + 4, 2)
+    let marks = coverage_of_bases(table, subtable)
     let .Some(other) = coverage_index(table, marks, info.glyph) else { return false }
-    let .Some(mark) = mark_anchor(table, at, index) else { return false }
-    let .Some(rows) = place_at(table, at, at + 10) else { return false }
-    let classes = std.bytes.load_u16_be(table, at + 6).to_u64()
-    let point = anchor_in_row(table, rows, other, mark.class, classes)
-    let .Some(anchor) = point else { return false }
+    let .Some(mark) = mark_anchor(table, subtable, index) else { return false }
+    let .Some(list) = list_of_bases(table, subtable) else { return false }
+    // The count of these marks is short in a wide subtable too.
+    let .Some(rows) = anchor_rows(table, subtable, list, 2) else { return false }
+    let .Some(anchor) = anchor_in_row(table, rows, other, mark.class) else { return false }
     attach_mark(mut b, place, anchor, mark.anchor)
     true
 }
@@ -398,33 +396,70 @@ priv fn are_on_same_letter(a: GlyphInfo, b: GlyphInfo) -> bool {
     ligature_id(a) != 0 && ligature_part(a) == 0 || ligature_id(b) != 0 && ligature_part(b) == 0
 }
 
+/// The glyphs that the marks of a subtable go on. Their coverage is the first
+/// field. Then come the count of the classes of marks, the list of the marks
+/// and that of the glyphs they go on.
+@inline
+priv fn coverage_of_bases(table: [u8], subtable: Subtable) -> Coverage {
+    let far = offset_size(subtable)
+    coverage_of_offset(table, subtable.at.to_u64(), fields_at(subtable), far)
+}
+
+@inline
+priv fn list_of_bases(table: [u8], subtable: Subtable) -> Option<u64> {
+    let far = offset_size(subtable)
+    place_by_offset(table, subtable.at.to_u64(), fields_at(subtable) + 2 * far + 2, far)
+}
+
 /// Where a mark is attached, and its class, which tells to which of the points
 /// of a letter.
 @derive(Copy)
 priv struct MarkAnchor { anchor: Anchor, class: u64 }
 
-/// The anchor of the mark with this number, in the subtable at `at`.
-priv fn mark_anchor(table: [u8], at: u64, index: u64) -> Option<MarkAnchor> {
-    let list = place_at(table, at, at + 8)?
-    let part = list + 2 + 4 * index
-    if index >= number_at(table, list)? || part + 4 > table.len() { return .None }
-    let anchor = anchor_at(table, list + std.bytes.load_u16_be(table, part + 2).to_u64())?
+/// The anchor of the mark with this number.
+priv fn mark_anchor(table: [u8], subtable: Subtable, index: u64) -> Option<MarkAnchor> {
+    let size = size_in(subtable)
+    let far = offset_size(subtable)
+    let from = subtable.at.to_u64()
+    let list = place_by_offset(table, from, fields_at(subtable) + far + 2, far)?
+    if index >= sized_number_at(table, list, size)? { return .None }
+    let part = list + size + (2 + size) * index
+    let anchor = anchor_at(table, list + sized_number_at(table, part + 2, size)?)?
     .Some(MarkAnchor { anchor, class: std.bytes.load_u16_be(table, part).to_u64() })
 }
 
-/// The anchor for marks of a class, in one of the rows whose count is at `rows`.
-/// A row has an offset for each of the `classes`.
-priv fn anchor_in_row(
+/// Rows of offsets of anchors. A row has one for each class of marks.
+@derive(Copy)
+priv struct AnchorRows {
+    /// The offsets count from here, where the count of the rows is.
+    from: u64
+    count: u64
+    classes: u64
+    /// Where the offsets are, and how many bytes each has.
+    at: u64
+    size: u64
+}
+
+/// The rows whose count is at `from`, with `count_size` bytes, or `None` if they
+/// are not whole.
+priv fn anchor_rows(
     table: [u8],
-    rows: u64,
-    row: u64,
-    class: u64,
-    classes: u64,
-) -> Option<Anchor> {
-    let count = number_at(table, rows)?
-    if rows + 2 + 2 * classes * count > table.len() { return .None }
-    if row >= count || class >= classes { return .None }
-    anchor_at(table, place_at(table, rows, rows + 2 + 2 * (classes * row + class))?)
+    subtable: Subtable,
+    from: u64,
+    count_size: u64,
+) -> Option<AnchorRows> {
+    let count = sized_number_at(table, from, count_size)?
+    let place = fields_at(subtable) + offset_size(subtable)
+    let classes = std.bytes.load_u16_be(table, place).to_u64()
+    let rows = AnchorRows { from, count, classes, at: from + count_size, size: size_in(subtable) }
+    if rows.at + rows.size * classes * count > table.len() { .None } else { .Some(rows) }
+}
+
+/// The anchor for marks of a class, in one of the rows.
+priv fn anchor_in_row(table: [u8], rows: AnchorRows, row: u64, class: u64) -> Option<Anchor> {
+    if row >= rows.count || class >= rows.classes { return .None }
+    let at = rows.at + rows.size * (rows.classes * row + class)
+    anchor_at(table, place_by_offset(table, rows.from, at, rows.size)?)
 }
 
 /// The place of the letter or the ligature that the current mark goes on. The

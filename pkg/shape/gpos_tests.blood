@@ -231,6 +231,58 @@ test "marks are put on other marks" {
     assert placed(font, [1, 4, 2, 5]) == "100:0:0 100:0:0 100:0:0"
 }
 
+/// The points of two marks in a wide subtable. Each mark is of its own class.
+priv fn wide_mark_points() -> str {
+    with_parts("2:3 0 @0:3 1 @1:3", ["1 10 0", "1 20 5"])
+}
+
+test "a wide subtable puts marks on large letters" {
+    // 70002 has no point for the first class.
+    let points = ["1 50 90", "2 60 -10 7", "3 70 -20 0 0"]
+    let parts = [
+        wide_coverage([4, 70005])
+        wide_coverage([1, 70002])
+        wide_mark_points()
+        with_parts("2:3 @0:3 @1:3 0:3 @2:3", points)
+    ]
+    let subtable = with_parts("2 @0:4 @1:4 2 @2:4 @3:4", parts)
+    assert placed_by_wide(4, subtable, [1, 4, 1, 70005])?
+        == "100:0:0 100:-60:90 100:0:0 100:-60:-15"
+    assert placed_by_wide(4, subtable, [70002, 4, 70002, 70005])?
+        == "100:0:0 100:0:0 100:0:0 100:-50:-25"
+}
+
+test "a wide subtable puts marks on large ligatures" {
+    // Marks without a letter of their own go on the last one, which has no
+    // point for the second class.
+    let points = ["1 10 50", "1 11 51", "1 60 70"]
+    let letters = with_parts("2 @0:3 @1:3 @2:3 0:3", points)
+    let parts = [
+        wide_coverage([4, 70005])
+        wide_coverage([70007])
+        wide_mark_points()
+        with_parts("1:3 @0:3", [letters])
+    ]
+    let subtable = with_parts("2 @0:4 @1:4 2 @2:4 @3:4", parts)
+    assert placed_by_wide(5, subtable, [70007, 4, 70007, 70005])?
+        == "100:0:0 100:-50:70 100:0:0 100:0:0"
+}
+
+test "a wide subtable puts marks on other marks" {
+    let parts = [
+        wide_coverage([70005])
+        wide_coverage([4])
+        with_parts("1:3 0 @0:3", ["1 1 2"])
+        with_parts("1 @0:3", ["1 30 40"])
+    ]
+    let subtable = with_parts("2 @0:4 @1:4 1 @2:4 @3:4", parts)
+    let classes = words_of("4 2:3 4:3 4:3 3 70005:3 70005:3 3")
+    let lookup = MadeLookup { lookup_type: 6, subtable }
+    let font = font_with_lookups([], [lookup], made_definitions(classes, [], []))?
+    assert placed(font, [3, 4, 70005]) == "100:0:0 100:0:0 100:-71:38"
+    assert placed(font, [4, 3, 70005]) == "100:0:0 100:0:0 100:0:0"
+}
+
 test "a font puts letters and marks in their places" {
     provide { std.sys.SystemFs } {
         let serif = built_in_font("whole/NotoSerif-Regular")?

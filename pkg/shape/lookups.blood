@@ -166,7 +166,8 @@ priv fn read_subtable(table: [u8], at: u64, lookup_type: u64, is_gsub: bool) -> 
     let usual = usual_formats(lookup_type, is_gsub)
     let is_wide = format > usual
     let kind = subtable_kind(if is_wide { format - usual } else { format }, lookup_type, is_gsub)?
-    if is_wide && !has_wide_form(kind) { return .None }
+    // The chained rule with coverages has no wide form.
+    if is_wide && kind is .ChainCoverages { return .None }
     let subtable = Subtable { kind, is_wide, at: at.to_u32() }
     if at + least_len(subtable) > table.len() { return .None }
     let size = size_in(subtable)
@@ -229,12 +230,6 @@ priv fn usual_formats(lookup_type: u64, is_gsub: bool) -> u64 {
         (true, 5) | (true, 6) | (false, 7) | (false, 8) => 3
         _ => 1
     }
-}
-
-priv fn has_wide_form(kind: SubtableKind) -> bool {
-    kind is .SingleDelta | .SingleList | .Multiple | .Alternate | .Ligature | .ReverseChain
-        | .ContextGlyphs | .ContextClasses | .ContextCoverages | .ChainGlyphs | .ChainClasses
-        | .AdjustAll | .AdjustEach | .PairList | .PairClasses | .Cursive
 }
 
 priv fn subtable_kind(format: u64, lookup_type: u64, is_gsub: bool) -> Option<SubtableKind> {
