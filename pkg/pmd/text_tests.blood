@@ -1,0 +1,18 @@
+namespace pmd
+
+/// The text of a paragraph that is written so.
+priv fn text_of_inlines(src: str) -> str { text_of(parse_inlines(src, no_definitions())) }
+
+test "markup goes and spaces collapse" {
+    assert text_of_inlines("a *b* **c** `d  e` [f](#g)") == "a b c d e f"
+    assert text_of_inlines("  a   b\n  c  ") == "a b c"
+    assert text_of_inlines("a :span[b c]{.x} d") == "a b c d"
+    assert text_of_inlines("a \\\n  b") == "a\nb"
+}
+
+test "what is not text is an object" {
+    let text = text_of_inlines("a ![alt](asset:p) :page{of=x} :field{name=n} b")
+    assert text == "a \u{fffc} \u{fffc} \u{fffc} b"
+    assert text_of_inlines(":check{name=n}") == "\u{fffc}"
+    assert text_of_inlines(":span{#here}") == ""
+}
