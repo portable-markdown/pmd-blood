@@ -1,0 +1,163 @@
+namespace pmd.style
+
+/// What the cascade needs to know about an element.
+@derive(Copy)
+pub struct Element {
+    pub name: view str
+    pub id: Option<view str>
+    pub classes: [str]
+}
+
+priv struct Frame {
+    name: str
+    id: Option<str>
+    classes: Vec<str>
+    style: Style
+}
+
+/// Computes styles while walking the element tree: call
+/// [[pmd.style.Cascade.enter]] going into an element and
+/// [[pmd.style.Cascade.leave]] coming out of it.
+pub struct Cascade {
+    priv sheet: view Stylesheet
+    priv stack: Vec<Frame>
+}
+
+priv fn compound_matches(compound: Compound, frame: Frame) -> bool {
+    if compound.name is .Some(name) && name != frame.name { return false }
+    if compound.id is .Some(id) {
+        let .Some(own) = frame.id else { return false }
+        if own != id { return false }
+    }
+    compound.classes.all { class => frame.classes.contains(class) }
+}
+
+/// Whether `selector` matches the innermost frame of `stack`.
+priv fn selector_matches(selector: [Compound], stack: [Frame]) -> bool {
+    if selector.is_empty() || stack.is_empty() { return false }
+    let wanted = selector.len() - 1
+    let at = stack.len() - 1
+    if !compound_matches(selector[wanted], stack[at]) { return false }
+    // Each remaining compound must match some ancestor, in order, going outward.
+    while wanted > 0 && at > 0 {
+        at -= 1
+        if compound_matches(selector[wanted - 1], stack[at]) { wanted -= 1 }
+    }
+    wanted == 0
+}
+
+pub fn Cascade.new(sheet: Stylesheet) -> Cascade { Cascade { sheet, stack: [] } }
+
+/// Enters a child of the current element and returns its computed style.
+pub fn Cascade.enter(mut cascade: Cascade, element: Element) -> Style { cascade.enter_aligned(element, .None) }
+
+/// Enters a table cell whose column sets `align` in the body. The alignment
+/// replaces the inherited `text-align`, and any rule that sets `text-align`
+/// on the cell replaces the alignment.
+pub fn Cascade.enter_aligned(mut cascade: Cascade, element: Element, align: Option<TextAlign>) -> Style {
+    let depth = cascade.stack.len()
+    let style = if depth == 0 { initial_style() } else { inherited_style(cascade.stack[depth - 1].style) }
+    let parent_font_size = style.font_size
+    if align is .Some(wanted) { style.text_align = wanted }
+    cascade.stack.push(Frame {
+        name: element.name.to_owned()
+        id: if element.id is .Some(id) { .Some(id.to_owned()) } else { .None }
+        classes: element.classes.to_vec()
+        style: initial_style()
+    })
+
+    let sheet = cascade.sheet
+    let matched = [i for i in 0..sheet.rules.len() if selector_matches(sheet.rules[i].selector, cascade.stack)]
+    matched.sort_by { a, b => sheet.rules[a].specificity.cmp(sheet.rules[b].specificity).then(a.cmp(b)) }
+    let blocks: Vec<[Decl]> = []
+    for i in matched {
+        let block: [Decl] = sheet.blocks[sheet.rules[i].block]
+        blocks.push(block)
+    }
+
+    apply_all(mut style, parent_font_size, blocks)
+    cascade.stack[depth].style = style.clone()
+    style
+}
+
+/// Leaves the element entered last. Outside every element it does nothing.
+pub fn Cascade.leave(mut cascade: Cascade) { cascade.stack.truncate(cascade.stack.len().saturating_sub(1)) }
+
+/// The text style of a margin box: the style of `body`, with the box's own
+/// declarations applied.
+pub fn Stylesheet.margin_box_style(sheet: Stylesheet, margin_box: MarginBox) -> Style {
+    let cascade = Cascade.new(sheet)
+    let body = cascade.enter(Element { name: "body", id: .None, classes: [] })
+    let style = inherited_style(body)
+    let decls: [Decl] = margin_box.decls
+    apply_all(mut style, body.font_size, [decls])
+    style
+}
+
+/// Applies blocks of declarations in order, later ones winning.
+priv fn apply_all(mut style: Style, parent_font_size: i64, blocks: [[Decl]]) {
+    // Font size first, because `em` in every other property refers to it.
+    for block in blocks {
+        for decl in block {
+            if decl is .FontSize(length) { style.font_size = resolve_length(length, parent_font_size, parent_font_size) }
+        }
+    }
+    for block in blocks {
+        for decl in block { apply(mut style, decl) }
+    }
+}
+
+priv fn apply(mut style: Style, decl: Decl) {
+    let em = style.font_size
+    match decl {
+        .FontSize(_) => {}
+        .FontFamily(names) => { style.font_family = names.clone() }
+        .FontWeight(weight) => { style.font_weight = weight }
+        .Italic(italic) => { style.italic = italic }
+        .Features(features) => { style.features = features.clone() }
+        .LineHeightNumber(scaled) => { style.line_height = .Number(scaled) }
+        .LineHeightLength(length) => { style.line_height = .Length(resolve_length(length, em, 0)) }
+        .Color(color) => { style.color = color }
+        .Direction(direction) => { style.direction = direction }
+        .TextAlign(align) => { style.text_align = align }
+        .TextIndent(length) => { style.text_indent = resolve_length(length, em, 0) }
+        .Decoration { under, through } => {
+            style.underline = under
+            style.line_through = through
+        }
+        .Orphans(n) => { style.orphans = n }
+        .Widows(n) => { style.widows = n }
+        .ListStyle(list_style) => { style.list_style = list_style }
+        .NumberDecimal(mark) => { style.number_marks.decimal = mark.clone() }
+        .NumberGroup(mark) => { style.number_marks.group = mark.clone() }
+        .NumberMinus(mark) => { style.number_marks.minus = mark.clone() }
+        .Background(color) => { style.background = color }
+        .Margin { side, length } => set_side(mut style.margin, side, resolved(length, em))
+        .Padding { side, length } => set_side(mut style.padding, side, resolve_length(length, em, 0))
+        .Border { side, border } => {
+            let computed: Option<Border> = .None
+            if border is .Some(b) { computed = .Some(Border { width: resolve_length(b.width, em, 0), color: b.color }) }
+            set_side(mut style.border, side, computed)
+        }
+        .Width(length) => { style.width = computed_size(length, em) }
+        .Height(length) => { style.height = computed_size(length, em) }
+        .BreakBefore(value) => { style.break_before = value }
+        .BreakAfter(value) => { style.break_after = value }
+        .BreakInsideAvoid(avoid) => { style.break_inside_avoid = avoid }
+        .PageLabel(label) => { style.page_label = .Some(label) }
+        .ColumnCount(count) => { style.column_count = count }
+        .ColumnGap(length) => { style.column_gap = resolved(length, em) }
+        .ColumnBalance(balance) => { style.column_balance = balance }
+        .ColumnSpanAll(all) => { style.column_span_all = all }
+    }
+}
+
+/// The units of a length that may be missing.
+priv fn resolved(length: Option<Length>, em: i64) -> Option<i64> {
+    if length is .Some(written) { .Some(resolve_length(written, em, 0)) } else { .None }
+}
+
+priv fn computed_size(length: Option<Length>, em: i64) -> Size {
+    let .Some(written) = length else { return .Auto }
+    if written.unit is .Percent { .Percent(written.scaled) } else { .Length(resolve_length(written, em, 0)) }
+}

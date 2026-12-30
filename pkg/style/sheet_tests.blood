@@ -14,6 +14,20 @@ priv fn sheet_error(css: str) -> (str, u64) {
     }
 }
 
+/// Enters an element with no id and no classes.
+priv fn enter_plain(mut cascade: Cascade, name: str) -> Style {
+    cascade.enter(Element { name, id: .None, classes: [] })
+}
+
+/// Enters an element with one class.
+priv fn enter_classed(mut cascade: Cascade, name: str, class: str) -> Style {
+    let classes: Vec<str> = [class.clone()]
+    cascade.enter(Element { name, id: .None, classes })
+}
+
+/// The colour with the same amount of red, green and blue.
+priv fn grey(level: u8) -> pmd.Rgb { pmd.Rgb { r: level, g: level, b: level } }
+
 test "default stylesheet matches the spec" {
     provide { std.sys.SystemFs } {
         // Section 9 of `LAYOUT.md` holds the same text.
@@ -27,6 +41,208 @@ test "default page is A4 with 25mm margins" {
     assert sheet.page.height == 841_890
     assert sheet.page.margin_top == 70_866
     assert sheet.page.margin_left == 70_866
+}
+
+test "lengths convert exactly and round half up" {
+    let sheet = sheet_of("p { margin-top: 1in; margin-bottom: 4px; padding-top: 1mm; padding-bottom: 0.0005pt; text-indent: -1.5em; }")?
+    let cascade = Cascade.new(sheet)
+    let _ = enter_plain(mut cascade, "body")
+    let p = enter_plain(mut cascade, "p")
+    assert p.margin.top == .Some(72_000)
+    assert p.margin.bottom == .Some(3_000)
+    // One millimetre is 2834.65 units.
+    assert p.padding.top == 2_835
+    // Half a unit rounds up.
+    assert p.padding.bottom == 1
+    // The font of the body has 11pt.
+    assert p.text_indent == -16_500
+}
+
+test "the marks of a number are inherited and shape how it is shown" {
+    let sheet = sheet_of("table { number-decimal: \",\"; number-group: \".\"; number-minus: \"\u{2212}\"; }\ntd { number-group: none; }")?
+    let cascade = Cascade.new(sheet)
+    let body = enter_plain(mut cascade, "body").number_marks
+    assert body.show("-1238.50") == "-1238.50"
+    let table = enter_plain(mut cascade, "table").number_marks
+    assert table.show("-1238.50") == "\u{2212}1.238,50"
+    assert table.show("1234567") == "1.234.567"
+    assert table.show("123456.789000") == "123.456,789000"
+    assert table.show("999") == "999"
+    assert table.show("0.5") == "0,5"
+    let th = enter_plain(mut cascade, "th").number_marks
+    // They are inherited.
+    assert th == table
+    cascade.leave()
+    let td = enter_plain(mut cascade, "td").number_marks
+    assert td.show("-1238.50") == "\u{2212}1238,50"
+
+    for style in [
+        "p { number-decimal: none; }",
+        "p { number-decimal: \"\"; }",
+        "p { number-decimal: ,; }",
+        "p { number-group: \"\"; }",
+        "p { number-minus: minus; }",
+        "p { number-group: \"0\"; }",
+        "p { number-decimal: \"\u{0662}\"; }",
+        "p { number-minus: \"\u{7}\"; }",
+    ] {
+        assert sheet_error(style) == ("bad-style", 10)
+    }
+}
+
+test "a block can ask for columns and a child for all of them" {
+    let sheet = sheet_of(".two { column-count: 2; }\n.three { column-count: 3; column-gap: 2em; column-fill: auto; }\nh2 { font-size: 20pt; column-span: all; break-before: column; }")?
+    let cascade = Cascade.new(sheet)
+    let body = enter_plain(mut cascade, "body")
+    assert body.column_count == 1
+    assert body.column_balance
+    assert !body.column_span_all
+    let two = enter_classed(mut cascade, "div", "two")
+    // `normal` is one em of the block.
+    assert two.column_count == 2
+    assert two.gap() == 11_000
+    let p = enter_plain(mut cascade, "p")
+    // Columns are not inherited.
+    assert p.column_count == 1
+    cascade.leave()
+    let h2 = enter_plain(mut cascade, "h2")
+    assert h2.column_span_all
+    assert h2.break_before == .Column
+    cascade.leave()
+    cascade.leave()
+    let three = enter_classed(mut cascade, "div", "three")
+    assert three.column_count == 3
+    assert three.gap() == 22_000
+    assert !three.column_balance
+
+    for style in [
+        "p { column-count: 0; }",
+        "p { column-count: auto; }",
+        "p { column-count: 1.5; }",
+        "p { column-count: -2; }",
+        "p { column-gap: -1pt; }",
+        "p { column-gap: 10%; }",
+        "p { column-fill: balance-all; }",
+        "p { column-span: 2; }",
+        "p { column-width: 60mm; }",
+        "p { columns: 2; }",
+        "p { column-rule: 1pt solid #000; }",
+        "p { break-inside: avoid-column; }",
+    ] {
+        assert sheet_error(style) == ("bad-style", 10)
+    }
+}
+
+test "a page label has a style and a first number" {
+    let sheet = sheet_of(".front { page-label: lower-roman; }\n.main { page-label: decimal 7; }")?
+    let cascade = Cascade.new(sheet)
+    assert enter_plain(mut cascade, "body").page_label == .None
+    let front = enter_classed(mut cascade, "note", "front")
+    assert front.page_label == .Some(PageLabel { style: .LowerRoman, start: 1 })
+    // It is not inherited.
+    assert enter_plain(mut cascade, "p").page_label == .None
+    cascade.leave()
+    cascade.leave()
+    let main = enter_classed(mut cascade, "note", "main")
+    assert main.page_label == .Some(PageLabel { style: .Decimal, start: 7 })
+
+    for bad in ["greek", "decimal 0", "decimal -1", "decimal 1 2", "decimal +3", "7"] {
+        assert sheet_error("p { page-label: $bad; }") == ("bad-style", 10)
+    }
+}
+
+test "defaults inherit and reset" {
+    let sheet = Stylesheet.new(.None)?
+    let cascade = Cascade.new(sheet)
+    let body = enter_plain(mut cascade, "body")
+    assert body.font_size == 11_000
+    assert body.line() == 15_400
+    let h1 = enter_plain(mut cascade, "h1")
+    assert h1.font_size == 22_000
+    assert h1.font_weight == 700
+    assert h1.line() == 26_400
+    assert h1.margin.top == .Some(30_800)
+    assert h1.margin.bottom == .Some(13_200)
+    assert h1.break_after == .Avoid
+    assert h1.break_inside_avoid
+    let em = enter_plain(mut cascade, "em")
+    assert em.italic
+    // The weight is the one of the heading.
+    assert em.font_weight == 700
+    // Margins are not inherited.
+    assert em.margin.top == .Some(0)
+    cascade.leave()
+    cascade.leave()
+    let p = enter_plain(mut cascade, "p")
+    assert p.font_size == 11_000
+    assert p.margin.top == .Some(8_800)
+}
+
+test "specificity then order decides" {
+    let sheet = sheet_of("p { color: #111; } .lead { color: #222; } p.lead { color: #333; } #x { color: #444; }
+             blockquote p { color: #555; } p { text-indent: 2pt; } p { text-indent: 3pt; }")?
+    let cascade = Cascade.new(sheet)
+    let _ = enter_plain(mut cascade, "body")
+    assert enter_plain(mut cascade, "p").color == grey(0x11)
+    cascade.leave()
+    let lead = enter_classed(mut cascade, "p", "lead")
+    assert lead.color == grey(0x33)
+    assert lead.text_indent == 3_000
+    cascade.leave()
+    let classes: Vec<str> = ["lead"]
+    assert cascade.enter(Element { name: "p", id: .Some("x"), classes }).color == grey(0x44)
+    cascade.leave()
+    let _ = enter_plain(mut cascade, "blockquote")
+    let _ = enter_plain(mut cascade, "note")
+    // Any descendant is meant, not only a child.
+    assert enter_plain(mut cascade, "p").color == grey(0x55)
+}
+
+test "a line runs under text, through it or both" {
+    let sheet = sheet_of("h1 { text-decoration: line-through underline; } h1 em { text-decoration: none; }")?
+    let cascade = Cascade.new(sheet)
+    assert lines_of(enter_plain(mut cascade, "body")) == (false, false)
+    assert lines_of(enter_plain(mut cascade, "p")) == (false, false)
+    // Struck text has a line through it, and what is in it inherits it.
+    assert lines_of(enter_plain(mut cascade, "del")) == (false, true)
+    assert lines_of(enter_plain(mut cascade, "strong")) == (false, true)
+    cascade.leave()
+    // The value is set as a whole: a link in struck text has both lines
+    // because the default stylesheet says so, and so has struck text in a
+    // link.
+    assert lines_of(enter_plain(mut cascade, "a")) == (true, true)
+    cascade.leave()
+    cascade.leave()
+    assert lines_of(enter_plain(mut cascade, "a")) == (true, false)
+    assert lines_of(enter_plain(mut cascade, "del")) == (true, true)
+    cascade.leave()
+    cascade.leave()
+    cascade.leave()
+    // Both lines in one rule, in either order, and `none` for neither.
+    assert lines_of(enter_plain(mut cascade, "h1")) == (true, true)
+    assert lines_of(enter_plain(mut cascade, "em")) == (false, false)
+    for bad in ["overline", "underline underline", "none underline", ""] {
+        assert sheet_error("p { text-decoration: $bad; }") == ("bad-style", 10)
+    }
+}
+
+/// Whether a line runs under the text, and whether one runs through it.
+priv fn lines_of(style: Style) -> (bool, bool) { (style.underline, style.line_through) }
+
+test "fonts and pages" {
+    let sheet = sheet_of("/* fonts */ @font-face { font-family: \"Plex\"; src: url(asset:plex-bold); font-weight: bold; }
+             @page { size: letter landscape; margin: 1in 20mm; }
+             body { font-family: \"Plex\", \"Other\"; font-feature-settings: \"tnum\", \"liga\" 0; }")?
+    let face = FontFace { line: 10, family: "Plex", asset: "plex-bold", weight: 700, italic: false }
+    assert sheet.fonts == [face]
+    assert sheet.page.width == 792_000
+    assert sheet.page.height == 612_000
+    assert sheet.page.margin_top == 72_000
+    assert sheet.page.margin_right == 56_693
+    let cascade = Cascade.new(sheet)
+    let body = enter_plain(mut cascade, "body")
+    assert body.font_family == ["Plex", "Other"]
+    assert body.features == [pmd.Feature { tag: b"tnum", value: 1 }, pmd.Feature { tag: b"liga", value: 0 }]
 }
 
 test "anything outside the subset is an error" {
@@ -43,6 +259,29 @@ test "anything outside the subset is an error" {
     assert sheet_error("@media print { p { color: #000; } }") == ("bad-style", 10)
     assert sheet_error("@font-face { font-family: \"X\"; }") == ("bad-style", 10)
     assert sheet_error("p { @top-left { content: \"x\"; } }") == ("bad-style", 10)
+}
+
+test "margin boxes hold content and text style" {
+    let sheet = sheet_of("body { font-size: 10pt; color: #333; }\n@page {\n  margin: 20mm;\n  @top-right { content: meta(title); font-size: 0.8em; }\n@bottom-center { content: \"Page \" counter(page) \" of \" counter(pages, upper-roman); color: #777; }\n}")?
+    assert sheet.page.margin_top == 56_693
+
+    let .Some(title) = sheet.margin_box(.TopRight, false) else { fail pmd.Error.new(0, "no-box", "top right") }
+    assert title.line == 13
+    assert title.content == [ContentPart.Meta("title")]
+    // The rest of its style is the body's, and its em is the body's font size.
+    let style = sheet.margin_box_style(title)
+    assert style.font_size == 8_000
+    assert style.color == grey(0x33)
+
+    let .Some(footer) = sheet.margin_box(.BottomCenter, false) else { fail pmd.Error.new(0, "no-box", "bottom center") }
+    assert footer.content == [
+        ContentPart.Text("Page "),
+        ContentPart.Page(.None),
+        ContentPart.Text(" of "),
+        ContentPart.Pages(.Some(.UpperRoman)),
+    ]
+    assert sheet.margin_box_style(footer).color == grey(0x77)
+    assert sheet.margin_box(.TopLeft, false).is_none()
 }
 
 test "the first page and later rules replace margin boxes" {

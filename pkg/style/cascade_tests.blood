@@ -1,0 +1,172 @@
+namespace pmd.style
+
+/// Enters the elements of a path such as `body note.a p#x`, and gives the
+/// style of the last one.
+priv fn enter_path(mut cascade: Cascade, path: str) -> Style fails { pmd.Error } {
+    let compounds = parse_selector(path) catch { e => fail pmd.Error.new(0, "bad-path", e.message) }
+    let style = initial_style()
+    for compound in compounds {
+        let name: view str = compound.name ?? ""
+        style = if compound.id is .Some(id) {
+            cascade.enter(Element { name, id: .Some(id), classes: compound.classes })
+        } else {
+            cascade.enter(Element { name, id: .None, classes: compound.classes })
+        }
+    }
+    style
+}
+
+/// The style of the last element of a path in a style section.
+priv fn style_at(css: str, path: str) -> Style fails { pmd.Error } {
+    let sheet = sheet_of(css)?
+    let cascade = Cascade.new(sheet)
+    enter_path(mut cascade, path)?
+}
+
+test "each property sets its own part of the style" {
+    // The default stylesheet says nothing about an element `x`.
+    let plain = style_at("", "body x")?
+    let red = pmd.Rgb { r: 0xff, g: 0, b: 0 }
+    let line = Border { width: 2_000, color: red }
+    let marks = plain.number_marks.clone()
+    let cases: Vec<(str, Style)> = [
+        ("font-family: \"A\", \"B\"", Style { font_family: ["A", "B"], ..plain.clone() }),
+        ("font-weight: 900", Style { font_weight: 900, ..plain.clone() }),
+        ("font-style: italic", Style { italic: true, ..plain.clone() }),
+        ("font-feature-settings: \"tnum\"", Style { features: [pmd.Feature { tag: b"tnum", value: 1 }], ..plain.clone() }),
+        ("line-height: 2", Style { line_height: .Number(20_000), ..plain.clone() }),
+        ("line-height: 2em", Style { line_height: .Length(22_000), ..plain.clone() }),
+        ("color: #f00", Style { color: red, ..plain.clone() }),
+        ("direction: rtl", Style { direction: .Rtl, ..plain.clone() }),
+        ("text-align: justify", Style { text_align: .Justify, ..plain.clone() }),
+        ("text-indent: -1em", Style { text_indent: -11_000, ..plain.clone() }),
+        ("text-decoration: underline", Style { underline: true, ..plain.clone() }),
+        ("text-decoration: line-through", Style { line_through: true, ..plain.clone() }),
+        ("orphans: 5", Style { orphans: 5, ..plain.clone() }),
+        ("widows: 6", Style { widows: 6, ..plain.clone() }),
+        ("list-style-type: none", Style { list_style: .None, ..plain.clone() }),
+        ("number-decimal: \",\"", Style { number_marks: NumberMarks { decimal: ",", ..marks.clone() }, ..plain.clone() }),
+        ("number-group: \"'\"", Style { number_marks: NumberMarks { group: "'", ..marks.clone() }, ..plain.clone() }),
+        ("number-minus: \"~\"", Style { number_marks: NumberMarks { minus: "~", ..marks.clone() }, ..plain.clone() }),
+        ("background-color: #f00", Style { background: .Some(red), ..plain.clone() }),
+        ("margin-top: 1em", Style { margin: Sides { top: .Some(11_000), ..plain.margin }, ..plain.clone() }),
+        ("margin-bottom: 1pt", Style { margin: Sides { bottom: .Some(1_000), ..plain.margin }, ..plain.clone() }),
+        ("margin-inline-start: auto", Style { margin: Sides { start: .None, ..plain.margin }, ..plain.clone() }),
+        ("margin-inline-end: -1pt", Style { margin: Sides { end: .Some(-1_000), ..plain.margin }, ..plain.clone() }),
+        ("padding-top: 1em", Style { padding: Sides { top: 11_000, ..plain.padding }, ..plain.clone() }),
+        ("padding-bottom: 1pt", Style { padding: Sides { bottom: 1_000, ..plain.padding }, ..plain.clone() }),
+        ("padding-inline-start: 2pt", Style { padding: Sides { start: 2_000, ..plain.padding }, ..plain.clone() }),
+        ("padding-inline-end: 3pt", Style { padding: Sides { end: 3_000, ..plain.padding }, ..plain.clone() }),
+        ("border: 2pt solid #f00", Style { border: Sides.all(Option<Border>.Some(line)), ..plain.clone() }),
+        ("border-top: 2pt solid #f00", Style { border: Sides { top: .Some(line), ..plain.border }, ..plain.clone() }),
+        ("width: 50%", Style { width: .Percent(500_000), ..plain.clone() }),
+        ("width: 2em", Style { width: .Length(22_000), ..plain.clone() }),
+        ("height: 3pt", Style { height: .Length(3_000), ..plain.clone() }),
+        ("break-before: page", Style { break_before: .Page, ..plain.clone() }),
+        ("break-after: column", Style { break_after: .Column, ..plain.clone() }),
+        ("break-inside: avoid", Style { break_inside_avoid: true, ..plain.clone() }),
+        ("page-label: upper-roman 3", Style { page_label: .Some(PageLabel { style: .UpperRoman, start: 3 }), ..plain.clone() }),
+        ("column-count: 3", Style { column_count: 3, ..plain.clone() }),
+        ("column-gap: 1em", Style { column_gap: .Some(11_000), ..plain.clone() }),
+        ("column-fill: auto", Style { column_balance: false, ..plain.clone() }),
+        ("column-span: all", Style { column_span_all: true, ..plain.clone() }),
+    ]
+    for (text, want) in cases { assert style_at("x { $text; }", "body x")? == want }
+}
+
+test "an em is the font size of the element, whatever comes first" {
+    let style = style_at("x { margin-top: 1em; font-size: 20pt; text-indent: 1em; } x { width: 2em; font-size: 2em; }", "body x")?
+    // The later size wins, and its own `em` is the size of the element around.
+    assert style.font_size == 22_000
+    assert style.margin.top == .Some(22_000)
+    assert style.text_indent == 22_000
+    assert style.width == .Length(44_000)
+    // Sizes multiply on the way in.
+    assert style_at("x { font-size: 50%; }", "body x x x")?.font_size == 1_375
+    // A product of more than 64 bits is cut to them.
+    assert style_at("x { font-size: 999999999.9999em; }", "body x x x")?.font_size == -1_594_419_300_977_455_796
+}
+
+test "a selector finds its ancestors in order, going outward" {
+    let cases: Vec<(str, str, bool)> = [
+        ("p", "body p", true),
+        ("p", "body p em", false),
+        ("body em", "body p em", true),
+        ("note li p", "body note ul li p", true),
+        ("li note p", "body note ul li p", false),
+        ("p p", "body p", false),
+        ("p p", "body p em p", true),
+        ("p p p", "body p em p", false),
+        (".a .b p", "body x.a x.b p", true),
+        (".a .b p", "body x.b x.a p", false),
+        // The nearest match may be too near, and the next one is taken.
+        ("note .a p", "body note.a note.a p", true),
+        (".a .a p", "body x.a p", false),
+        ("x.a.b#c", "body x#c.b.d.a", true),
+        ("x.a.b#c", "body x#c.a", false),
+        ("x.a.b#c", "body x.a.b", false),
+        ("x.a.b#c", "body x#d.a.b", false),
+        ("#c x", "body y#c x", true),
+        ("x.A", "body x.a", false),
+    ]
+    // The property is not inherited, so only a match of the last element sets it.
+    for (selector, path, found) in cases {
+        assert style_at("$selector { break-inside: avoid; }", path)?.break_inside_avoid == found
+    }
+}
+
+test "a rule is preferred by its ids, then its classes, then its types" {
+    // Each selector is more specific than the ones after it.
+    let selectors = ["#c", "body .a.b", ".a.b", "body note x.a", "note x.a", "x.a", ".a", "body note x", "note x", "x"]
+    for strong in 0..selectors.len() {
+        for weak in strong + 1..selectors.len() {
+            let css = "${selectors[strong]} { widows: 9; } ${selectors[weak]} { widows: 1; }"
+            assert style_at(css, "body note x#c.a.b")?.widows == 9
+        }
+    }
+    // Between equals, the later one is.
+    assert style_at("note x { widows: 9; } body x { widows: 1; }", "body note x")?.widows == 1
+}
+
+test "a cell has the alignment of its column unless a rule sets one" {
+    let sheet = sheet_of("table { text-align: center; } td.a { text-align: justify; }")?
+    let cascade = Cascade.new(sheet)
+    assert enter_path(mut cascade, "body table tr")?.text_align == .Center
+    assert cascade.enter_aligned(Element { name: "td", id: .None, classes: [] }, .None).text_align == .Center
+    cascade.leave()
+    assert cascade.enter_aligned(Element { name: "td", id: .None, classes: [] }, .Some(.End)).text_align == .End
+    // What is in the cell inherits it.
+    assert enter_plain(mut cascade, "em").text_align == .End
+    cascade.leave()
+    cascade.leave()
+    let classes: Vec<str> = ["a"]
+    assert cascade.enter_aligned(Element { name: "td", id: .None, classes }, .Some(.End)).text_align == .Justify
+}
+
+test "leaving an element goes back to the one around it" {
+    let sheet = sheet_of("body { widows: 3; } note { widows: 4; } note p { orphans: 7; }")?
+    let cascade = Cascade.new(sheet)
+    assert enter_path(mut cascade, "body note")?.widows == 4
+    let inside = enter_plain(mut cascade, "p")
+    assert (inside.widows, inside.orphans) == (4, 7)
+    cascade.leave()
+    cascade.leave()
+    let outside = enter_plain(mut cascade, "p")
+    assert (outside.widows, outside.orphans) == (3, 2)
+    // Outside every element there is nothing to leave.
+    for _ in 0..4 { cascade.leave() }
+    assert enter_plain(mut cascade, "p").widows == 2
+}
+
+test "a margin box starts from the style of the body" {
+    let sheet = sheet_of("body { font-size: 10pt; font-weight: 700; margin-top: 5pt; widows: 4; }
+        @page { @top-left { font-size: 150%; line-height: 2em; content: \"a\"; } }")?
+    let .Some(margin_box) = sheet.margin_box(.TopLeft, true) else { fail pmd.Error.new(0, "no-box", "top left") }
+    let style = sheet.margin_box_style(margin_box)
+    assert style.font_size == 15_000
+    assert style.line_height == .Length(30_000)
+    assert style.font_weight == 700
+    assert style.widows == 4
+    // The margins of the body are its own.
+    assert style.margin.top == .Some(0)
+}
