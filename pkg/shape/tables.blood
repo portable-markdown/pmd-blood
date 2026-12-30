@@ -275,6 +275,10 @@ priv fn class_among_ranges(table: [u8], classes: GlyphClasses, size: u64, glyph:
 /// A rough note of which glyphs are in a set. A glyph that the note does not
 /// have is not in the set. Most rules are about few glyphs, so this saves most
 /// searches.
+///
+/// Which other glyphs the note has makes a difference in one case only: after a
+/// limit was reached, [[go_backward]] does not go past the first glyph that the
+/// note has. So the note is the same one that other shapers use.
 @derive(Copy, Eq, Show, Default)
 priv struct GlyphNote {
     /// One bit for each rest of the glyph by 64, and by 64 after a division.
@@ -286,7 +290,7 @@ priv struct GlyphNote {
 @inline
 priv fn may_have_glyph(note: GlyphNote, glyph: u32) -> bool {
     note.by_one >> (glyph & 63) & (note.by_sixteen >> (glyph >> 4 & 63))
-        & (note.by_many >> (glyph >> 9 & 63)) & 1 != 0
+        & (note.by_many >> (glyph >> 6 & 63)) & 1 != 0
 }
 
 /// The note of all glyphs that are in one of two sets.
@@ -303,7 +307,7 @@ priv fn note_with_glyph(note: GlyphNote, glyph: u32) -> GlyphNote {
     GlyphNote {
         by_one: note.by_one | one << (glyph & 63)
         by_sixteen: note.by_sixteen | one << (glyph >> 4 & 63)
-        by_many: note.by_many | one << (glyph >> 9 & 63)
+        by_many: note.by_many | one << (glyph >> 6 & 63)
     }
 }
 
@@ -316,17 +320,17 @@ priv fn note_of_coverage(table: [u8], coverage: Coverage) -> GlyphNote {
     let note = GlyphNote.default()
     for i in 0..coverage.count.to_u64() {
         let (first, last) = glyphs_of_part(table, coverage, i)
-        if last < first { continue }
         note.by_one |= bits_between(first, last)
         note.by_sixteen |= bits_between(first >> 4, last >> 4)
-        note.by_many |= bits_between(first >> 9, last >> 9)
+        note.by_many |= bits_between(first >> 6, last >> 6)
     }
     note
 }
 
-/// The bits for the rests by 64 of the numbers from `first` to `last`.
+/// The bits for the rests by 64 of the numbers from `first` to `last`, and all
+/// of them if these are the wrong way round.
 priv fn bits_between(first: u32, last: u32) -> u64 {
-    if last - first >= 63 { return std.u64.MAX }
+    if last < first || last - first >= 63 { return std.u64.MAX }
     let from: u64 = std.u64.MAX << (first & 63)
     let to: u64 = std.u64.MAX >> (63 - (last & 63))
     if first & 63 <= last & 63 { from & to } else { from | to }

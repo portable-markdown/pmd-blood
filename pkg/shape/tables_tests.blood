@@ -148,4 +148,8 @@ test "a note has all glyphs of its coverage" {
     let found: Vec<u32> = [g for g in 0..last if may_have_glyph(note, g)]
     assert found == [3, 700]
     assert !may_have_glyph(GlyphNote.default(), 0)
+    // A range that ends before it starts is noted as many glyphs.
+    let reversed = table_words([2, 1, 9, 5, 0])
+    note = note_of_coverage(reversed, coverage_at(reversed, 0))
+    assert [g for g in 0..last if may_have_glyph(note, g)] == [g.to_u32() for g in 0..16]
 }
