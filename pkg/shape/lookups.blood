@@ -172,6 +172,7 @@ priv fn read_subtable(table: [u8], at: u64, lookup_type: u64, is_gsub: bool) -> 
     let size = size_in(subtable)
     let fields = fields_at(subtable)
     let coverage_offset = at + 2
+    let coverage_offset_size = offset_size(subtable)
     let is_whole = match kind {
         .SingleList => is_whole_list(table, fields, size, size)
         .ReverseChain => {
@@ -187,8 +188,9 @@ priv fn read_subtable(table: [u8], at: u64, lookup_type: u64, is_gsub: bool) -> 
         }
         .ContextCoverages => {
             coverage_offset = at + 6
+            coverage_offset_size = size
             let count = std.bytes.load_u16_be(table, at + 2).to_u64()
-            count != 0 && coverage_offset + 2 * count <= table.len()
+            count != 0 && coverage_offset + size * count <= table.len()
         }
         .ChainCoverages => {
             let input = list_end(table, at + 2, size)
@@ -198,7 +200,7 @@ priv fn read_subtable(table: [u8], at: u64, lookup_type: u64, is_gsub: bool) -> 
         _ => true
     }
     if !is_whole { return .None }
-    subtable.coverage = coverage_of_offset(table, at, coverage_offset, offset_size(subtable))
+    subtable.coverage = coverage_of_offset(table, at, coverage_offset, coverage_offset_size)
     if subtable.coverage.kind is .Missing { return .None }
     .Some(subtable)
 }
@@ -234,6 +236,7 @@ priv fn usual_formats(lookup_type: u64, is_gsub: bool) -> u64 {
 
 priv fn has_wide_form(kind: SubtableKind) -> bool {
     kind is .SingleDelta | .SingleList | .Multiple | .Alternate | .Ligature | .ReverseChain
+        | .ContextGlyphs | .ContextClasses | .ContextCoverages | .ChainGlyphs | .ChainClasses
 }
 
 priv fn subtable_kind(format: u64, lookup_type: u64, is_gsub: bool) -> Option<SubtableKind> {

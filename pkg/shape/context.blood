@@ -22,23 +22,24 @@ priv struct ContextRule {
 /// How long a record is.
 priv const RECORD_LEN: u64 = 4
 
-/// Reads the rule at `at`, which has at least the bytes of an empty one.
-priv fn context_rule(table: [u8], at: u64, is_chained: bool) -> ContextRule {
+/// Reads the rule at `at`, which has at least the bytes of an empty one. The
+/// numbers in it have `size` bytes, and its counts have two.
+priv fn context_rule(table: [u8], at: u64, is_chained: bool, size: u64) -> ContextRule {
     let rule = ContextRule.default()
     let count = std.bytes.load_u16_be(table, at).to_u64()
     if !is_chained {
-        rule.input = NumberList { at: at + 4, count: count.saturating_sub(1) }
-        rule.records.at = rule.input.at + 2 * rule.input.count
+        rule.input = NumberList { at: at + 4, count: count.saturating_sub(1), size }
+        rule.records.at = rule.input.at + size * rule.input.count
         rule.records.count = std.bytes.load_u16_be(table, at + 2).to_u64()
         return rule
     }
-    let input = at + 2 + 2 * count
+    let input = at + 2 + size * count
     let .Some(input_count) = number_at(table, input) else { return rule }
-    rule.before = NumberList { at: at + 2, count }
-    rule.input = NumberList { at: input + 2, count: input_count.saturating_sub(1) }
-    let after = rule.input.at + 2 * rule.input.count
-    rule.after = NumberList { at: after + 2, count: number_at(table, after) ?? 0 }
-    let records = rule.after.at + 2 * rule.after.count
+    rule.before = NumberList { at: at + 2, count, size }
+    rule.input = NumberList { at: input + 2, count: input_count.saturating_sub(1), size }
+    let after = rule.input.at + size * rule.input.count
+    rule.after = NumberList { at: after + 2, count: number_at(table, after) ?? 0, size }
+    let records = rule.after.at + size * rule.after.count
     if number_at(table, records) is .Some(record_count) {
         rule.records = NumberList { at: records + 2, count: record_count }
     }
@@ -50,10 +51,15 @@ priv fn is_whole_rule(table: [u8], rule: ContextRule) -> bool {
     rule.records.at != 0 && rule.records.at + RECORD_LEN * rule.records.count <= table.len()
 }
 
-/// What the numbers in the rules of a set stand for.
-@derive(Copy)
-priv struct ContextNumbers {
+/// How the rules of a subtable are written.
+priv struct RuleForm {
+    is_chained: bool
+    /// How many bytes the offset of a rule has.
+    offset_size: u64
+    /// What the numbers in a rule stand for, and how many bytes each has.
     kind: RowKind
+    size: u64 = 2
+    /// The classes for each of the rows of numbers.
     before: GlyphClasses = GlyphClasses {}
     input: GlyphClasses = GlyphClasses {}
     after: GlyphClasses = GlyphClasses {}
@@ -65,13 +71,16 @@ priv fn apply_context_of_glyphs(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     index: u64,
     is_chained: bool,
 ) -> bool {
-    let sets = number_list(source.table, at + 4)
-    let .Some(set) = place_in_list(source.table, at, sets, index) else { return false }
-    apply_rules(source, mut b, mut state, set, ContextNumbers { kind: .Glyphs }, is_chained)
+    let .Some(set) = part_for_glyph(source.table, subtable, index) else { return false }
+    let size = size_in(subtable)
+    // A rule that is not chained has a short offset in a wide subtable too.
+    let offset_size = if is_chained { size } else { NARROW_SIZE }
+    let form = RuleForm { is_chained, offset_size, kind: .Glyphs, size }
+    apply_rules(source, mut b, mut state, set, form)
 }
 
 /// Uses the rules for the current glyph, which are found by its class. The
@@ -80,24 +89,27 @@ priv fn apply_context_of_classes(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     is_chained: bool,
 ) -> bool {
     let table = source.table
-    let numbers = ContextNumbers { kind: .Classes }
-    let sets = at + 6
-    if is_chained {
-        numbers.before = classes_of_offset(table, at, at + 4, 2)
-        numbers.input = classes_of_offset(table, at, at + 6, 2)
-        numbers.after = classes_of_offset(table, at, at + 8, 2)
-        sets = at + 10
+    let at = subtable.at.to_u64()
+    let fields = fields_at(subtable)
+    let far = offset_size(subtable)
+    let size = size_in(subtable)
+    let form = RuleForm { is_chained, offset_size: size, kind: .Classes }
+    let sets = if is_chained {
+        form.before = classes_of_offset(table, at, fields, far)
+        form.input = classes_of_offset(table, at, fields + far, far)
+        form.after = classes_of_offset(table, at, fields + 2 * far, far)
+        list_of_size(table, fields + 3 * far, 2, size)
     } else {
-        numbers.input = classes_of_offset(table, at, at + 4, 2)
+        form.input = classes_of_offset(table, at, fields, far)
+        list_of_size(table, fields + far, size, size)
     }
-    let class = class_of_glyph(table, numbers.input, b.info[b.idx].glyph)
-    let offsets = number_list(table, sets)
-    let .Some(set) = place_in_list(table, at, offsets, class.to_u64()) else { return false }
-    apply_rules(source, mut b, mut state, set, numbers, is_chained)
+    let class = class_of_glyph(table, form.input, b.info[b.idx].glyph)
+    let .Some(set) = place_in_list(table, at, sets, class.to_u64()) else { return false }
+    apply_rules(source, mut b, mut state, set, form)
 }
 
 /// The numbers that stand for a glyph ahead of the current one: among the
@@ -105,11 +117,11 @@ priv fn apply_context_of_classes(
 @derive(Copy)
 priv struct NumbersAhead { input: u32, after: u32 }
 
-priv fn numbers_ahead(table: [u8], numbers: ContextNumbers, glyph: u32) -> NumbersAhead {
-    if numbers.kind is .Glyphs { return NumbersAhead { input: glyph, after: glyph } }
+priv fn numbers_ahead(table: [u8], form: RuleForm, glyph: u32) -> NumbersAhead {
+    if form.kind is .Glyphs { return NumbersAhead { input: glyph, after: glyph } }
     NumbersAhead {
-        input: class_of_glyph(table, numbers.input, glyph)
-        after: class_of_glyph(table, numbers.after, glyph)
+        input: class_of_glyph(table, form.input, glyph)
+        after: class_of_glyph(table, form.after, glyph)
     }
 }
 
@@ -123,11 +135,10 @@ priv fn apply_rules(
     mut b: ShapeBuffer,
     mut state: LookupState,
     set: u64,
-    numbers: ContextNumbers,
-    is_chained: bool,
+    form: RuleForm,
 ) -> bool {
     let table = source.table
-    let offsets = number_list(table, set)
+    let offsets = list_of_size(table, set, 2, form.offset_size)
     if offsets.count == 0 { return false }
     let any = GlyphRow { kind: .Any }
     let ahead: [Option<NumbersAhead>; 2] = [.None, .None]
@@ -138,16 +149,16 @@ priv fn apply_rules(
         let info = b.info[next]
         is_sure = passing(source, state, info, true) is .Never
         if !is_sure { break }
-        ahead[i] = .Some(numbers_ahead(table, numbers, info.glyph))
+        ahead[i] = .Some(numbers_ahead(table, form, info.glyph))
         place = next
     }
-    if !is_sure && numbers.kind is .Classes && ahead[0] is .Some(first) {
-        if !may_want(table, set, offsets, first.input, is_chained) { return false }
+    if !is_sure && form.kind is .Classes && ahead[0] is .Some(first) {
+        if !may_want(table, set, offsets, first.input, form.is_chained) { return false }
     }
     for i in 0..offsets.count {
-        let at = set + std.bytes.load_u16_be(table, offsets.at + 2 * i).to_u64()
-        if at + least_rule_len(is_chained) > table.len() { continue }
-        let rule = context_rule(table, at, is_chained)
+        let at = set + number_in_list(table, offsets, i).to_u64()
+        if at + least_rule_len(form.is_chained) > table.len() { continue }
+        let rule = context_rule(table, at, form.is_chained, form.size)
         if is_sure && ahead[0] is .Some(first) {
             if !fits_ahead(table, rule, first, ahead[1]) { continue }
         }
@@ -156,11 +167,11 @@ priv fn apply_rules(
         if is_sure && ahead[0] is .None && rule.input.count + rule.after.count > 0 { continue }
         if !b.ok { return false }
         let rows = ContextRows {
-            before: row_of_numbers(numbers.kind, numbers.before, rule.before)
-            input: row_of_numbers(numbers.kind, numbers.input, rule.input)
-            after: row_of_numbers(numbers.kind, numbers.after, rule.after)
+            before: row_of_numbers(form.kind, form.before, rule.before)
+            input: row_of_numbers(form.kind, form.input, rule.input)
+            after: row_of_numbers(form.kind, form.after, rule.after)
         }
-        if apply_rule(source, mut b, mut state, rows, rule.records, is_chained) { return true }
+        if apply_rule(source, mut b, mut state, rows, rule.records, form.is_chained) { return true }
     }
     false
 }
@@ -179,9 +190,9 @@ priv fn may_want(
     is_chained: bool,
 ) -> bool {
     for i in 0..offsets.count {
-        let at = set + std.bytes.load_u16_be(table, offsets.at + 2 * i).to_u64()
+        let at = set + number_in_list(table, offsets, i).to_u64()
         if at + least_rule_len(is_chained) > table.len() { return true }
-        let input = context_rule(table, at, is_chained).input
+        let input = context_rule(table, at, is_chained, NARROW_SIZE).input
         if input.count == 0 { return true }
         let .Some(wanted) = number_at(table, input.at) else { return true }
         if wanted & 63 == class.to_u64() & 63 { return true }
@@ -199,17 +210,22 @@ priv fn fits_ahead(
 ) -> bool {
     // A rule about one glyph goes on with those after it.
     let is_first = if rule.input.count > 0 {
-        number_at(table, rule.input.at) == .Some(first.input.to_u64())
+        rule_wants(table, rule.input, 0, first.input)
     } else {
-        rule.after.count == 0 || number_at(table, rule.after.at) == .Some(first.after.to_u64())
+        rule.after.count == 0 || rule_wants(table, rule.after, 0, first.after)
     }
     let .Some(next) = second else { return is_first }
     if !is_first { return false }
-    if rule.input.count > 1 {
-        return number_at(table, rule.input.at + 2) == .Some(next.input.to_u64())
-    }
+    if rule.input.count > 1 { return rule_wants(table, rule.input, 1, next.input) }
     let i = 1 - rule.input.count
-    rule.after.count <= i || number_at(table, rule.after.at + 2 * i) == .Some(next.after.to_u64())
+    rule.after.count <= i || rule_wants(table, rule.after, i, next.after)
+}
+
+/// Whether a list in a rule has `number` at this index. The table may end before
+/// the list does.
+priv fn rule_wants(table: [u8], list: NumberList, index: u64, number: u32) -> bool {
+    let at = list.at + list.size * index
+    at + list.size <= table.len() && number_of_size(table, at, list.size) == number
 }
 
 /// The rows of a rule: for the glyphs before, for those that the rule is about
@@ -217,7 +233,7 @@ priv fn fits_ahead(
 priv struct ContextRows { before: GlyphRow, input: GlyphRow, after: GlyphRow }
 
 priv fn row_of_numbers(kind: RowKind, classes: GlyphClasses, list: NumberList) -> GlyphRow {
-    GlyphRow { kind, classes, at: list.at, count: list.count }
+    GlyphRow { kind, classes, at: list.at, size: list.size, count: list.count }
 }
 
 /// Uses the one rule of a subtable that has a coverage for each glyph.
@@ -225,30 +241,32 @@ priv fn apply_context_of_coverages(
     source: LookupSource,
     mut b: ShapeBuffer,
     mut state: LookupState,
-    at: u64,
+    subtable: Subtable,
     is_chained: bool,
 ) -> bool {
     let table = source.table
+    let at = subtable.at.to_u64()
+    let size = size_in(subtable)
     let none = GlyphRow { kind: .Coverages }
     let rows = ContextRows { before: none, input: none, after: none }
     let records = NumberList.default()
     if is_chained {
-        let input = list_end(table, at + 2, 2)
-        let after = list_end(table, input, 2)
-        rows.before = coverage_row(table, at, at + 2, 2)
-        rows.input = coverage_row(table, at, input, 2)
-        rows.after = coverage_row(table, at, after, 2)
-        records.at = list_end(table, after, 2) + 2
+        let input = list_end(table, at + 2, size)
+        let after = list_end(table, input, size)
+        rows.before = coverage_row(table, at, at + 2, size)
+        rows.input = coverage_row(table, at, input, size)
+        rows.after = coverage_row(table, at, after, size)
+        records.at = list_end(table, after, size) + 2
         records.count = number_at(table, records.at - 2) ?? 0
     } else {
         let count = std.bytes.load_u16_be(table, at + 2).to_u64()
-        rows.input = GlyphRow { kind: .Coverages, at: at + 6, count, from: at }
-        records.at = at + 6 + 2 * count
+        rows.input = GlyphRow { kind: .Coverages, at: at + 6, size, count, from: at }
+        records.at = at + 6 + size * count
         records.count = std.bytes.load_u16_be(table, at + 4).to_u64()
     }
     records.count = whole_list(table, records.at, records.count, RECORD_LEN).to_u64()
     // The first glyph is known to fit.
-    rows.input.at += 2
+    rows.input.at += size
     rows.input.count -= 1
     apply_rule(source, mut b, mut state, rows, records, is_chained)
 }

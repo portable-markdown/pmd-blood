@@ -186,13 +186,21 @@ priv fn apply_subtable(
         .MarkToBase => put_mark_on_letter(source, mut b, mut state, at, index)
         .MarkToLigature => put_mark_on_ligature(source, mut b, mut state, at, index)
         .MarkToMark => put_mark_on_mark(source, mut b, mut state, at, index)
-        .ContextGlyphs => apply_context_of_glyphs(source, mut b, mut state, at, index, false)
-        .ContextClasses => apply_context_of_classes(source, mut b, mut state, at, false)
-        .ContextCoverages => apply_context_of_coverages(source, mut b, mut state, at, false)
-        .ChainGlyphs => apply_context_of_glyphs(source, mut b, mut state, at, index, true)
-        .ChainClasses => apply_context_of_classes(source, mut b, mut state, at, true)
-        .ChainCoverages => apply_context_of_coverages(source, mut b, mut state, at, true)
+        .ContextGlyphs => apply_context_of_glyphs(source, mut b, mut state, subtable, index, false)
+        .ContextClasses => apply_context_of_classes(source, mut b, mut state, subtable, false)
+        .ContextCoverages => apply_context_of_coverages(source, mut b, mut state, subtable, false)
+        .ChainGlyphs => apply_context_of_glyphs(source, mut b, mut state, subtable, index, true)
+        .ChainClasses => apply_context_of_classes(source, mut b, mut state, subtable, true)
+        .ChainCoverages => apply_context_of_coverages(source, mut b, mut state, subtable, true)
     }
+}
+
+/// The place of what a subtable has for the glyph with this number, if its
+/// fields are a list with an offset for each glyph.
+@inline
+priv fn part_for_glyph(table: [u8], subtable: Subtable, index: u64) -> Option<u64> {
+    let offsets = list_for_glyphs(table, subtable, fields_at(subtable))
+    place_in_list(table, subtable.at.to_u64(), offsets, index)
 }
 
 /// The place that the offset with this number gives. Offsets count from `from`.

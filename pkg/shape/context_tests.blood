@@ -66,6 +66,48 @@ test "a chained rule looks at the glyphs around" {
     assert glyphs_in_context(font, [1, 2, 3, 5, 2, 3, 4, 1, 2, 3, 3]) == "1 2 23 5 2 3 4 1 2 3 3"
 }
 
+test "a wide rule names large glyphs" {
+    // 2 changes before 70002, and 3 changes before any glyph.
+    let rules = set_of(["3 1 | 2:3 70002:3 | 1 1", "2 1 3:3 1 1"])
+    let font = font_with_context(5, wide_table_of_lists(4, [70000], [rules]))?
+    assert glyphs_in_context(font, [70000, 2, 70002, 70000, 3]) == "70000 22 70002 70000 23"
+    assert glyphs_in_context(font, [70000, 2, 4466, 4464, 3]) == "70000 2 4466 4464 3"
+    // 2 after 70001 70000 and before 70002.
+    rules = with_parts("1 @0:3", ["2 70000:3 70001:3 | 1 | 1 70002:3 1 0 1"])
+    font = font_with_context(6, wide_table_of_lists(4, [2], [rules]))?
+    assert glyphs_in_context(font, [70001, 70000, 2, 70002]) == "70001 70000 22 70002"
+    assert glyphs_in_context(font, [70000, 70001, 2, 70002]) == "70000 70001 2 70002"
+    assert glyphs_in_context(font, [70001, 70000, 2, 4466]) == "70001 70000 2 4466"
+}
+
+test "a wide rule can be about the classes of large glyphs" {
+    // 70000 and 70001 are of the class 1, and 2 and 3 are of the class 2. The
+    // rule is 1 2 0.
+    let rules = with_parts("1 @0:3", ["3 1 | 2 0 | 1 1"])
+    let classes = "4 2:3 2:3 3:3 2 70000:3 70001:3 1"
+    let parts = [wide_coverage([70000, 70001]), classes, rules]
+    let font = font_with_context(5, with_parts("5 @0:4 @1:4 2:3 0:3 @2:3", parts))?
+    assert glyphs_in_context(font, [70000, 3, 9, 70001, 2, 2]) == "70000 23 9 70001 2 2"
+    // 2 after the class 7 and before the class 9.
+    let around = [
+        wide_coverage([2])
+        "4 1:3 70000:3 70000:3 7"
+        "4 1:3 2:3 2:3 1"
+        "4 1:3 70002:3 70002:3 9"
+        with_parts("1 @0:3", ["1 7 | 1 | 1 9 | 1 0 1"])
+    ]
+    font = font_with_context(6, with_parts("5 @0:4 @1:4 @2:4 @3:4 2 0:3 @4:3", around))?
+    assert glyphs_in_context(font, [70000, 2, 70002]) == "70000 22 70002"
+    assert glyphs_in_context(font, [4464, 2, 70002]) == "4464 2 70002"
+    assert glyphs_in_context(font, [70000, 2, 4466]) == "70000 2 4466"
+}
+
+test "a wide rule can have a coverage for each glyph" {
+    let coverages = [wide_coverage([70000]), wide_coverage([2, 70002])]
+    let font = font_with_context(5, with_parts("6 2 1 @0:3 @1:3 1 1", coverages))?
+    assert glyphs_in_context(font, [70000, 2, 2, 4464, 2]) == "70000 22 2 4464 2"
+}
+
 test "a lookup can change how many glyphs a rule has" {
     // 2 and 3 become one, so that the third glyph is the 4.
     let font = font_with_context(5, table_of_lists([1], [set_of(["4 2 | 2 3 4 | 1 2 2 1"])]))?
