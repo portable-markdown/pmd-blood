@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "pmd" }
         Dep { name: "pmd.flate" }
+        Dep { name: "pmd.font" }
         Dep { name: "pmd.shape" }
         Dep { name: "pmd.style" }
         Dep { name: "pmd.unicode" }

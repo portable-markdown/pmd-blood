@@ -1,0 +1,41 @@
+namespace pmd.layout
+
+/// A run with these glyphs: the number of each, and where its text starts.
+priv fn run_of(text: str, glyphs: [(u32, u32)]) -> TextRun {
+    TextRun {
+        x: 0
+        baseline: 0
+        face: 0
+        size: 10_000
+        color: pmd.Rgb { r: 0, g: 0, b: 0 }
+        features: []
+        text: text.clone()
+        glyphs: [Glyph { id, x: 0, y: 0, cluster } for (id, cluster) in glyphs]
+    }
+}
+
+priv fn font_in_use() -> FontUse {
+    FontUse {
+        bytes: []
+        units_per_em: 1000
+        advances: Vec.filled(10, 500)
+        text: std.BTreeMap.new()
+        used: std.BTreeSet.new()
+        space: .None
+    }
+}
+
+test "a glyph stands for the text it was shaped from" {
+    let font = font_in_use()
+    // One glyph a letter, then a ligature of three letters.
+    assert note_glyphs(mut font, run_of("office", [(1, 0), (2, 1), (3, 4), (4, 5)]))
+    assert font.text.get_cloned(2) == .Some("ffi")
+    assert font.text.get_cloned(4) == .Some("e")
+    // A letter and its accent share a place in the text, so the glyphs
+    // alone do not say what the text is.
+    assert !note_glyphs(mut font, run_of("é", [(4, 0), (5, 0)]))
+    // Neither do they where a glyph stood for other text before.
+    assert note_glyphs(mut font, run_of(" ", [(6, 0)]))
+    assert !note_glyphs(mut font, run_of("\u{a0}", [(6, 0)]))
+    assert font.used.len() == 6
+}

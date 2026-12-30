@@ -1,0 +1,218 @@
+/// The fonts of a PDF file: which glyphs its pages use of each, how wide
+/// they are and what text they stand for.
+namespace pmd.layout
+
+/// What the PDF says about one face, and the glyphs the pages use of it.
+priv struct FontUse {
+    bytes: Vec<u8>
+    units_per_em: i64
+    /// Glyph advances in font units, as `hmtx` gives them.
+    advances: Vec<u16>
+    /// The text each used glyph stands for.
+    text: std.BTreeMap<u16, str>
+    /// Every glyph the pages use.
+    used: std.BTreeSet<u16>
+    /// The glyph of a space, if the font has one.
+    space: Option<u16>
+}
+
+priv fn read_font_use(move bytes: Vec<u8>, id: str) -> FontUse fails { pmd.Error } {
+    let .Some((units_per_em, advances)) = font_advances(pmd.font.Sfnt { data: bytes }) else {
+        fail pmd.Error.new(0, "bad-font", "asset `$id` lacks a table that a PDF needs")
+    }
+    FontUse {
+        bytes
+        units_per_em
+        advances
+        text: std.BTreeMap.new()
+        used: std.BTreeSet.new()
+        space: .None
+    }
+}
+
+/// How many units the em of a font has, and the advance of each glyph.
+priv fn font_advances(sfnt: pmd.font.Sfnt) -> Option<(i64, Vec<u16>)> {
+    let head = sfnt.table(b"head")?
+    let hhea = sfnt.table(b"hhea")?
+    let hmtx = sfnt.table(b"hmtx")?
+    let maxp = sfnt.table(b"maxp")?
+    let units_per_em = pmd.font.u16_at(head, 18)?
+    let long = pmd.font.u16_at(hhea, 34)?.to_u64()
+    if units_per_em == 0 || long == 0 { return .None }
+    let glyphs = pmd.font.u16_at(maxp, 4)?.to_u64()
+    let advances: Vec<u16> = Vec.with_capacity(glyphs)
+    // The glyphs after the last long record have its advance.
+    for glyph in 0..glyphs {
+        advances.push(pmd.font.u16_at(hmtx, 4 * std.num.min(glyph, long - 1))?)
+    }
+    .Some((units_per_em.to_i64(), advances))
+}
+
+/// The glyph of a space, if a word needs one after it. The pages place
+/// each word and have no spaces, and a program that reads the text of a
+/// part of the body would run its words together. A space comes after a
+/// word if the next word of its part is on another line, or starts
+/// further on than the word ends. `after` holds what the page has after
+/// the word.
+@overflow(wrap)
+priv fn space_after_word(mut font: FontUse, run: TextRun, after: [Item]) -> Option<u16> {
+    let space = font.space?
+    if run.glyphs.is_empty() { return .None }
+    let last = run.glyphs[run.glyphs.len() - 1]
+    let width = glyph_width(font, last.id.to_u16())
+    let end = run.x + last.x + pmd.style.mul_div_round(width, run.size, 1_000_000)
+    let apart = false
+    for item in after {
+        if item is .Text(next) {
+            apart = next.baseline != run.baseline || next.x > end + run.size / 20
+            break
+        }
+        if item is .Part(_) { break }
+    }
+    if !apart { return .None }
+    // The glyph may already stand for something that is not a space.
+    if font.text.get_view(space) is .Some(text) && text != " " { return .None }
+    font.text.insert(space, " ")
+    font.used.insert(space)
+    .Some(space)
+}
+
+/// A glyph's advance in thousandths of the unit that PDF measures glyphs
+/// in, which is a thousandth of the font size.
+priv fn glyph_width(font: FontUse, glyph: u16) -> i64 {
+    let at = glyph.to_u64()
+    if at >= font.advances.len() { return 0 }
+    pmd.style.mul_div_round(font.advances[at].to_i64(), 1_000_000, font.units_per_em)
+}
+
+/// Notes the glyphs of a run and the text they stand for. Gives `false`
+/// if the glyphs cannot say what the text is by themselves: where one
+/// character has several glyphs, or a glyph already stands for other text.
+priv fn note_glyphs(mut font: FontUse, run: TextRun) -> bool {
+    let plain = true
+    for index in 0..run.glyphs.len() {
+        let glyph = run.glyphs[index]
+        let id = glyph.id.to_u16()
+        font.used.insert(id)
+        let to = run.text.len()
+        if index + 1 < run.glyphs.len() { to = run.glyphs[index + 1].cluster.to_u64() }
+        let text = std.text.get_view(run.text, glyph.cluster.to_u64(), to) ?? ""
+        if text.is_empty() {
+            plain = false
+            continue
+        }
+        if font.text.get_view(id) is .Some(known) {
+            if known != text { plain = false }
+            continue
+        }
+        font.text.insert(id, text.to_owned())
+    }
+    plain
+}
+
+/// Writes the five objects of a font and gives the number of the first,
+/// which the pages name.
+priv fn write_font(mut objects: PdfObjects, font: FontUse, asset: str) -> u64 {
+    let sfnt = pmd.font.Sfnt { data: font.bytes }
+    // Only the outlines in use go in the file, where they can be told apart.
+    // A name that starts with six letters says so.
+    let (name, bytes) = match move pmd.font.subset(font.bytes, font.used.to_vec_cloned()) {
+        .Some(subset) => ("${subset.tag}+${font_name(asset)}", move subset.bytes)
+        .None => (font_name(asset), font.bytes.clone())
+    }
+    let kind = "CIDFontType2"
+    let file_key = "FontFile2"
+    let file_dict = "/Length1 ${bytes.len()}"
+    let map = " /CIDToGIDMap /Identity"
+    if sfnt.cff() {
+        kind = "CIDFontType0"
+        file_key = "FontFile3"
+        file_dict = "/Subtype /OpenType"
+        map = ""
+    }
+    let file = pdf_packed(mut objects, file_dict, bytes)
+    let entries = font_metrics(font)
+    let descriptor = pdf_add(
+        mut objects,
+        "<< /Type /FontDescriptor /FontName /$name $entries /StemV 80 /$file_key $file 0 R >>",
+    )
+    let system = "<< /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>"
+    let widths = "/FontDescriptor $descriptor 0 R /DW 0 /W [${glyph_widths(font)}]"
+    let descendant = pdf_add(
+        mut objects,
+        "<< /Type /Font /Subtype /$kind /BaseFont /$name /CIDSystemInfo $system $widths$map >>",
+    )
+    let to_unicode = pdf_packed(mut objects, "", glyph_texts(font))
+    let kids = "/DescendantFonts [$descendant 0 R] /ToUnicode $to_unicode 0 R"
+    pdf_add(
+        mut objects,
+        "<< /Type /Font /Subtype /Type0 /BaseFont /$name /Encoding /Identity-H $kids >>",
+    )
+}
+
+/// What the descriptor of a font says of its shape.
+priv fn font_metrics(font: FontUse) -> str {
+    let sfnt = pmd.font.Sfnt { data: font.bytes }
+    let bbox = ""
+    for at in [36u64, 38, 40, 42] { bbox.push(" ${font_number(font, b"head", at) ?? 0}") }
+    let ascent = font_number(font, b"hhea", 4) ?? 0
+    let descent = font_number(font, b"hhea", 6) ?? 0
+    let cap_height = ascent
+    if sfnt.table(b"OS/2") is .Some(os2) && (pmd.font.u16_at(os2, 0) ?? 0) >= 2 {
+        cap_height = font_number(font, b"OS/2", 88) ?? ascent
+    }
+    let angle: i16 = 0
+    if sfnt.table(b"post") is .Some(post) { angle = pmd.font.i16_at(post, 4) ?? 0 }
+    // Every font here is used by glyph number, which PDF calls symbolic.
+    let flags: u64 = if angle != 0 { 4 + 64 } else { 4 }
+    let shape = "/Flags $flags /FontBBox [${bbox[1..]}] /ItalicAngle $angle"
+    "$shape /Ascent $ascent /Descent $descent /CapHeight $cap_height"
+}
+
+/// A number of a table of the font, in thousandths of its em.
+priv fn font_number(font: FontUse, table: [u8], at: u64) -> Option<i64> {
+    let value = pmd.font.i16_at(pmd.font.Sfnt { data: font.bytes }.table(table)?, at)?
+    .Some(pmd.style.mul_div_round(value.to_i64(), 1000, font.units_per_em))
+}
+
+/// The widths of the glyphs in use, with neighbours in one list.
+priv fn glyph_widths(font: FontUse) -> str {
+    let widths = std.text.Builder.new()
+    let last: Option<u16> = .None
+    for glyph in font.used.to_vec_cloned() {
+        if last is .Some(before) && before.to_u64() + 1 == glyph.to_u64() {
+            widths.push_byte(' ')
+        } else {
+            if last.is_some() { widths.push_str("] ") }
+            widths.push_str("$glyph [")
+        }
+        widths.push_str(thousandths(glyph_width(font, glyph)))
+        last = .Some(glyph)
+    }
+    if last.is_some() { widths.push_byte(']') }
+    widths.finish()
+}
+
+/// The text of each glyph, for searching and copying.
+priv fn glyph_texts(font: FontUse) -> str {
+    let map = std.text.Builder.new()
+    map.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n")
+    map.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    map.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
+    map.push_str("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let entries = font.text.entries_cloned()
+    let at: u64 = 0
+    while at < entries.len() {
+        let end = std.num.min(at + 100, entries.len())
+        map.push_str("${end - at} beginbfchar\n")
+        for (glyph, text) in entries[at..end] {
+            map.push_byte('<')
+            map.push_hex(glyph.to_u64(), 4, .Upper)
+            map.push_str("> <${utf16_hex(text)}>\n")
+        }
+        map.push_str("endbfchar\n")
+        at = end
+    }
+    map.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")
+    map.finish()
+}
