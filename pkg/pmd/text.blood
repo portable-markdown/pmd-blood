@@ -1,0 +1,68 @@
+namespace pmd
+
+/// Stands for an image, a form field or a page reference.
+priv const OBJECT: str = "\u{fffc}"
+
+/// Whether `s` is one or more decimal digits and nothing else.
+priv fn is_digits(s: [u8]) -> bool { !s.is_empty() && s.all { b => std.text.is_ascii_digit(b) } }
+
+/// The text of a block's inline content, as a comment's `quote` is matched
+/// against it: section 2.4 of `SPEC.md`.
+pub fn text_of(inlines: [Inline]) -> str {
+    let out = std.text.Builder.new()
+    collect_text(inlines, mut out)
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == ' ' { end -= 1 }
+    out.truncate(end)
+    out.finish()
+}
+
+/// `s` without the spaces it ends with. Other white space stays.
+priv fn trim_end_spaces(s: str) -> view str {
+    s[..s.rskip_bytes(s.len(), { b => b == ' ' })]
+}
+
+/// Adds text. Runs of spaces are one space, and no space starts a line.
+priv fn push_text(mut out: std.text.Builder, text: str) {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let from = at
+        while at < bytes.len() && !is_text_space(bytes[at]) { at += 1 }
+        out.push_str(text[from..at])
+        if at < bytes.len() {
+            push_text_space(mut out)
+            while at < bytes.len() && is_text_space(bytes[at]) { at += 1 }
+        }
+    }
+}
+
+priv fn is_text_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+priv fn push_text_space(mut out: std.text.Builder) {
+    if out.is_empty() { return }
+    let last = out.byte(out.len() - 1)
+    if last != ' ' && last != '\n' { out.push_byte(' ') }
+}
+
+priv fn collect_text(inlines: [Inline], mut out: std.text.Builder) {
+    for inline in inlines {
+        match inline {
+            .Text(text) | .Code(text) | .Html(text) => push_text(mut out, text)
+            .Emph(content) | .Strong(content) | .Strike(content) | .Link { content, .. } => {
+                collect_text(content, mut out)
+            }
+            .Image { .. } => out.push_str(OBJECT)
+            .Directive { name, content, .. } => match name {
+                "page" | "field" | "check" | "choice" => out.push_str(OBJECT)
+                _ => collect_text(content, mut out)
+            }
+            .SoftBreak => push_text_space(mut out)
+            .HardBreak => {
+                let len = out.len()
+                if len > 0 && out.byte(len - 1) == ' ' { out.truncate(len - 1) }
+                out.push_byte('\n')
+            }
+        }
+    }
+}

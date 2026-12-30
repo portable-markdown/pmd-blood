@@ -1,0 +1,414 @@
+/// What a file is read as: its sections, blocks and inline content.
+namespace pmd
+
+/// A pair of a key and its value.
+@derive(Eq, Show)
+pub struct Pair {
+    pub key: str
+    pub value: str
+}
+
+/// The value of the first pair with this key.
+pub fn pair_value(pairs: [Pair], key: str) -> Option<view str> from { pairs } {
+    for pair in pairs {
+        if pair.key == key { return .Some(pair.value) }
+    }
+    .None
+}
+
+/// A parsed PMD file.
+@derive(Eq)
+pub struct Document {
+    pub major: u32
+    pub minor: u32
+    /// Metadata entries in file order. Keys may repeat.
+    pub meta: Vec<Pair>
+    pub body: Vec<Block>
+    /// The definitions of the body, in the order they are written.
+    pub definitions: Vec<Definition>
+    /// Kept as written. `LAYOUT.md` says how it is read.
+    pub style: Option<Raw>
+    pub assets: Vec<Asset>
+    /// Kept as written. [[pmd.Recorded.read]] reads it.
+    pub layout: Option<Raw>
+    /// The values of the form fields, if the file has a form section.
+    pub form: Option<Form>
+    /// What readers wrote about the document, if the file has a comments section.
+    pub comments: Option<Comments>
+    /// Reserved in 0.1: kept as written, not verified.
+    pub signature: Option<Signature>
+}
+
+/// The first metadata value for `key`.
+pub fn Document.meta_value(doc: Document, key: str) -> Option<view str> {
+    pair_value(doc.meta, key)
+}
+
+pub fn Document.asset(doc: Document, id: str) -> Option<view Asset> {
+    for asset in doc.assets {
+        if asset.id == id { return .Some(asset) }
+    }
+    .None
+}
+
+/// The value the form section gives the field `name`.
+pub fn Document.form_value(doc: Document, name: str) -> Option<view str> {
+    if doc.form is .Some(form) { pair_value(form.entries, name) } else { .None }
+}
+
+/// The line in the file of line `n` of the body, counting from 1. The meta
+/// marker is line 2, and every line after it is one entry.
+pub fn Document.body_line(doc: Document, n: u64) -> u64 { doc.meta.len() + 3 + n }
+
+/// The headings of the body, in order, wherever they are: also in a quote,
+/// a list or a directive.
+pub fn Document.heading_list(doc: Document) -> Vec<Heading> {
+    let found: Vec<Heading> = []
+    headings(doc.body, mut found)
+    found
+}
+
+/// The form fields of the body, in order, wherever they are. A choice is
+/// listed once for each value of its name.
+pub fn Document.field_list(doc: Document) -> Vec<Field> {
+    let found: Vec<Field> = []
+    block_fields(doc.body, mut found)
+    found
+}
+
+/// The comments of the comments section, in order. A block of the section
+/// that is not a `comment` directive is left out.
+pub fn Document.comment_list(doc: Document) -> Vec<Comment> {
+    let found: Vec<Comment> = []
+    if doc.comments is .Some(section) {
+        for block in section.blocks {
+            if block.kind is .Directive { name, attrs, children } && name == "comment" {
+                found.push(Comment {
+                    line: block.line
+                    id: attrs.id.clone()
+                    by: attrs.value("by").cloned()
+                    date: attrs.value("date").cloned()
+                    at: attrs.value("at").cloned()
+                    quote: attrs.value("quote").cloned()
+                    re: attrs.value("re").cloned()
+                    content: children.clone()
+                })
+            }
+        }
+    }
+    found
+}
+
+/// One heading of the body.
+@derive(Eq, Show)
+pub struct Heading {
+    /// Line of the heading in the file.
+    pub line: u64
+    /// From 1 to 6.
+    pub level: u8
+    pub content: Vec<Inline>
+}
+
+/// Adds the headings of the blocks, and of the blocks inside them, in order.
+priv fn headings(blocks: [Block], mut found: Vec<Heading>) {
+    for block in blocks {
+        match block.kind {
+            .Heading { level, content, .. } => found.push(Heading { line: block.line, level, content: content.clone() })
+            .Quote(children) | .Directive { children, .. } => headings(children, mut found)
+            .List { items, .. } => {
+                for item in items { headings(item, mut found) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One form field of the body, as its directive gives it. Nothing here is
+/// checked.
+@derive(Eq, Show)
+pub struct Field {
+    /// The name of its directive: `field`, `check` or `choice`.
+    pub kind: str
+    pub name: str
+    /// For a choice, the value it stands for.
+    pub option: Option<str>
+}
+
+/// Adds the form fields of the blocks, and of the blocks inside them, in order.
+priv fn block_fields(blocks: [Block], mut found: Vec<Field>) {
+    for block in blocks {
+        match block.kind {
+            .Heading { content, .. } | .Paragraph(content) => inline_fields(content, mut found)
+            .Quote(children) | .Directive { children, .. } => block_fields(children, mut found)
+            .List { items, .. } => {
+                for item in items { block_fields(item, mut found) }
+            }
+            .Table { head, rows, .. } => {
+                row_fields(head, mut found)
+                row_fields(rows, mut found)
+            }
+            .Code { .. } | .Rule | .Html(_) => {}
+        }
+    }
+}
+
+priv fn row_fields(rows: [TableRow], mut found: Vec<Field>) {
+    for row in rows {
+        for cell in row.cells { inline_fields(cell.content, mut found) }
+    }
+}
+
+priv fn inline_fields(inlines: [Inline], mut found: Vec<Field>) {
+    for inline in inlines {
+        match inline {
+            .Emph(content) | .Strong(content) | .Strike(content) | .Link { content, .. } => {
+                inline_fields(content, mut found)
+            }
+            .Directive { name, attrs, content } => {
+                let is_field = name == "field" || name == "check" || name == "choice"
+                if is_field && attrs.value("name") is .Some(field) {
+                    let option: Option<str> = if name == "choice" { attrs.value("value").cloned() } else { .None }
+                    found.push(Field { kind: name.clone(), name: field.to_owned(), option })
+                } else {
+                    inline_fields(content, mut found)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The comments section, parsed as the body is.
+@derive(Eq)
+pub struct Comments {
+    /// Line of the section's marker.
+    pub line: u64
+    pub blocks: Vec<Block>
+    /// The definitions of the section, which are apart from the body's.
+    pub definitions: Vec<Definition>
+}
+
+/// A definition: a name for a target, which a link or an image by reference
+/// names. It is no block, and nothing of it is shown. A document is not
+/// valid with one that nothing names, or with a second one of a name.
+@derive(Eq, Show)
+pub struct Definition {
+    /// 1-based line in the file where it starts.
+    pub line: u64
+    /// Its name as it is written between its brackets.
+    pub name: str
+    pub target: str
+    pub title: str
+    /// The line of the first definition of the name, if this is a later
+    /// one. Only the first is what a link or an image names.
+    pub first: Option<u64>
+    /// Whether a link or an image names it.
+    pub used: bool
+}
+
+/// One comment, as its attributes give it. Nothing here is checked.
+@derive(Eq, Show)
+pub struct Comment {
+    /// Line of the comment's directive.
+    pub line: u64
+    pub id: Option<str>
+    /// Who wrote it.
+    pub by: Option<str>
+    pub date: Option<str>
+    /// The line of the body where the block it is about starts.
+    pub at: Option<str>
+    /// The passage of that block it is about.
+    pub quote: Option<str>
+    /// The id of the comment it replies to.
+    pub re: Option<str>
+    pub content: Vec<Block>
+}
+
+/// `at` as a number: a line of the body, counting from 1.
+pub fn Comment.at_line(comment: Comment) -> Option<u64> {
+    let .Some(at) = comment.at else { return .None }
+    if at.is_empty() || at.len() > 9 || !is_digits(at) { return .None }
+    let line = std.num.parse_u64(at) ?? 0
+    if line >= 1 { .Some(line) } else { .None }
+}
+
+/// The form section: one value for each field that is filled in.
+@derive(Eq, Show)
+pub struct Form {
+    /// Line of the section's marker. Entry `i` is on line `line + 1 + i`.
+    pub line: u64
+    pub entries: Vec<Pair>
+}
+
+/// An embedded file. `data` is the section text as written, not decoded.
+@derive(Eq)
+pub struct Asset {
+    /// Line of the asset's section marker.
+    pub line: u64
+    pub id: str
+    pub media_type: str
+    pub encoding: Encoding
+    pub data: str
+}
+
+/// The asset's bytes, decoding base64 if needed.
+pub fn Asset.bytes(asset: Asset) -> Vec<u8> fails { Error } {
+    match asset.encoding {
+        .Utf8 => std.bytes.of_str(asset.data)
+        .Base64 => match decode_base64(asset.data) {
+            .Ok(bytes) => bytes
+            .Err(at) => {
+                let data: [u8] = asset.data
+                let line = asset.line + 1 + std.bytes.count_byte(data[..at], '\n')
+                fail Error.new(line, "bad-base64", "asset data is not valid padded base64")
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Encoding { Utf8, Base64 }
+
+/// A section kept as written.
+@derive(Eq, Show)
+pub struct Raw {
+    /// Line of the section's marker. The text starts on the next line.
+    pub line: u64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct Signature {
+    /// Line of the section's marker.
+    pub line: u64
+    /// Text after `%PMD:signature` on the marker line.
+    pub args: str
+    pub data: str
+}
+
+@derive(Eq, Show)
+pub struct Block {
+    /// 1-based line in the file where the block starts.
+    pub line: u64
+    pub kind: BlockKind
+}
+
+/// Whether item `index` of a list has a box, and whether the box is ticked:
+/// `boxes` is the list's entries, which may be fewer than its items.
+pub fn ticked(boxes: [Option<bool>], index: u64) -> Option<bool> {
+    if index < boxes.len() { boxes[index] } else { .None }
+}
+
+@derive(Eq, Show)
+pub enum BlockKind {
+    Heading { level: u8, attrs: Attrs, content: Vec<Inline> }
+    Paragraph(Vec<Inline>)
+    /// `open` is whether it starts with a line of backticks or tildes and no
+    /// line closes it, so that it ends with what holds it. A document that
+    /// has one is not valid.
+    Code { info: str, text: str, open: bool }
+    Quote(Vec<Block>)
+    /// `start` is the first number of an ordered list, and `None` for a
+    /// bulleted one. `ticked` has for each item whether it has a box, and
+    /// whether the box is ticked. A list with no box has no entries, and so
+    /// has an item past the last entry: see [[pmd.ticked]].
+    List { start: Option<u64>, items: Vec<Vec<Block>>, ticked: Vec<Option<bool>> }
+    /// `head` is the header rows: those above the delimiter row. There is at
+    /// least one. `bare` is whether the delimiter row is written without a
+    /// pipe at its start, at its end, or at both. A document that has such a
+    /// row is not valid.
+    Table { align: Vec<Align>, head: Vec<TableRow>, rows: Vec<TableRow>, bare: bool }
+    Rule
+    /// HTML as it is written, found where CommonMark finds an HTML block. It
+    /// is never run and never laid out as HTML, and a valid document has none.
+    Html(str)
+    /// A leaf directive (`:: name`) has no children.
+    Directive { name: str, attrs: Attrs, children: Vec<Block> }
+}
+
+/// One row of a table.
+@derive(Eq, Show)
+pub struct TableRow {
+    /// 1-based line in the file.
+    pub line: u64
+    /// The attribute block after the row's last pipe.
+    pub attrs: Attrs
+    /// One cell for each column of the table, whatever the row is written with.
+    pub cells: Vec<Cell>
+    /// The number of cells the row is written with, if that is not the
+    /// number of columns: `cells` then has empty cells where the row has
+    /// none, or is without the cells the row has too many. A document that
+    /// has such a row is not valid.
+    pub written: Option<u64>
+    /// The row is written without a pipe at its start, at its end, or at
+    /// both. A document that has such a row is not valid.
+    pub bare: bool
+}
+
+/// One cell of a table row.
+@derive(Eq, Show)
+pub struct Cell {
+    pub content: Vec<Inline>
+    /// The cell is written as the text it holds, with no markup and no
+    /// escapes, or is empty.
+    pub plain: bool
+    /// Set if the cell is no cell of its own, but more room for another one:
+    /// section 3.5 of `SPEC.md`. Its content is then empty.
+    pub join: Option<Join>
+}
+
+/// The cell that a place of a table belongs to.
+@derive(Copy, Eq, Show)
+pub enum Join {
+    /// The cell before it in its row, written `<`.
+    Before
+    /// The cell above it in its column, written `^`.
+    Above
+}
+
+/// The cell's text as it is written between its pipes, if that is all the
+/// cell holds. An empty cell has the empty text.
+pub fn Cell.text(cell: Cell) -> Option<view str> {
+    if cell.content.is_empty() { return .Some("") }
+    if cell.plain && cell.content.len() == 1 && cell.content[0] is .Text(text) { return .Some(text) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { None, Left, Center, Right }
+
+/// The contents of a `{#id .class key=value}` block.
+@derive(Eq, Show, Default)
+pub struct Attrs {
+    pub id: Option<str> = .None
+    pub classes: Vec<str> = []
+    pub pairs: Vec<Pair> = []
+}
+
+/// The value of the key `key`, if the block has it.
+pub fn Attrs.value(attrs: Attrs, key: str) -> Option<view str> { pair_value(attrs.pairs, key) }
+
+pub fn Attrs.is_empty(attrs: Attrs) -> bool {
+    attrs.id.is_none() && attrs.classes.is_empty() && attrs.pairs.is_empty()
+}
+
+@derive(Eq, Show)
+pub enum Inline {
+    Text(str)
+    Emph(Vec<Inline>)
+    Strong(Vec<Inline>)
+    /// Struck text: `~~text~~` or `~text~`, as in GitHub Flavored Markdown.
+    Strike(Vec<Inline>)
+    Code(str)
+    /// The title is empty if the link has none.
+    Link { target: str, title: str, content: Vec<Inline> }
+    /// The title is empty if the image has none.
+    Image { target: str, title: str, alt: str }
+    /// An inline directive: `:name[content]{attributes}`.
+    Directive { name: str, attrs: Attrs, content: Vec<Inline> }
+    /// HTML as it is written, found where CommonMark finds it in a line: a
+    /// tag, a comment and their kind. A valid document has none.
+    Html(str)
+    SoftBreak
+    HardBreak
+}

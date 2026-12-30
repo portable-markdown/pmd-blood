@@ -1,0 +1,21 @@
+namespace pmd
+
+/// A parse or validity failure.
+@derive(Eq)
+pub struct Error {
+    /// 1-based line in the file.
+    pub line: u64
+    /// Stable identifier for the kind of failure, such as `unclosed-fence`.
+    pub code: str
+    pub message: str
+}
+
+pub fn Error.new(line: u64, move code: str, move message: str) -> Error {
+    Error { line, code, message }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.line}: ${x.message} [${x.code}]")
+    }
+}
