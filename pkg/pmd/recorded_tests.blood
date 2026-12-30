@@ -1,0 +1,158 @@
+namespace pmd
+
+priv const LAYOUT_SECTION: str = """
+    version 1
+    face serif
+    face serif\\sbold
+    page 595276 841890 iv
+    rect 70866 -500 453544 1000 00ff7f
+    anchor 70866 70866 top
+    font 1 20000 000000
+    text 90626 70866 Invoice 150846 2026-0412
+    font 0 11000 1a4f8b tnum=1 liga=0 s\\s01=2
+    text 118834 70866 a\\sb 80000 c:\\\\d
+    image 0 0 40000 20000 chart
+    comment 1 2 0 0 3
+    field 1 2 3 4 full-name
+    field 1 2 3 4 size extra\\slarge
+    link 5 6 7 8 #top
+    link 5 6 7 8 https://example.org/a\\sb
+    heading 70866 70866 0
+    block 12
+    block 14 2
+    marker 9
+    block 0
+    lang pt-BR
+    lang
+    page 595276 841890 v
+    """
+
+/// Reads the text of a layout section whose marker is on line 20.
+priv fn recorded_of(text: str) -> Recorded fails { Error } {
+    Recorded.read(Raw { line: 20, text: text.clone() })?
+}
+
+test "a section is read and written back byte for byte" {
+    let recorded = recorded_of(LAYOUT_SECTION)?
+    assert recorded.version == 1
+    assert recorded.faces == ["serif", "serif bold"]
+    assert recorded.pages.len() == 2
+    let page = recorded.pages[0]
+    assert (page.line, page.width, page.height) == (24, 595276, 841890)
+    assert page.label == "iv"
+    assert page.records.len() == 19
+    assert page.records[4] == .Font {
+        face: 0
+        size: 11000
+        color: Rgb { r: 0x1a, g: 0x4f, b: 0x8b }
+        features: [
+            Feature { tag: ['t', 'n', 'u', 'm'], value: 1 }
+            Feature { tag: ['l', 'i', 'g', 'a'], value: 0 }
+            Feature { tag: ['s', ' ', '0', '1'], value: 2 }
+        ]
+    }
+    assert page.records[5] == .Text {
+        baseline: 118834
+        words: [Word { x: 70866, text: "a b" }, Word { x: 80000, text: "c:\\d" }]
+    }
+    let .Field { value: .Some(value), .. } = page.records[9] else { assert false; return }
+    assert value == "extra large"
+    let .Link { target, width: 7, .. } = page.records[11] else { assert false; return }
+    assert target == "https://example.org/a b"
+    assert page.records[12] == .Heading { x: 70866, y: 70866, heading: 0 }
+    assert page.records[13] == .Block { line: 12, cell: .None }
+    assert page.records[14] == .Block { line: 14, cell: .Some(2) }
+    assert page.records[15] == .Marker { line: 9 }
+    assert page.records[16] == .Block { line: 0, cell: .None }
+    assert page.records[17] == .Lang { tag: .Some("pt-BR") }
+    assert page.records[18] == .Lang { tag: .None }
+    assert recorded.pages[1].records.is_empty()
+    assert recorded.write() == LAYOUT_SECTION
+}
+
+test "a record has one way of being written" {
+    let page = "version 1\nface f\npage 10 10 1\n"
+    let sections: [(str, u64); 9] = [
+        ("", 21)
+        ("version 2", 21)
+        ("version 1", 20)
+        ("version 01\npage 10 10 1", 21)
+        ("version 1\nrect 0 0 1 1 000000", 22)
+        ("version 1\npage 10 10 1\nface f", 23)
+        ("version 1\npage 10 10", 22)
+        ("version 1\npage 0 10 1", 22)
+        ("version 1\npage 10 10 1\n", 23)
+    ]
+    for (text, line) in sections {
+        let .Err(error) = try recorded_of(text) else { assert false; return }
+        assert error.line == line
+        assert error.code == if text == "version 2" { "unsupported-layout" } else { "bad-layout" }
+    }
+    let records: [str; 44] = [
+        "rect 0 0 1 1 FFFFFF"
+        "rect 0 0 1 1 fff"
+        "rect 0 0 -1 1 000000"
+        "rect 0 0 1 1 000000 "
+        "rect 0  0 1 1 000000"
+        "rect 00 0 1 1 000000"
+        "rect -0 0 1 1 000000"
+        "rect +1 0 1 1 000000"
+        "rect 0 0 1 1"
+        "text 5 0 word"
+        "font 1 1000 000000\ntext 5 0 word"
+        "font 0 -1 000000"
+        "font 0 1000 000000 liga\ntext 5 0 word"
+        "font 0 1000 000000 ligature=1"
+        "font 0 1000 000000\ntext 5"
+        "font 0 1000 000000\ntext 5 0"
+        "font 0 1000 000000\ntext 5 0 a 1"
+        "font 0 1000 000000\ntext 5 0 a\\x"
+        "font 0 1000 000000\ntext 5 0 a\\"
+        "image 0 0 1 1"
+        "anchor 0 0"
+        "anchor 0 0 a b"
+        "comment 0 0 0 0 -1"
+        "field 0 0 1 1"
+        "field 0 0 1 1 a"
+        "field 0 0 1 1 a b c"
+        "heading 0 0"
+        "heading 0 0 -1"
+        "heading 0 0 01"
+        "block"
+        "block 01"
+        "block 0 1"
+        "block 3 1 2"
+        "block -3"
+        "marker 0"
+        "marker 3 1"
+        "lang "
+        "lang x"
+        "lang fr fr"
+        "lang fr_FR"
+        "link 0 0 1 1"
+        "link 0 0 1 1 #a b"
+        "link 0 0 1 -1 #a"
+        "glyph 0 0"
+    ]
+    for record in records {
+        let .Err(error) = try recorded_of("$page$record") else { assert false; return }
+        assert error.code == "bad-layout"
+    }
+    // Text may be of no size, as `font-size: 0` makes it.
+    let text = "${page}font 0 0 000000\ntext 5 0 word"
+    assert recorded_of(text)?.write() == text
+    // The font is forgotten at each page.
+    let text = "${page}font 0 1000 000000\ntext 5 0 a\npage 10 10 2\ntext 5 0 a"
+    let .Err(error) = try recorded_of(text) else { assert false; return }
+    assert error.line == 27
+}
+
+test "a word has no control character" {
+    let page = "version 1\npage 10 10 "
+    for good in ["1", "\\s", "é", "\u{a0}", "\u{200b}"] {
+        assert recorded_of("$page$good")?.write() == "$page$good"
+    }
+    for bad in ["", "\t", "a\u{0}", "\u{7f}", "\u{80}a", "\u{9f}"] {
+        assert (try recorded_of("$page$bad")).is_err()
+    }
+}

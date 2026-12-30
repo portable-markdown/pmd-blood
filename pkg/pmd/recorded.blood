@@ -1,0 +1,464 @@
+/// The layout section: section 10 of `LAYOUT.md`.
+///
+/// The section records where layout put every word, box and image. This file
+/// reads it and writes it. It does not lay anything out.
+namespace pmd
+
+/// The layout version whose records this reads.
+pub const LAYOUT_VERSION: u32 = 1
+
+/// A colour: red, green and blue.
+@derive(Copy, Eq, Show)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+/// An OpenType feature and the value it is set to.
+@derive(Copy, Eq, Show)
+pub struct Feature {
+    pub tag: [u8; 4]
+    pub value: u32
+}
+
+/// A layout section, read.
+@derive(Eq, Show)
+pub struct Recorded {
+    /// The version of the layout rules that gave these pages.
+    pub version: u32
+    /// The font asset of each face. A `font` record names a face by its
+    /// place in this list, from zero.
+    pub faces: Vec<str>
+    pub pages: Vec<RecordedPage>
+}
+
+/// One page of a layout section. Lengths are in units, and places are
+/// measured from the page's top left corner.
+@derive(Eq, Show)
+pub struct RecordedPage {
+    /// Line of the page's record in the file.
+    pub line: u64
+    pub width: i64
+    pub height: i64
+    /// The page's number as the document writes it.
+    pub label: str
+    /// What is on the page, in painting order.
+    pub records: Vec<Record>
+}
+
+/// A word of a `text` record, and the place of its left end.
+@derive(Eq, Show)
+pub struct Word {
+    pub x: i64
+    pub text: str
+}
+
+/// One record of a page.
+@derive(Eq, Show)
+pub enum Record {
+    /// A filled rectangle.
+    Rect { x: i64, y: i64, width: i64, height: i64, color: Rgb }
+    /// The font of the `text` and `field` records after it, up to the next
+    /// `font` record or the end of the page. `features` is in the order the
+    /// features apply.
+    Font { face: u64, size: i64, color: Rgb, features: Vec<Feature> }
+    /// Words on one baseline, each with the place of its left end.
+    Text { baseline: i64, words: Vec<Word> }
+    /// An image asset, stretched to fill the rectangle.
+    Image { x: i64, y: i64, width: i64, height: i64, asset: str }
+    /// The place of the element with this id.
+    Anchor { x: i64, y: i64, id: str }
+    /// Where a comment applies. `comment` counts the comments from zero.
+    Comment { x: i64, y: i64, width: i64, height: i64, comment: u64 }
+    /// The box of a form field, and for a choice the value it stands for.
+    Field { x: i64, y: i64, width: i64, height: i64, name: str, value: Option<str> }
+    /// The place of a heading. `heading` counts the headings of the body
+    /// from zero.
+    Heading { x: i64, y: i64, heading: u64 }
+    /// The part of a link on one line, and what the link leads to.
+    Link { x: i64, y: i64, width: i64, height: i64, target: str }
+    /// The block of the body that the `text`, `image`, `field` and `link`
+    /// records after it are of, up to the next `block` or `marker` record
+    /// or the end of the page: the block of text that starts on a line of
+    /// the body, or with `cell` a cell of the table row on that line. Line
+    /// 0 is no block.
+    Block { line: u64, cell: Option<u64> }
+    /// As `Block`, for the marker of the list item that starts on a line.
+    Marker { line: u64 }
+    /// The language that an inline element gives the `text`, `image` and
+    /// `field` records after it, up to the next `lang` record or the end of
+    /// the page. With no tag, they are in the language of their block.
+    Lang { tag: Option<str> }
+}
+
+/// Writes a word: a space as `\s` and a backslash as `\\`.
+priv fn push_layout_word(mut out: std.text.Builder, word: str) {
+    let from: u64 = 0
+    let bytes: [u8] = word
+    for i in 0..bytes.len() {
+        if bytes[i] != ' ' && bytes[i] != '\\' { continue }
+        out.push_str(word[from..i])
+        out.push_str(if bytes[i] == ' ' { "\\s" } else { "\\\\" })
+        from = i + 1
+    }
+    out.push_str(word[from..])
+}
+
+/// Reads a word as it is written: `None` if no word is written so.
+priv fn read_layout_word(word: str) -> Option<str> {
+    if word.is_empty() { return .None }
+    let bytes: [u8] = word
+    let out = std.text.Builder.with_capacity(word.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        // A control character is one of ASCII, or one of the 32 from U+0080.
+        if bytes[i] < ' ' || bytes[i] == 127 || (bytes[i] == 0xc2 && bytes[i + 1] < 0xa0) { return .None }
+        if bytes[i] != '\\' { i += 1; continue }
+        out.push_str(word[from..i])
+        if i + 1 == bytes.len() { return .None }
+        match bytes[i + 1] {
+            's' => out.push_byte(' ')
+            '\\' => out.push_byte('\\')
+            _ => return .None
+        }
+        i += 2
+        from = i
+    }
+    out.push_str(word[from..])
+    .Some(out.finish())
+}
+
+/// Reads a whole number written in the one way the section allows.
+priv fn layout_number(word: str) -> Option<i64> {
+    let digits: view str = if word.starts_with("-") { word[1..] } else { word }
+    let plain = is_digits(digits) && digits.len() <= 15
+        && (digits == "0" || !digits.starts_with("0")) && word != "-0"
+    if !plain { return .None }
+    let number = (std.num.parse_u64(digits) ?? 0).to_i64()
+    .Some(if word.starts_with("-") { -number } else { number })
+}
+
+/// Reads a whole number that is not below zero.
+priv fn layout_count(word: str) -> Option<u64> {
+    let number = layout_number(word)?
+    if number < 0 { .None } else { .Some(number.to_u64()) }
+}
+
+priv fn layout_u32(word: str) -> Option<u32> {
+    let number = layout_count(word)?
+    if number > std.u32.MAX_U64 { .None } else { .Some(number.to_u32()) }
+}
+
+priv fn layout_color(word: str) -> Option<Rgb> {
+    let bytes: [u8] = word
+    let lower = bytes.all { b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }
+    if bytes.len() != 6 || !lower { return .None }
+    let color = (try std.num.parse_u64_radix(word, 16)).ok()?
+    .Some(Rgb { r: (color >> 16).to_u8(), g: (color >> 8).to_u8(), b: color.to_u8() })
+}
+
+priv fn layout_feature(word: str) -> Option<Feature> {
+    let equals = (try word.rfind("=")).ok()?
+    let tag = read_layout_word(word[..equals])?
+    let bytes: [u8] = tag
+    let printable = bytes.all { b => b >= ' ' && b < 127 }
+    if bytes.len() != 4 || !printable { return .None }
+    let value = layout_u32(word[equals + 1..])?
+    .Some(Feature { tag: [bytes[0], bytes[1], bytes[2], bytes[3]], value })
+}
+
+priv fn push_layout_color(mut out: std.text.Builder, color: Rgb) {
+    out.push_hex(color.r.to_u64(), 2, .Lower)
+    out.push_hex(color.g.to_u64(), 2, .Lower)
+    out.push_hex(color.b.to_u64(), 2, .Lower)
+}
+
+/// The four numbers that most records start with.
+@derive(Copy)
+priv struct RecordBox { x: i64, y: i64, width: i64, height: i64 }
+
+/// Reads the box that the words of a record start with, if there are `count`
+/// words in all.
+priv fn record_box(words: [view str], count: u64) -> Option<RecordBox> {
+    if words.len() != count { return .None }
+    let at = RecordBox {
+        x: layout_number(words[0])?
+        y: layout_number(words[1])?
+        width: layout_number(words[2])?
+        height: layout_number(words[3])?
+    }
+    if at.width >= 0 && at.height >= 0 { .Some(at) } else { .None }
+}
+
+/// Reads the words after `name` in the record of a page: `None` if no record
+/// is written so. `faces` is how many faces there are, and `font` is whether
+/// the page has a `font` record yet.
+priv fn read_record(name: str, words: [view str], faces: u64, font: bool) -> Option<Record> {
+    match name {
+        "rect" => {
+            let RecordBox { x, y, width, height } = record_box(words, 5)?
+            .Some(.Rect { x, y, width, height, color: layout_color(words[4])? })
+        }
+        "font" => {
+            if words.len() < 3 { return .None }
+            let face = layout_count(words[0])?
+            let size = layout_number(words[1])?
+            if face >= faces || size < 0 { return .None }
+            let color = layout_color(words[2])?
+            let features: Vec<Feature> = []
+            for i in 3..words.len() { features.push(layout_feature(words[i])?) }
+            .Some(.Font { face, size, color, features })
+        }
+        "text" => {
+            // The baseline, and at least one pair of a place and a word.
+            if !font || words.len() < 3 || words.len() % 2 == 0 { return .None }
+            let baseline = layout_number(words[0])?
+            let read: Vec<Word> = Vec.with_capacity(words.len() / 2)
+            for i in 0..words.len() / 2 {
+                read.push(Word {
+                    x: layout_number(words[2 * i + 1])?
+                    text: read_layout_word(words[2 * i + 2])?
+                })
+            }
+            .Some(.Text { baseline, words: read })
+        }
+        "image" => {
+            let RecordBox { x, y, width, height } = record_box(words, 5)?
+            .Some(.Image { x, y, width, height, asset: read_layout_word(words[4])? })
+        }
+        "anchor" => {
+            if words.len() != 3 { return .None }
+            .Some(.Anchor {
+                x: layout_number(words[0])?
+                y: layout_number(words[1])?
+                id: read_layout_word(words[2])?
+            })
+        }
+        "comment" => {
+            let RecordBox { x, y, width, height } = record_box(words, 5)?
+            .Some(.Comment { x, y, width, height, comment: layout_count(words[4])? })
+        }
+        "field" => {
+            if !font { return .None }
+            let RecordBox { x, y, width, height } = record_box(words, if words.len() == 6 { 6 } else { 5 })?
+            let value: Option<str> = if words.len() == 6 { .Some(read_layout_word(words[5])?) } else { .None }
+            .Some(.Field { x, y, width, height, name: read_layout_word(words[4])?, value })
+        }
+        "heading" => {
+            if words.len() != 3 { return .None }
+            .Some(.Heading {
+                x: layout_number(words[0])?
+                y: layout_number(words[1])?
+                heading: layout_count(words[2])?
+            })
+        }
+        "block" => {
+            if words.is_empty() || words.len() > 2 { return .None }
+            let line = layout_count(words[0])?
+            if words.len() == 1 { return .Some(.Block { line, cell: .None }) }
+            if line == 0 { return .None }
+            .Some(.Block { line, cell: .Some(layout_count(words[1])?) })
+        }
+        "marker" => {
+            if words.len() != 1 { return .None }
+            let line = layout_count(words[0])?
+            if line == 0 { .None } else { .Some(.Marker { line }) }
+        }
+        "lang" => {
+            if words.is_empty() { return .Some(.Lang { tag: .None }) }
+            if words.len() > 1 || !is_language_tag(words[0]) { return .None }
+            .Some(.Lang { tag: .Some(words[0].to_owned()) })
+        }
+        "link" => {
+            let RecordBox { x, y, width, height } = record_box(words, 5)?
+            .Some(.Link { x, y, width, height, target: read_layout_word(words[4])? })
+        }
+        _ => .None
+    }
+}
+
+/// How the record `name` is written, for the message about one that is not.
+priv fn record_form(name: str) -> str {
+    match name {
+        "rect" => "expected `rect <x> <y> <width> <height> <colour>`"
+        "font" => "expected `font <face> <size> <colour>` and features as `tag=value`"
+        "text" => "expected `text <baseline>` and pairs of `<x> <word>`, after a `font`"
+        "image" => "expected `image <x> <y> <width> <height> <asset>`"
+        "anchor" => "expected `anchor <x> <y> <id>`"
+        "comment" => "expected `comment <x> <y> <width> <height> <number>`"
+        "field" => "expected `field <x> <y> <width> <height> <name> [<value>]`, after a `font`"
+        "heading" => "expected `heading <x> <y> <number>`"
+        "block" => "expected `block <line>`, `block <line> <cell>` or `block 0`"
+        "marker" => "expected `marker <line>`"
+        "lang" => "expected `lang` or `lang <language tag>`"
+        "link" => "expected `link <x> <y> <width> <height> <target>`"
+        _ => "this is not a record of the layout section"
+    }
+}
+
+/// Reads the words after `page`.
+priv fn read_recorded_page(line: u64, words: [view str]) -> Option<RecordedPage> {
+    if words.len() != 3 { return .None }
+    let width = layout_number(words[0])?
+    let height = layout_number(words[1])?
+    if width <= 0 || height <= 0 { return .None }
+    .Some(RecordedPage { line, width, height, label: read_layout_word(words[2])?, records: [] })
+}
+
+/// The error for the line `text`, which is not what `message` says.
+priv fn bad_layout(line: u64, message: str, text: str) -> Error {
+    Error.new(line, "bad-layout", "$message: `$text`")
+}
+
+/// Reads a layout section.
+pub fn Recorded.read(raw: Raw) -> Recorded fails { Error } {
+    let recorded = Recorded { version: 0, faces: [], pages: [] }
+    // Whether the page being read has a `font` record yet.
+    let font = false
+    let line = raw.line
+    for text in parts_between(raw.text, '\n') {
+        line += 1
+        let words = parts_between(text, ' ')
+        let name = words[0]
+        let rest: [view str] = words[1..]
+        if line == raw.line + 1 {
+            let version: Option<u32> = if name == "version" && rest.len() == 1 { layout_u32(rest[0]) } else { .None }
+            let .Some(version) = version else {
+                fail bad_layout(line, "the layout section starts with `version <n>`", text)
+            }
+            if version != LAYOUT_VERSION {
+                fail Error.new(line, "unsupported-layout", "layout version $version is not supported")
+            }
+            recorded.version = version
+            continue
+        }
+        if name == "face" {
+            let expected = rest.len() == 1 && recorded.pages.is_empty()
+            let asset: Option<str> = if expected { read_layout_word(rest[0]) } else { .None }
+            let .Some(asset) = asset else {
+                fail bad_layout(line, "expected `face <asset>` before the pages", text)
+            }
+            recorded.faces.push(asset)
+            continue
+        }
+        if name == "page" {
+            let .Some(page) = read_recorded_page(line, rest) else {
+                fail bad_layout(line, "expected `page <width> <height> <label>`", text)
+            }
+            recorded.pages.push(page)
+            font = false
+            continue
+        }
+        if recorded.pages.is_empty() { fail bad_layout(line, "expected a `face` or a `page` record", text) }
+        let .Some(record) = read_record(name, rest, recorded.faces.len(), font) else {
+            fail bad_layout(line, record_form(name), text)
+        }
+        if name == "font" { font = true }
+        let last = recorded.pages.len() - 1
+        recorded.pages[last].records.push(record)
+    }
+    if recorded.pages.is_empty() {
+        fail Error.new(raw.line, "bad-layout", "the layout section has no page")
+    }
+    recorded
+}
+
+/// Writes the name of a record, and the numbers that it starts with.
+priv fn push_record(mut out: std.text.Builder, name: str, numbers: [i64]) {
+    out.push_str(name)
+    for number in numbers {
+        out.push_byte(' ')
+        out.push_i64(number)
+    }
+}
+
+/// Writes the section's text, without the marker line and with no line
+/// break after the last record.
+pub fn Recorded.write(recorded: Recorded) -> str {
+    let out = std.text.Builder.from_str("version ${recorded.version}")
+    for face in recorded.faces {
+        out.push_str("\nface ")
+        push_layout_word(mut out, face)
+    }
+    for page in recorded.pages {
+        out.push_byte('\n')
+        push_record(mut out, "page", [page.width, page.height])
+        out.push_byte(' ')
+        push_layout_word(mut out, page.label)
+        for record in page.records {
+            out.push_byte('\n')
+            write_record(mut out, record)
+        }
+    }
+    out.finish()
+}
+
+priv fn write_record(mut out: std.text.Builder, record: Record) {
+    match record {
+        .Rect { x, y, width, height, color } => {
+            push_record(mut out, "rect", [x, y, width, height])
+            out.push_byte(' ')
+            push_layout_color(mut out, color)
+        }
+        .Font { face, size, color, features } => {
+            push_record(mut out, "font", [face.to_i64(), size])
+            out.push_byte(' ')
+            push_layout_color(mut out, color)
+            for feature in features {
+                let tag = std.text.Builder.new()
+                tag.push_utf8_lossy(feature.tag)
+                out.push_byte(' ')
+                push_layout_word(mut out, tag.finish())
+                out.push_byte('=')
+                out.push_u64(feature.value.to_u64())
+            }
+        }
+        .Text { baseline, words } => {
+            push_record(mut out, "text", [baseline])
+            for word in words {
+                out.push_byte(' ')
+                out.push_i64(word.x)
+                out.push_byte(' ')
+                push_layout_word(mut out, word.text)
+            }
+        }
+        .Image { x, y, width, height, asset } => {
+            push_record(mut out, "image", [x, y, width, height])
+            out.push_byte(' ')
+            push_layout_word(mut out, asset)
+        }
+        .Anchor { x, y, id } => {
+            push_record(mut out, "anchor", [x, y])
+            out.push_byte(' ')
+            push_layout_word(mut out, id)
+        }
+        .Comment { x, y, width, height, comment } => {
+            push_record(mut out, "comment", [x, y, width, height, comment.to_i64()])
+        }
+        .Field { x, y, width, height, name, value } => {
+            push_record(mut out, "field", [x, y, width, height])
+            out.push_byte(' ')
+            push_layout_word(mut out, name)
+            if value is .Some(value) {
+                out.push_byte(' ')
+                push_layout_word(mut out, value)
+            }
+        }
+        .Heading { x, y, heading } => push_record(mut out, "heading", [x, y, heading.to_i64()])
+        .Block { line, cell } => {
+            push_record(mut out, "block", [line.to_i64()])
+            if cell is .Some(cell) { push_record(mut out, "", [cell.to_i64()]) }
+        }
+        .Marker { line } => push_record(mut out, "marker", [line.to_i64()])
+        .Lang { tag } => {
+            out.push_str("lang")
+            if tag is .Some(tag) {
+                out.push_byte(' ')
+                out.push_str(tag)
+            }
+        }
+        .Link { x, y, width, height, target } => {
+            push_record(mut out, "link", [x, y, width, height])
+            out.push_byte(' ')
+            push_layout_word(mut out, target)
+        }
+    }
+}
