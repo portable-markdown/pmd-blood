@@ -6,3 +6,12 @@ test "a file is found from the top directory of the workspace" {
         assert (try read("spec/samples/missing.pmd")).is_err()
     }
 }
+
+test "the names in a directory are in order" {
+    provide { std.sys.SystemFs } {
+        let found = names("spec/samples")?
+        assert found.contains("minimal.pmd")
+        for i in 1..found.len() { assert found[i - 1] < found[i] }
+        assert (try names("spec/missing")).is_err()
+    }
+}

@@ -4,15 +4,28 @@ namespace pmd.testing
 /// Reads a file, given by its path from the top directory of the workspace.
 /// The tests may be run there, in a package or in a directory of it.
 pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let up = ""
-    for _ in 0..4 {
-        if std.sys.Fs.exists("${up}workspace.blood")? { return std.sys.Fs.read("$up$path")? }
-        up.push("../")
-    }
-    std.sys.Fs.read(path)?
+    std.sys.Fs.read("${way_up()?}$path")?
 }
 
 /// Reads a text file, as [[pmd.testing.read]] does.
 pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.bytes.to_str(read(path)?)?
+}
+
+/// The names of what is in a directory, in order. Its path is given as that of
+/// a file is in [[pmd.testing.read]].
+pub fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list("${way_up()?}$dir")?]
+    names.sort_unstable()
+    names
+}
+
+/// What leads from the directory of the tests to the top directory.
+priv fn way_up() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let up = ""
+    for _ in 0..4 {
+        if std.sys.Fs.exists("${up}workspace.blood")? { return up }
+        up.push("../")
+    }
+    ""
 }
