@@ -1,0 +1,67 @@
+namespace pmd.layout
+
+priv fn paragraph(text: str) -> pmd.Block {
+    pmd.Block { line: 1, kind: .Paragraph([.Text(text.clone())]) }
+}
+
+/// A paragraph that starts with a line break.
+priv fn after_break(text: str) -> pmd.Block {
+    pmd.Block { line: 1, kind: .Paragraph([.HardBreak, .Text(text.clone())]) }
+}
+
+test "a note has a line for each paragraph and says the boxes of a list" {
+    assert block_text([]) == ""
+    assert block_text([paragraph("One"), paragraph("\u{fffc} two")]) == "One\n two"
+    let inner: pmd.BlockKind = .List {
+        start: .None
+        items: [[paragraph("inner")], []]
+        ticked: [.Some(false), .Some(true)]
+    }
+    let outer: pmd.BlockKind = .List {
+        start: .Some(1)
+        items: [[pmd.Block { line: 1, kind: inner }, paragraph("more")], [paragraph("last")]]
+        ticked: [.Some(true)]
+    }
+    let blocks: Vec<pmd.Block> = [
+        pmd.Block { line: 1, kind: .Code { info: "", text: "a\n  b\n\n", open: false } }
+        pmd.Block { line: 1, kind: .Rule }
+        pmd.Block { line: 1, kind: .Quote([pmd.Block { line: 1, kind: outer }]) }
+    ]
+    // An item with a box and no line has its box after the line before.
+    assert block_text(blocks) == "a\n  b\n\u{2612} \u{2610} inner\u{2612} \nmore\nlast"
+    // A line break that starts the note has the box after it.
+    let broken: pmd.BlockKind = .List {
+        start: .None
+        items: [[after_break("One")], [after_break("Two")]]
+        ticked: [.Some(true), .Some(false)]
+    }
+    assert block_text([pmd.Block { line: 1, kind: broken }]) == "\n\u{2612} One\n\u{2610} \nTwo"
+}
+
+test "a comment is a note over its passage or beside its block" {
+    let comments = "::: comment {by=\"Sam (QA)\" date=2026-10-06T09:30:00+02:00}\nFirst *line*.\n\n- Second line\n:::"
+    let doc = pmd.parse("%PMD-0.1\n%PMD:meta\ntitle: T\n%PMD:body\nText.\n%PMD:comments\n$comments\n%PMD:end\n")?
+    let text = "004600690072007300740020006C0069006E0065002E000A005300650063006F006E00640020006C0069006E0065"
+    assert note_entries(7, doc.comment_list()[0])
+        == " /NM (comment-7) /Contents <FEFF$text> /T (Sam \\(QA\\)) /M (D:20261006093000+02'00')"
+
+    // A passage on two lines is one highlight with the corners of both
+    // boxes, around all of them, and it paints nothing.
+    let objects = PdfObjects {}
+    let passage: Vec<PageBox> = [
+        PageBox { x: 100_000, y: 200_000, width: 50_000, height: 12_000 },
+        PageBox { x: 70_000, y: 214_000, width: 30_000, height: 12_000 },
+    ]
+    let note = write_note(mut objects, " /NM (n)", passage, 800_000, 9)
+    assert note == PdfNote { id: 1, rect: "[70 574 150 600]" }
+    let corners = "[100 600 150 600 100 588 150 588 70 586 100 586 70 574 100 574]"
+    let highlight = "/Subtype /Highlight /Rect [70 574 150 600] /QuadPoints $corners"
+    assert objects.bodies[0].to_str()?
+        == "<< /Type /Annot $highlight /C [1 0.914 0.541] /CA 0 /AP << /N 9 0 R >> /NM (n) >>"
+    // A comment on a block is a note to the left of the block's corner.
+    let corner: Vec<PageBox> = [PageBox { x: 70_866, y: 100_000, width: 0, height: 0 }]
+    let note = write_note(mut objects, " /NM (n)", corner, 800_000, 9)
+    assert note == PdfNote { id: 2, rect: "[48.866 680 68.866 700]" }
+    let icon = "/Subtype /Text /Rect [48.866 680 68.866 700] /Name /Comment"
+    assert objects.bodies[1].to_str()? == "<< /Type /Annot $icon /C [1 0.914 0.541] /NM (n) >>"
+}

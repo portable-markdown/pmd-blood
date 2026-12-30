@@ -1,0 +1,138 @@
+/// The comments of a document as the notes of a PDF file.
+namespace pmd.layout
+
+/// The text of a note, while it is put together.
+priv struct NoteText {
+    text: std.text.Builder
+    /// What the next line starts with: the boxes of the list items that
+    /// start on it.
+    boxes: str = ""
+}
+
+/// The text of blocks with no markup, one line for each paragraph.
+priv fn block_text(blocks: [pmd.Block]) -> str {
+    let note = NoteText { text: std.text.Builder.new() }
+    add_block_text(mut note, blocks)
+    note.text.finish()
+}
+
+priv fn add_block_text(mut note: NoteText, blocks: [pmd.Block]) {
+    for block in blocks {
+        match block.kind {
+            .Heading { content, .. } | .Paragraph(content) => {
+                add_note_line(mut note, pmd.text_of(content))
+            }
+            .Code { text, .. } | .Html(text) => add_note_line(mut note, without_space_after(text))
+            .Quote(children) | .Directive { children, .. } => add_block_text(mut note, children)
+            .List { items, ticked, .. } => {
+                for index in 0..items.len() {
+                    // An item's box is said as a ballot box.
+                    let box = pmd.ticked(ticked, index)
+                    if box is .Some(tick) {
+                        note.boxes.push(if tick { "\u{2612} " } else { "\u{2610} " })
+                    }
+                    add_block_text(mut note, items[index])
+                    // The box of an item with no line ends the line before.
+                    if box.is_some() { note.text.push_str(std.mem.take(mut note.boxes)) }
+                }
+            }
+            .Table { head, rows, .. } => {
+                for row in head { add_note_line(mut note, row_text(row)) }
+                for row in rows { add_note_line(mut note, row_text(row)) }
+            }
+            .Rule => {}
+        }
+    }
+}
+
+priv fn add_note_line(mut note: NoteText, text: str) {
+    // What stands for an image or a field has no words.
+    let line = text.replace("\u{fffc}", "")
+    let is_first = note.text.is_empty()
+    // Nothing is before the line, nor in it.
+    if is_first && line.is_empty() { return }
+    // The boxes come after a line break: the one that ends the line before,
+    // or at the start of the note one that the text itself starts with.
+    let from: u64 = if is_first && line.starts_with("\n") { 1 } else { 0 }
+    if !is_first || from == 1 { note.text.push_byte('\n') }
+    note.text.push_str(std.mem.take(mut note.boxes))
+    note.text.push_str(line[from..])
+}
+
+priv fn row_text(row: pmd.TableRow) -> str {
+    std.text.join([pmd.text_of(cell.content) for cell in row.cells], " | ")
+}
+
+/// The colour of a note, which is that of the mark the default style paints.
+priv const NOTE_COLOR: str = "/C [1 0.914 0.541]"
+
+/// What every note of a comment says: its text, who wrote it and when.
+/// `number` counts the comments from zero.
+priv fn note_entries(number: u64, comment: pmd.Comment) -> str {
+    let entries = " /NM (comment-$number) /Contents ${text_string(block_text(comment.content))}"
+    if comment.by is .Some(by) { entries.push(" /T ${text_string(by)}") }
+    if comment.date is .Some(date) { entries.push(" /M (${pdf_date(date)})") }
+    entries
+}
+
+/// A note of a comment: its number, and its rectangle as PDF writes it.
+@derive(Eq, Show)
+priv struct PdfNote { id: u64, rect: str }
+
+/// Writes the note of a comment on a page where the comment has places.
+/// A quoted passage is a highlight over its boxes, which paints nothing: the
+/// page has the highlight already. It has no opacity as well as nothing to
+/// draw, for the programs that draw a highlight of their own. A comment on
+/// a block is a note beside the block's corner.
+@overflow(wrap)
+priv fn write_note(
+    mut objects: PdfObjects,
+    entries: str,
+    places: [PageBox],
+    page_height: i64,
+    blank: u64,
+) -> PdfNote {
+    // The corners of each box: its top from left to right, then its bottom.
+    let corners = ""
+    let around: Option<PageBox> = .None
+    for place in places {
+        if place.width <= 0 { continue }
+        let left = pt(place.x)
+        let right = pt(place.x + place.width)
+        let top = pt(page_height - place.y)
+        let bottom = pt(page_height - place.y - place.height)
+        corners.push(" $left $top $right $top $left $bottom $right $bottom")
+        around = .Some(if around is .Some(all) { box_around(all, place) } else { place })
+    }
+    let .Some(around) = around else {
+        let corner = PageBox { x: 0, y: 0, width: 0, height: 0 }
+        if !places.is_empty() { corner = places[0] }
+        let right = std.num.max(corner.x - 2000, 20_000)
+        let top = page_height - corner.y
+        let rect = "[${pt(right - 20_000)} ${pt(top - 20_000)} ${pt(right)} ${pt(top)}]"
+        let body = "<< /Type /Annot /Subtype /Text /Rect $rect /Name /Comment $NOTE_COLOR$entries >>"
+        return PdfNote { id: pdf_add(mut objects, body), rect }
+    }
+    let rect = page_rect(around, page_height)
+    let shape = "/Rect $rect /QuadPoints [${corners[1..]}] $NOTE_COLOR /CA 0"
+    let body = "<< /Type /Annot /Subtype /Highlight $shape /AP << /N $blank 0 R >>$entries >>"
+    PdfNote { id: pdf_add(mut objects, body), rect }
+}
+
+/// The smallest box that holds both.
+@overflow(wrap)
+priv fn box_around(a: PageBox, b: PageBox) -> PageBox {
+    let (x, y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    let right = std.num.max(a.x + a.width, b.x + b.width)
+    let bottom = std.num.max(a.y + a.height, b.y + b.height)
+    PageBox { x, y, width: right - x, height: bottom - y }
+}
+
+/// A box of a page as a rectangle of PDF, which measures up from the
+/// bottom of the page.
+@overflow(wrap)
+priv fn page_rect(place: PageBox, page_height: i64) -> str {
+    let (left, right) = (pt(place.x), pt(place.x + place.width))
+    let (top, bottom) = (pt(page_height - place.y), pt(page_height - place.y - place.height))
+    "[$left $bottom $right $top]"
+}
