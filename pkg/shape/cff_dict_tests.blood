@@ -37,6 +37,7 @@ priv fn made_dict_operator(name: str) -> u32 {
         "UnderlineThickness" => 0x0c04
         "FontMatrix" => 0x0c07
         "BlueScale" => 0x0c09
+        "StemSnapH" => 0x0c0c
         "ROS" => 0x0c1e
         "FDArray" => 0x0c24
         "FDSelect" => 0x0c25

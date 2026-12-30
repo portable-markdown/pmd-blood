@@ -40,6 +40,9 @@ priv struct DictReader {
     stack: CffStack
     /// The number on top of the stack, if it was written out in decimal.
     decimal: Option<Decimal> = .None
+    /// Whether the DICT belongs to programs. Nobody reads the hints there, so
+    /// their numbers stay as they are.
+    is_private: bool = false
 }
 
 /// The next entry of `dict`, or `None` at its end.
@@ -80,7 +83,7 @@ priv fn next_dict_entry(dict: [u8], mut reader: DictReader) -> Option<DictEntry>
             pop_cff_fixed(mut reader.stack)
             push_cff_fixed(mut reader.stack, decimal_value(decimal, true))?
         }
-        let entry = dict_entry(operator, mut reader.stack) ?? .Broken
+        let entry = dict_entry(operator, reader.is_private, mut reader.stack) ?? .Broken
         reader.stack.len = 0
         reader.decimal = .None
         reader.start = reader.at
@@ -110,13 +113,13 @@ priv fn is_dict_operator(operator: u64) -> bool {
 
 /// What an operator says with the numbers on the stack, or `None` if they do
 /// not fit it.
-priv fn dict_entry(operator: u64, mut stack: CffStack) -> Option<DictEntry> {
+priv fn dict_entry(operator: u64, is_private: bool, mut stack: CffStack) -> Option<DictEntry> {
     match operator {
         // `FontBBox`
         5 => .Some(.Reach(cff_fixed_at(stack, 1), cff_fixed_at(stack, 3)))
         // The operators whose numbers count from the one before.
         6 | 7 | 8 | 9 | 0x0c0c | 0x0c0d => {
-            add_up_cff_numbers(mut stack)
+            if !is_private { add_up_cff_numbers(mut stack) }
             .Some(.Other)
         }
         // `Charset`

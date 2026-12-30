@@ -7,6 +7,9 @@ priv struct MadePrograms {
     /// Programs that only these glyphs can call, and those that all can.
     subrs: Vec<str> = []
     shared: Vec<str> = []
+    /// The DICT that belongs to these glyphs. The first programs come right
+    /// behind it.
+    private: str = "6 Subrs"
     /// Entries of the first DICT beside the usual ones.
     top: str = ""
     /// The names of the glyphs. They are at byte 1000 of the table.
@@ -21,10 +24,12 @@ priv fn program_tables(made: MadePrograms) -> Vec<MadeTable> {
     let rest = made.names.clone()
     let programs = 1000 + rest.len()
     rest.append_copy(cff_list([made_program(p) for p in made.glyphs]))
-    let private = 1000 + rest.len()
-    rest.append_copy(made_dict("6 Subrs"))
+    let start = 1000 + rest.len()
+    let private = made_dict(made.private)
+    rest.append_copy(private)
     rest.append_copy(cff_list([made_program(p) for p in made.subrs]))
-    let top = made_dict("${made.top} $programs CharStrings 6 $private Private")
+    let entries = "$programs CharStrings ${private.len()} $start Private"
+    let top = made_dict("${made.top} $entries")
     let cff = made_cff(top, [made_program(p) for p in made.shared], rest)
     tables_around(cff, made.glyphs.len(), made.units_per_em)
 }
@@ -226,6 +231,18 @@ test "the parts of an accented glyph go by their names" {
     assert accented_with([], "")? == ""
     let wrong = "30000 CharStrings 1000 charset"
     assert accented_with([0, 0, 34, 0, 125], wrong)? == ""
+}
+
+test "hints do not change the place of the programs" {
+    // An operator without numbers takes those from before, here the first one.
+    for private in ["12 7 BlueValues Subrs", "13 7 StemSnapH Subrs"] {
+        let path = drawn_with(MadePrograms {
+            glyphs: ["-107 callsubr endchar"],
+            subrs: ["5 hlineto 5 vlineto"],
+            private: private.clone(),
+        })?
+        assert path == "M0,0 L5,0 L5,5 Z"
+    }
 }
 
 test "a list has places of one to four bytes" {

@@ -211,6 +211,7 @@ priv fn program_font(
     if private.end > cff.len() { return .None }
     let subrs = CffIndex {}
     let reader = DictReader.default()
+    reader.is_private = true
     let at: u64 = 0
     while next_dict_entry(cff[private.start..private.end], mut reader) is .Some(entry) {
         if entry is .Subrs(distance) {
