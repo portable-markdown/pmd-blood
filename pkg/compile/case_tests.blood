@@ -1,0 +1,22 @@
+namespace pmd.compile
+
+test "text has the lower case that unicode gives it" {
+    for (text, expected) in [
+        ("", ""), ("A b-C 1", "a b-c 1"), ("ÀÉ ẞ ÜBER", "àé ß über"), ("ЖУК", "жук"), ("Ǆ Ǉ ǅ", "ǆ ǉ ǆ"), ("ⒶⅣ", "ⓐⅳ"),
+        ("中文 ﬁ", "中文 ﬁ"), ("İstanbul", "i\u{307}stanbul"), ("\u{10400}", "\u{10428}"),
+    ] {
+        assert lower_case(text) == expected
+    }
+}
+
+test "a sigma at the end of a word has a form of its own" {
+    for (text, expected) in [
+        ("ΟΔΥΣΣΕΥΣ", "οδυσσευς"), ("ΟΔΟΣ ΟΔΥΣΣΕΩΣ", "οδος οδυσσεως"), ("Σ", "σ"), ("ΣΣ", "σς"), ("1Σ", "1σ"), ("ΑΣ1", "ας1"),
+        ("ΑΣ-Β", "ας-β"), ("Α Σ", "α σ"), ("ΑσΣ", "ασς"),
+        // An apostrophe, a period and an accent are passed over.
+        ("ΑΣ'", "ας'"), ("ΑΣ'Β", "ασ'β"), ("Α.Σ.", "α.ς."), ("Α.Σ.Β", "α.σ.β"), ("'Σ", "'σ"), ("Α\u{301}Σ\u{301}", "α\u{301}ς\u{301}"),
+        ("Α\u{301}Σ\u{301}Β", "α\u{301}σ\u{301}β"), ("ΑʰΣʰ中", "αʰςʰ中"),
+    ] {
+        assert lower_case(text) == expected
+    }
+}

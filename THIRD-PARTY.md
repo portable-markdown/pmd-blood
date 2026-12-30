@@ -17,6 +17,7 @@ The tables of characters in the files below come from the [Unicode Character Dat
 - [`pkg/style/parse.blood`](pkg/style/parse.blood): the letters that are numbers.
 - [`pkg/markdown/punctuation.blood`](pkg/markdown/punctuation.blood): which characters are punctuation in Markdown.
 - [`pkg/markdown/casefold.blood`](pkg/markdown/casefold.blood): the characters that are compared as two or three others where case does not count.
+- [`pkg/compile/case.blood`](pkg/compile/case.blood): the characters around which a sigma ends a word.
 
 They are under this licence:
 
