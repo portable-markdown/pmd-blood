@@ -1,0 +1,65 @@
+namespace pmd.layout
+
+/// The streams of a PDF file, each as it was before it was compressed.
+/// Those that hold the objects of the file and its table are left out.
+priv fn pdf_streams(pdf: [u8]) -> Vec<Vec<u8>> fails { std.NotFound } {
+    let streams: Vec<Vec<u8>> = []
+    for body in unpack(pdf).get()? {
+        if !body[..].ends_with(b"\nendstream") { continue }
+        let end = body.len() - 10
+        let start = body[..].find(0, end, b" >>\nstream\n") + 11
+        let dict = std.text.from_utf8_lossy(body[..start])
+        if dict.starts_with("<< /Type /ObjStm ") || dict.starts_with("<< /Type /XRef ") { continue }
+        assert dict.contains("/Length ${end - start} >>")
+        if dict.contains("/Filter /FlateDecode") && !dict.contains("/Predictor") {
+            streams.push(pmd.flate.inflate(body[start..end]).get()?)
+        } else {
+            streams.push(body[start..end].to_vec())
+        }
+    }
+    streams
+}
+
+/// The place of a text in a file.
+priv fn text_place(pdf: [u8], text: str) -> Option<u64> {
+    let at = pdf.find(0, pdf.len(), text)
+    if at < pdf.len() { .Some(at) } else { .None }
+}
+
+test "every object is where the table at the end says" {
+    let objects = PdfObjects {}
+    let first = pdf_reserve(mut objects)
+    let second = pdf_stream(mut objects, "/Kind /Test", b"data")
+    pdf_set(mut objects, first, "<< /Next 2 0 R >>")
+    // More objects than are packed together.
+    for number in 0..PACK { pdf_add(mut objects, "<< /Number $number >>") }
+    let bodies = objects.bodies.clone()
+    let file = pdf_finish(move objects, first, second)
+    let pdf: [u8] = file
+    assert pdf.starts_with(b"%PDF-1.7\n")
+    // A stream is in the file as it is, and no other object is.
+    let stream = "2 0 obj\n<< /Kind /Test /Length 4 >>\nstream\ndata\nendstream\nendobj\n"
+    assert text_place(pdf, stream) == .Some(15)
+    assert text_place(pdf, "/Next") == .None
+
+    // The table gives every object as it was, then what packs them, and
+    // itself.
+    let read = unpack(pdf).get()?
+    assert read[..bodies.len()] == bodies
+    assert read.len() == bodies.len() + 3
+    // Each says how many objects it packs, and where the first is
+    // after the numbers and places of all.
+    let said: Vec<str> = [
+        "<< /Type /ObjStm /N 200 /First 1626 /Filter ",
+        "<< /Type /ObjStm /N 1 /First 6 /Filter ",
+        "<< /Type /XRef /Size 206 /W [1 2 2] /Root 1 0 R /Info 2 0 R /Filter ",
+    ]
+    for index in 0..3 { assert read[bodies.len() + index][..].starts_with(said[index]) }
+    let table = text_place(pdf, "205 0 obj\n<< /Type /XRef ").get()?
+    assert pdf.ends_with("\nendstream\nendobj\nstartxref\n$table\n%%EOF\n")
+
+    // A file that is cut, or whose table is not where it says, is not read.
+    assert unpack(pdf[..pdf.len() - 1]) == .None
+    let moved = std.text.from_utf8_lossy(pdf).replace("startxref\n$table\n", "startxref\n15\n")
+    assert unpack(moved) == .None
+}

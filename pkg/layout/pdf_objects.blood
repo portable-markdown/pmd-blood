@@ -1,0 +1,287 @@
+/// The objects of a PDF file: how they are numbered and packed, and the table
+/// that says where each of them is.
+namespace pmd.layout
+
+/// How many objects are packed together at most, so a reader that wants
+/// one of them does not unpack them all.
+priv const PACK: u64 = 200
+
+/// The objects of a PDF file. An object's number is its place here, from one.
+@derive(Default)
+priv struct PdfObjects {
+    bodies: Vec<Vec<u8>> = []
+    /// Whether each object is a stream.
+    streams: Vec<bool> = []
+}
+
+/// Takes a number for an object that is written later.
+priv fn pdf_reserve(mut objects: PdfObjects) -> u64 {
+    objects.bodies.push([])
+    objects.streams.push(false)
+    objects.bodies.len()
+}
+
+priv fn pdf_set(mut objects: PdfObjects, id: u64, body: str) {
+    objects.bodies[id - 1] = std.bytes.of_str(body)
+}
+
+priv fn pdf_add(mut objects: PdfObjects, body: str) -> u64 {
+    let id = pdf_reserve(mut objects)
+    pdf_set(mut objects, id, body)
+    id
+}
+
+/// Adds a stream. `dict` holds the entries of its dictionary but the length.
+priv fn pdf_stream(mut objects: PdfObjects, dict: str, data: [u8]) -> u64 {
+    let id = pdf_add(mut objects, "<< $dict /Length ${data.len()} >>\nstream\n")
+    objects.bodies[id - 1].push_bytes(data)
+    objects.bodies[id - 1].push_str("\nendstream")
+    objects.streams[id - 1] = true
+    id
+}
+
+/// Adds a stream of bytes that are worth compressing.
+priv fn pdf_packed(mut objects: PdfObjects, dict: str, data: [u8]) -> u64 {
+    let filter = "/Filter /FlateDecode"
+    if !dict.is_empty() { filter = "$dict $filter" }
+    pdf_stream(mut objects, filter, pmd.flate.deflate(data))
+}
+
+/// Where an object is. The table at the end of the file has one of these
+/// for each object.
+@derive(Copy)
+priv struct ObjectPlace {
+    /// 1 for an object of the file, and 2 for one in a stream of objects.
+    kind: u8
+    /// The place in the file, or the number of the stream of objects.
+    at: u64
+    /// The place among the objects of the stream.
+    within: u64
+}
+
+/// Objects that are packed together: the entries of the stream that holds
+/// them, and what it holds.
+priv struct ObjectPack { dict: str, data: Vec<u8> }
+
+/// Writes the file. A stream is an object of the file. The other objects
+/// are packed into streams of objects, which are compressed, and a last
+/// stream says where every object is.
+priv fn pdf_finish(move objects: PdfObjects, root: u64, info: u64) -> Vec<u8> {
+    // The second line marks the file as binary for programs that guess.
+    let out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec()
+    let count = objects.bodies.len()
+    // How many objects are still to pack, and how many the stream of
+    // objects that is being filled holds.
+    let left: u64 = 0
+    for stream in objects.streams {
+        if !stream { left += 1 }
+    }
+    let within: u64 = 0
+    // The first of the table is of no object.
+    let places: Vec<ObjectPlace> = Vec.with_capacity(count + 2)
+    places.push(ObjectPlace { kind: 0, at: 0, within: 0xFFFF })
+    let pack = count + 1
+    let head = ""
+    let held: Vec<u8> = []
+    let packs: Vec<ObjectPack> = []
+    for index in 0..count {
+        let id = index + 1
+        if objects.streams[index] {
+            places.push(ObjectPlace { kind: 1, at: out.len(), within: 0 })
+            write_object(mut out, id, objects.bodies[index])
+            continue
+        }
+        places.push(ObjectPlace { kind: 2, at: pack, within })
+        head.push("$id ${held.len()} ")
+        held.push_bytes(objects.bodies[index])
+        held.push('\n')
+        left -= 1
+        within += 1
+        if within == PACK || left == 0 {
+            let data = std.bytes.of_str(head)
+            data.push_bytes(held)
+            packs.push(ObjectPack { dict: "/Type /ObjStm /N $within /First ${head.len()}", data })
+            head = ""
+            held.clear()
+            pack += 1
+            within = 0
+        }
+    }
+    for packed in packs {
+        let id = pdf_packed(mut objects, packed.dict, packed.data)
+        places.push(ObjectPlace { kind: 1, at: out.len(), within: 0 })
+        write_object(mut out, id, objects.bodies[id - 1])
+    }
+    // The table is an object too, and says where it is itself.
+    let start = out.len()
+    places.push(ObjectPlace { kind: 1, at: start, within: 0 })
+    let size = places.len()
+    let wide: u64 = 1
+    while wide < 8 && std.num.max(start, size) >> (8 * wide) != 0 { wide += 1 }
+    let table: Vec<u8> = Vec.with_capacity(size * (3 + wide))
+    for place in places {
+        table.push(place.kind)
+        for part in 0..wide { table.push((place.at >> (8 * (wide - 1 - part))).to_u8()) }
+        table.push_u16_be(place.within.to_u16())
+    }
+    let dict = "/Type /XRef /Size $size /W [1 $wide 2] /Root $root 0 R /Info $info 0 R"
+    let id = pdf_packed(mut objects, dict, table)
+    write_object(mut out, id, objects.bodies[id - 1])
+    out.push_str("startxref\n$start\n%%EOF\n")
+    out
+}
+
+/// Writes an object of the file itself.
+priv fn write_object(mut out: Vec<u8>, id: u64, body: [u8]) {
+    out.push_str("$id 0 obj\n")
+    out.push_bytes(body)
+    out.push_str("\nendobj\n")
+}
+
+/// Reads back the objects of a PDF file that [[pmd.layout.Layout.pdf]]
+/// wrote, each as it was before it was packed, in the order of their
+/// numbers. The objects are found as a reader of PDF finds them, by the
+/// table at the end of the file. This is for tests, which look into what the
+/// file holds.
+pub fn unpack(pdf: [u8]) -> Option<Vec<Vec<u8>>> { (try read_objects(pdf)).ok() }
+
+priv fn read_objects(
+    pdf: [u8],
+) -> Vec<Vec<u8>> fails { std.Malformed, std.NotFound, std.Overflow } {
+    if !pdf.ends_with(b"\n%%EOF\n") { fail std.NotFound {} }
+    let tail = pdf[..pdf.len() - 7]
+    let line = std.bytes.rfind_byte(tail, '\n').get()?
+    let start = number_in(tail[line + 1..])?
+    if !tail[..line].ends_with(b"\nendobj\nstartxref") { fail std.NotFound {} }
+    let last = read_object(pdf, start)?
+    let table = read_packed(pdf[last.from..last.to])?
+    let said = table.said.strip_prefix("/Type /XRef /Size ")?.split_once(" /W [1 ")?
+    let size = number_in(said.before)?
+    let wide = number_in(said.after.split_once(" 2] /Root ")?.before)?
+    if size != last.number + 1 || wide > 8 || table.data.len() != size * (3 + wide) {
+        fail std.NotFound {}
+    }
+    let none = place_in(table.data, wide, 0)
+    if none.kind != 0 || none.at != 0 || none.within != 0xFFFF { fail std.NotFound {} }
+    // The streams of objects that were read.
+    let packs: std.BTreeMap<u64, PackedObjects> = std.BTreeMap.new()
+    let objects: Vec<Vec<u8>> = Vec.with_capacity(size - 1)
+    for id in 1..size {
+        let place = place_in(table.data, wide, id)
+        match place.kind {
+            1 => {
+                let found = read_object(pdf, place.at)?
+                if found.number != id { fail std.NotFound {} }
+                objects.push(pdf[found.from..found.to].to_vec())
+            }
+            2 => {
+                if !packs.contains(place.at) {
+                    // The stream of objects is an object of the file itself.
+                    if place.at >= size { fail std.NotFound {} }
+                    let pack = place_in(table.data, wide, place.at)
+                    if pack.kind != 1 { fail std.NotFound {} }
+                    let span = read_object(pdf, pack.at)?
+                    packs.insert(place.at, packed_objects(read_packed(pdf[span.from..span.to])?)?)
+                }
+                let pack = packs.get_view(place.at).get()?
+                if pack.number(2 * place.within)? != id { fail std.NotFound {} }
+                objects.push(pack.object(place.within)?)
+            }
+            _ => fail std.NotFound {}
+        }
+    }
+    objects
+}
+
+/// The number that is written here and nothing else.
+priv fn number_in(text: [u8]) -> u64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_u64(text.to_str()?)?
+}
+
+/// Where an object of the file is, without what is around every object.
+@derive(Copy)
+priv struct ObjectSpan { number: u64, from: u64, to: u64 }
+
+/// The object at a place of the file.
+priv fn read_object(
+    pdf: [u8],
+    at: u64,
+) -> ObjectSpan fails { std.Malformed, std.NotFound, std.Overflow } {
+    if at > pdf.len() { fail std.NotFound {} }
+    let head = pdf.find(at, pdf.len(), b" 0 obj\n")
+    let number = number_in(pdf[at..head])?
+    let from = head + 7
+    if from > pdf.len() { fail std.NotFound {} }
+    let to = pdf.find(from, pdf.len(), b"\nendobj\n")
+    if pdf[from..].starts_with(b"<< ") {
+        // A stream ends after as many bytes as it says it has.
+        let dict = pdf.find(from, pdf.len(), b" >>\nstream\n")
+        if dict < to {
+            let length = number_in(pdf[from..dict].to_str()?.rsplit_once("/Length ")?.after)?
+            if length > pdf.len() { fail std.NotFound {} }
+            to = dict + 11 + length + 10
+        }
+    }
+    if to > pdf.len() || !pdf[to..].starts_with(b"\nendobj\n") { fail std.NotFound {} }
+    ObjectSpan { number, from, to }
+}
+
+/// What a compressed stream holds, and the entries before its filter.
+priv struct PackedStream { said: str, data: Vec<u8> }
+
+priv fn read_packed(body: [u8]) -> PackedStream fails { std.Malformed, std.NotFound } {
+    let dict = body.find(0, body.len(), b" >>\nstream\n")
+    if dict < 3 || dict + 21 > body.len() { fail std.NotFound {} }
+    let said = body[3..dict].to_str()?.rsplit_once(" /Filter /FlateDecode /Length ")?.before
+    let data = pmd.flate.inflate(body[dict + 11..body.len() - 10]).get()?
+    PackedStream { said, data }
+}
+
+/// The place that the table gives the object `id`.
+priv fn place_in(table: [u8], wide: u64, id: u64) -> ObjectPlace {
+    let entry = table[id * (3 + wide)..(id + 1) * (3 + wide)]
+    let at: u64 = 0
+    for byte in entry[1..1 + wide] { at = at << 8 | byte.to_u64() }
+    ObjectPlace { kind: entry[0], at, within: std.bytes.load_u16_be(entry, 1 + wide).to_u64() }
+}
+
+/// A stream of objects that was read.
+priv struct PackedObjects {
+    count: u64
+    /// Where the first object starts.
+    first: u64
+    /// The number of each object, and its place after the first one.
+    head: Vec<str>
+    data: Vec<u8>
+}
+
+priv fn packed_objects(
+    move stream: PackedStream,
+) -> PackedObjects fails { std.Malformed, std.NotFound, std.Overflow } {
+    let said = stream.said.strip_prefix("/Type /ObjStm /N ")?.split_once(" /First ")?
+    let (count, first) = (number_in(said.before)?, number_in(said.after)?)
+    if first > stream.data.len() { fail std.NotFound {} }
+    let head = stream.data[..first].to_str()?.split(" ")
+    PackedObjects { count, first, head, data: move stream.data }
+}
+
+priv fn PackedObjects.number(
+    pack: PackedObjects,
+    at: u64,
+) -> u64 fails { std.Malformed, std.NotFound, std.Overflow } {
+    if at >= pack.head.len() { fail std.NotFound {} }
+    number_in(pack.head[at])?
+}
+
+/// What the object at a place among the objects of the stream is.
+priv fn PackedObjects.object(
+    pack: PackedObjects,
+    within: u64,
+) -> Vec<u8> fails { std.Malformed, std.NotFound, std.Overflow } {
+    let from = pack.first + pack.number(2 * within + 1)?
+    // An object ends where the next one starts, or the stream.
+    let to = pack.data.len()
+    if within + 1 < pack.count { to = pack.first + pack.number(2 * within + 3)? }
+    if from >= to || to > pack.data.len() || pack.data[to - 1] != '\n' { fail std.NotFound {} }
+    pack.data[from..to - 1].to_vec()
+}
