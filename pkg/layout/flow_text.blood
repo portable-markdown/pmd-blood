@@ -1,0 +1,355 @@
+/// The text of blocks: what an inline element, a form field and a page
+/// reference add to it, and which passages comments are about. Sections 5.1,
+/// 6.8, 6.9 and 8.4 of `LAYOUT.md`.
+namespace pmd.layout
+
+/// Section 3.1: a directive may not take the name of a built-in element.
+priv const BUILT_IN_ELEMENTS: [str; 25] = [
+    "body", "h1", "h2", "h3", "h4", "h5", "h6", "p", "pre", "blockquote", "ul", "ol", "li", "table", "tr", "th", "td",
+    "hr", "em", "strong", "del", "code", "a", "img", "caption",
+]
+
+/// Fails if a directive has the name of a built-in element.
+priv fn refuse_built_in(name: str) fails { Problem } {
+    for element in BUILT_IN_ELEMENTS {
+        if element == name {
+            let message = "a directive may not be named `$name`, which is an element of its own"
+            fail Problem { code: "reserved-name", message }
+        }
+    }
+}
+
+/// A line of the file as the body counts its lines, from 1.
+priv fn line_in_body(flow: Flow, line: u64) -> u64 { line.saturating_sub(flow.doc.body_line(0)) }
+
+/// Takes up the comments about the block that starts on `line`. Those
+/// with a quote wait for the block's text, which `has_text` says it has,
+/// and the others for its box.
+priv fn take_notes(mut flow: Flow, line: u64, has_text: bool) fails { pmd.Error } {
+    let at = std.slice.partition_point(flow.notes, { note => note.block < line })
+    while at < flow.notes.len() && flow.notes[at].block == line {
+        if flow.notes[at].quote.is_none() {
+            flow.pinned.push(flow.notes[at].comment)
+        } else if has_text {
+            flow.quotes.push(flow.notes[at].clone())
+        } else {
+            let message = "a `quote` needs a paragraph, a heading or a table"
+            fail pmd.Error.new(flow.notes[at].line, "bad-comment", message)
+        }
+        at += 1
+    }
+}
+
+/// Fails if a quoted passage was not in the text of the block just laid out.
+priv fn quotes_found(flow: Flow) fails { pmd.Error } {
+    if flow.quotes.is_empty() { return }
+    let quote = flow.quotes[0].quote.clone() ?? ""
+    fail pmd.Error.new(flow.quotes[0].line, "bad-comment", "the block does not have the text `$quote`")
+}
+
+/// Section 6.9: finds the quoted passages of the comments about the block
+/// whose text this is. Those found are marked, and the rest are kept for
+/// the block's next text, which a table has.
+///
+/// `number` is set for a number that is not shown as it is written
+/// (section 7.3). A passage found in the number as written marks all of
+/// the number as shown.
+priv fn mark_quotes(mut flow: Flow, mut para: Para, number: Option<view str>) fails { Problem } {
+    if flow.quotes.is_empty() { return }
+    let style = enter_plain(mut flow, "mark")
+    flow.cascade.leave()
+    let extent = text_extent(style, flow.fonts)?
+    let waiting: Vec<Note> = []
+    for note in move std.mem.take(mut flow.quotes) {
+        let quote = note.quote.clone() ?? ""
+        let found = false
+        if number is .Some(written) {
+            found = !quote.is_empty() && written.contains(quote)
+            if found { mark_all(mut para, note.comment, style.background, extent) }
+        } else {
+            found = mark_quote(mut para, quote, note.comment, style.background, extent)
+        }
+        if !found { waiting.push(move note) }
+    }
+    flow.quotes = move waiting
+}
+
+/// Lays out a block of inline content.
+priv fn flow_text(
+    mut flow: Flow,
+    line: u64,
+    style: pmd.style.Style,
+    area: Area,
+    inlines: [pmd.Inline],
+) fails { pmd.Error } {
+    flow.line = line
+    let builder = new_para(false)
+    let root = add_span(mut builder, style, false, flow.fonts)
+    try {
+        flow_inlines(mut flow, inlines, root, mut builder, area.width)?
+    } catch {
+        problem => fail problem_at(line, move problem)
+    }
+    flow_lines(mut flow, line, style, area, move builder)?
+}
+
+/// Lays out the text of a code block.
+priv fn flow_code(mut flow: Flow, line: u64, style: pmd.style.Style, area: Area, code: str) fails { pmd.Error } {
+    flow.line = line
+    let builder = new_para(true)
+    let root = add_span(mut builder, style, true, flow.fonts)
+    add_text(mut builder, root, with_spaces_for_tabs(code))
+    flow_lines(mut flow, line, style, area, move builder)?
+}
+
+/// The text of a code block with spaces in place of its tabs. A tab advances
+/// to the next multiple of eight columns.
+priv fn with_spaces_for_tabs(code: str) -> str {
+    let bytes: [u8] = code
+    let out = std.text.Builder.with_capacity(bytes.len())
+    let column: u64 = 0
+    // Where the text that is not copied yet starts.
+    let from: u64 = 0
+    for at in 0..bytes.len() {
+        let byte = bytes[at]
+        if byte == '\t' {
+            out.push_str(code[from..at])
+            from = at + 1
+            let spaces = 8 - column % 8
+            for _ in 0..spaces { out.push_byte(' ') }
+            column += spaces
+        } else if byte == '\n' {
+            column = 0
+        } else if byte < 0x80 || byte >= 0xc0 {
+            // The first byte of a character.
+            column += 1
+        }
+    }
+    out.push_str(code[from..])
+    out.finish()
+}
+
+/// Breaks a block's text into lines, and makes each of them a row.
+priv fn flow_lines(
+    mut flow: Flow,
+    line: u64,
+    style: pmd.style.Style,
+    area: Area,
+    move builder: ParaBuilder,
+) fails { pmd.Error } {
+    let block = try {
+        let para = finish_para(move builder)
+        mark_quotes(mut flow, mut para, .None)?
+        let prepared = prepare_para(move para, flow.fonts, mut flow.shaper)?
+        para_lines(prepared, style, area.x, area.width, flow.fonts, flow.shaper)?
+    } catch {
+        problem => fail problem_at(line, move problem)
+    }
+    if block.overfull {
+        flow.warnings.push(pmd.Error.new(line, "overfull-line", "a line is wider than its block"))
+    }
+    let part: Part = .Text(line_in_body(flow, line))
+    let count = block.lines.len()
+    let orphans = style.orphans.to_u64()
+    let widows = style.widows.to_u64()
+    let index: u64 = 0
+    for text_line in move block.lines {
+        let inside: Option<bool> = if index > 0 { .Some(index >= orphans && count - index >= widows) } else { .None }
+        let items: Vec<Item> = [.Part(part)]
+        items.append_move(move text_line.items)
+        let row = emit_row(mut flow, text_line.height, move items, inside)
+        flow.rows[row].baseline = .Some(text_line.baseline)
+        index += 1
+    }
+}
+
+/// Adds inline content to a block's text. `available` is the width an
+/// image may take.
+priv fn flow_inlines(
+    mut flow: Flow,
+    inlines: [pmd.Inline],
+    span: u64,
+    mut builder: ParaBuilder,
+    available: i64,
+) fails { Problem } {
+    for inline in inlines {
+        match inline {
+            .Text(text) | .Html(text) => add_text(mut builder, span, text)
+            .SoftBreak => add_text(mut builder, span, " ")
+            .HardBreak => add_hard_break(mut builder, span)
+            .Image { target, .. } => {
+                let style = enter_plain(mut flow, "img")
+                flow.cascade.leave()
+                add_object(mut builder, span, place_image(mut flow.images, flow.doc, target, style, available)?)
+            }
+            .Code(_) => flow_element(mut flow, inline, "code", pmd.Attrs {}, [], mut builder, available)?
+            .Emph(content) => flow_element(mut flow, inline, "em", pmd.Attrs {}, content, mut builder, available)?
+            .Strong(content) => {
+                flow_element(mut flow, inline, "strong", pmd.Attrs {}, content, mut builder, available)?
+            }
+            .Strike(content) => flow_element(mut flow, inline, "del", pmd.Attrs {}, content, mut builder, available)?
+            .Link { content, .. } => {
+                flow_element(mut flow, inline, "a", pmd.Attrs {}, content, mut builder, available)?
+            }
+            .Directive { name, attrs, content } => {
+                if name == "field" || name == "check" || name == "choice" {
+                    let style = enter_element(mut flow, name, attrs)
+                    flow.cascade.leave()
+                    if attrs.id is .Some(id) { add_anchor(mut builder, id) }
+                    add_object(mut builder, span, place_field(mut flow, name, attrs, content, style, available)?)
+                } else {
+                    refuse_built_in(name)?
+                    flow_element(mut flow, inline, name, attrs, content, mut builder, available)?
+                }
+            }
+        }
+    }
+}
+
+/// Adds the inline element `name`, with its content in its own style.
+priv fn flow_element(
+    mut flow: Flow,
+    inline: pmd.Inline,
+    name: str,
+    attrs: pmd.Attrs,
+    content: [pmd.Inline],
+    mut builder: ParaBuilder,
+    available: i64,
+) fails { Problem } {
+    let style = enter_element(mut flow, name, attrs)
+    let is_reference = inline is .Directive { .. } && name == "page"
+    // Section 6.8: an inline element's background is behind all of its text.
+    let highlight = text_highlight(style, flow.fonts)?
+    let outer_highlight: Option<Highlight> = .None
+    if highlight.is_some() { outer_highlight = set_highlight(mut builder, highlight) }
+    // A link, and a page reference, lead to another place. A target
+    // that a record of the layout section cannot hold leads nowhere.
+    let target = ""
+    if inline is .Link { target: written, .. } { target = written.clone() }
+    if is_reference && attrs.value("of") is .Some(id) { target = "#$id" }
+    let is_link = !target.is_empty() && !has_control(target)
+    let outer_link: Option<u64> = .None
+    if is_link {
+        let extent = text_extent(style, flow.fonts)?
+        outer_link = start_link(mut builder, TextLink { target, above: extent.above, below: extent.below })
+    }
+    // The language the element states, for those who read the text:
+    // it changes nothing of the layout.
+    let states_lang = false
+    let outer_lang: Option<str> = .None
+    if attrs.value("lang") is .Some(tag) && pmd.is_language_tag(tag) {
+        states_lang = true
+        outer_lang = set_lang(mut builder, .Some(tag.to_owned()))
+    }
+    let inner = add_span(mut builder, style, name == "code", flow.fonts)
+    if attrs.id is .Some(id) { add_anchor(mut builder, id) }
+    if inline is .Code(text) {
+        add_text(mut builder, inner, text)
+    } else if is_reference {
+        add_generated(mut builder, inner, page_reference(mut flow, attrs, content)?)
+    } else {
+        flow_inlines(mut flow, content, inner, mut builder, available)?
+    }
+    if highlight.is_some() { set_highlight(mut builder, outer_highlight) }
+    if is_link { end_link(mut builder, outer_link) }
+    if states_lang { set_lang(mut builder, move outer_lang) }
+    flow.cascade.leave()
+}
+
+/// Whether the text has a control character: `U+0000` to `U+001F`, or
+/// `U+007F` to `U+009F`.
+priv fn has_control(text: str) -> bool {
+    let bytes: [u8] = text
+    for at in 0..bytes.len() {
+        let byte = bytes[at]
+        if byte < 0x20 || byte == 0x7f { return true }
+        if byte == 0xc2 && bytes[at + 1] < 0xa0 { return true }
+    }
+    false
+}
+
+/// Shapes text that is on one line, with its spaces kept.
+priv fn prepare_line(mut flow: Flow, style: pmd.style.Style, text: str) -> Prepared fails { Problem } {
+    let builder = new_para(true)
+    let span = add_span(mut builder, style, false, flow.fonts)
+    add_text(mut builder, span, text)
+    prepare_para(finish_para(move builder), flow.fonts, mut flow.shaper)?
+}
+
+priv fn bad_field(kind: str, what: str) -> Problem { Problem { code: "bad-field", message: "a `$kind` $what" } }
+
+/// Section 5.1: the box of a form field, with its value if it has one.
+@overflow(wrap)
+priv fn place_field(
+    mut flow: Flow,
+    kind: str,
+    attrs: pmd.Attrs,
+    content: [pmd.Inline],
+    style: pmd.style.Style,
+    available: i64,
+) -> Placed fails { Problem } {
+    let .Some(name) = attrs.value("name") else { fail bad_field(kind, "needs a `name`") }
+    if !content.is_empty() { fail bad_field(kind, "has no content") }
+    let option: Option<str> = .None
+    if kind == "choice" {
+        let .Some(value) = attrs.value("value") else { fail bad_field(kind, "needs a `value`") }
+        option = .Some(value.to_owned())
+    }
+    let filled = flow.doc.form_value(name).cloned()
+
+    let em = style.font_size
+    let line_of_text = kind == "field"
+    let auto = if line_of_text { 12 * em } else { pmd.style.mul_div_round(em, 4, 5) }
+    let width = std.num.max(std.num.min(style.width.resolve(available) ?? auto, available), 0)
+    let above = width
+    let below: i64 = 0
+    if line_of_text {
+        above = text_baseline(style, flow.fonts)?
+        below = style.line() - above
+    }
+
+    let items: Vec<Item> = [.Field(FieldBox {
+        x: 0
+        y: -above
+        width
+        height: above + below
+        name: name.to_owned()
+        value: option.clone()
+        face: primary_face(style, flow.fonts)?
+        size: style.font_size
+        color: style.color
+        features: style.features.clone()
+    })]
+    paint_box(mut items, Area { x: 0, width }, -above, below, style.background, borders_of(style))
+    if filled is .Some(value) {
+        if line_of_text {
+            // One line of text, with its spaces kept, from the start of the box.
+            let prepared = prepare_line(mut flow, style, value)?
+            let (start, end) = side_edges(style)
+            if para_width(prepared) > width - start - end {
+                let message = "the value of `$name` is wider than its field"
+                flow.warnings.push(pmd.Error.new(flow.line, "overfull-field", message))
+            }
+            items.append_move(place_para(prepared, start, 0, flow.fonts, flow.shaper))
+        } else if value == (option ?? "yes") {
+            // A filled square, a quarter of the side in from each edge.
+            let inset = pmd.style.mul_div_round(width, 1, 4)
+            let side = width - 2 * inset
+            items.push(.Rect { x: inset, y: inset - above, width: side, height: side, color: style.color })
+        }
+    }
+    Placed { width, above, below, paint: .Items(items) }
+}
+
+/// Section 8.4: the text of a page reference, which is the label that the
+/// pass before found for the page of the element it names.
+priv fn page_reference(mut flow: Flow, attrs: pmd.Attrs, content: [pmd.Inline]) -> str fails { Problem } {
+    if content.is_empty() && attrs.value("of") is .Some(id) {
+        flow.wanted.push(WantedId { id: id.to_owned(), line: flow.line })
+        return flow.refs.get_cloned(id) ?? "0"
+    }
+    fail Problem {
+        code: "bad-directive"
+        message: "a page reference is written `:page{of=<id>}`, with no content"
+    }
+}

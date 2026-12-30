@@ -1,0 +1,59 @@
+namespace pmd.layout
+
+test "a tab advances to the next multiple of eight columns" {
+    assert with_spaces_for_tabs("a\tb") == "a       b"
+    assert with_spaces_for_tabs("\t\tb") == "                b"
+    assert with_spaces_for_tabs("1234567\t8") == "1234567 8"
+    assert with_spaces_for_tabs("12345678\t9") == "12345678        9"
+    // Each line starts again at the first column, and a character is one
+    // column wide however many bytes it has.
+    assert with_spaces_for_tabs("abc\n\u{e9}\u{2022}\tx\ty\n") == "abc\n\u{e9}\u{2022}      x       y\n"
+    assert with_spaces_for_tabs("") == ""
+}
+
+test "a target with a control character is found" {
+    assert !has_control("https://example.org/\u{e9}\u{a0}#a b")
+    assert has_control("a\tb")
+    assert has_control("a\u{0}")
+    assert has_control("a\u{7f}")
+    assert has_control("a\u{80}")
+    assert has_control("\u{9f}b")
+}
+
+test "a directive may not take the name of a built-in element" {
+    refuse_built_in("note")?
+    refuse_built_in("h7")?
+    assert (try refuse_built_in("em")).err() == .Some(Problem {
+        code: "reserved-name"
+        message: "a directive may not be named `em`, which is an element of its own"
+    })
+}
+
+/// A comment about the block that starts on line `block`.
+priv fn test_note(block: u64, comment: u64, quote: Option<str>) -> Note {
+    Note { block, comment, quote: quote.clone(), line: 90 + comment }
+}
+
+test "comments wait for the text of their block or for its box" {
+    let doc = empty_document()
+    let fonts = Fonts { faces: [] }
+    let sheet = pmd.style.Stylesheet.new(.None)?
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let flow = new_flow(doc, fonts, sheet, new_shaper(), refs)
+    let said: Option<str> = .Some("said")
+    flow.notes = [
+        test_note(4, 2, .None), test_note(7, 0, .None), test_note(7, 1, said), test_note(7, 3, .None),
+        test_note(9, 4, said),
+    ]
+    take_notes(mut flow, 5, true)?
+    assert flow.pinned.is_empty() && flow.quotes.is_empty()
+    take_notes(mut flow, 7, true)?
+    assert flow.pinned == [0u64, 3]
+    assert [note.comment for note in flow.quotes] == [1u64]
+    assert (try quotes_found(flow)).err() == .Some(
+        pmd.Error.new(91, "bad-comment", "the block does not have the text `said`"),
+    )
+    assert (try take_notes(mut flow, 9, false)).err() == .Some(
+        pmd.Error.new(94, "bad-comment", "a `quote` needs a paragraph, a heading or a table"),
+    )
+}
