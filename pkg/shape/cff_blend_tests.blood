@@ -117,6 +117,23 @@ test "the DICT of the programs chooses their first regions" {
     made.private = "10 Subrs 1.5 vsindex"
     made.subrs = ["100 5 7 1 blend hlineto"]
     assert drawn_with(made)? == "M0,0 L105,0 L105,200 Z"
+    // Only the first time it matters whether the list is there.
+    made.private = "18 Subrs 3 vsindex 3 vsindex"
+    assert drawn_with(made)? == ""
+}
+
+test "an entry for regions takes its numbers off" {
+    let made = made_with_store("-107 callsubr 200 vlineto")
+    made.subrs = ["100 hlineto"]
+    made.private = "12 1 vsindex Subrs"
+    assert drawn_with(made)? == ""
+    made.private = "2 17 2 vsindex Subrs"
+    assert drawn_with(made)? == ""
+    // Without the list they stay, and those that follow have no changes.
+    made.private = "3 12 vsindex Subrs"
+    assert drawn_with(made)? == "M0,0 L100,0 L100,200 Z"
+    made.private = "3 vsindex 18 1 blend Subrs"
+    assert drawn_with(made)? == ""
 }
 
 test "hints can have changes" {
@@ -166,6 +183,13 @@ priv fn drawn_without(missing: u64, len: u64, operator: str) -> str fails { std.
     let list = [if i == missing { 1u16 } else { 0 } for i in 0..len]
     made.store = made_store(1, [plain_region()], [list])
     drawn_with(made)?
+}
+
+test "a store can end with its regions" {
+    let store = made_store(1, [odd_region(), plain_region()], [])[2..].to_vec()
+    assert (variation_store(store, 0).get()?).regions == [true, false]
+    let short = store[..store.len() - 1].to_vec()
+    assert (variation_store(short, 0).get()?).regions.len() == 0
 }
 
 test "a list can have regions that are not in the store" {

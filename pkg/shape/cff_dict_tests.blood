@@ -137,6 +137,7 @@ test "an operator without numbers takes those from before" {
     let small = DictEntry.UnderlinePosition(2621)
     assert entries_of("0.04 BlueScale UnderlinePosition") == [.Other, small]
     assert entries_of("0.04 unknown BlueScale UnderlinePosition") == [.Other, small]
+    assert entries_of("0.04 blend BlueScale UnderlinePosition") == [.Blend, .Other, small]
     let large = DictEntry.UnderlinePosition(std.i32.MAX)
     assert entries_of("33.5 BlueScale UnderlinePosition") == [.Other, large]
 }
