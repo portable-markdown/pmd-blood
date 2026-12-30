@@ -1,0 +1,160 @@
+/// Tables that are made up, hundreds at a time: working their formulas out
+/// again makes them valid, and changes nothing that no formula is about.
+namespace pmd
+
+/// Numbers to pick from, one after another, the same on every run.
+@derive(Copy)
+priv struct TableDice { state: u64 }
+
+priv fn TableDice.roll(mut dice: TableDice, sides: u64) -> u64 {
+    dice.state ^= dice.state << 13
+    dice.state ^= dice.state >> 7
+    dice.state ^= dice.state << 17
+    dice.state % sides
+}
+
+priv fn TableDice.pick(mut dice: TableDice, from: [str]) -> str { from[dice.roll(from.len())].clone() }
+
+/// A number as a cell of a column with `decimals` writes it.
+priv fn TableDice.number(mut dice: TableDice, decimals: u64) -> str {
+    let negative = dice.roll(5) == 0
+    let whole = dice.roll(2000)
+    let after = ""
+    let zero = whole == 0
+    for _ in 0..decimals {
+        let digit = dice.roll(10)
+        zero = zero && digit == 0
+        after.push("$digit")
+    }
+    let sign = if negative && !zero { "-" } else { "" }
+    let point = if decimals > 0 { "." } else { "" }
+    "$sign$whole$point$after"
+}
+
+/// What a cell holds before its formula is worked out: nothing, or a number
+/// that is most likely not the right one.
+priv fn TableDice.stale(mut dice: TableDice, decimals: u64) -> str {
+    if dice.roll(3) == 0 { "" } else { dice.number(decimals) }
+}
+
+/// The columns `a` and `b` hold numbers, and `c` and `d` are worked out.
+priv const MADE_UP_NAMES: [str; 4] = ["a", "b", "c", "d"]
+
+/// A file with one table, in which no cell but those that a formula is about
+/// can hold a wrong number.
+priv fn made_up_table(mut dice: TableDice) -> str {
+    let decimals = [dice.roll(4) for _ in 0..4]
+    let of_c = dice.pick([
+        "a * b"
+        "a + b"
+        "a - b"
+        "a / b"
+        "round(a * b, 1)"
+        "abs(a - b) / 2"
+        "a * 0.22"
+        "-a + b * 3"
+        "(a + b) / 3"
+    ])
+    let of_d = dice.pick([
+        "c * 2"
+        "c - a"
+        "round(c / 3, 2)"
+        "abs(c)"
+        "c / (a - b)"
+        "c@first + b"
+    ])
+    let out = "%PMD-0.1\n%PMD:meta\ntitle: Made up\n%PMD:body\n::: table\n"
+    out.push(":: column {name=item}\n")
+    for i in 0..4 {
+        let formula = match i {
+            2 => " is=\"$of_c\""
+            3 => " is=\"$of_d\""
+            _ => ""
+        }
+        out.push(":: column {name=${MADE_UP_NAMES[i]} type=number decimals=${decimals[i]}$formula}\n")
+    }
+    out.push("\n| Item | A | B | C | D |\n|:--|--:|--:|--:|--:|\n")
+
+    let groups = 1 + dice.roll(3)
+    for group in 0..groups {
+        let lines = 1 + dice.roll(4)
+        for line in 0..lines {
+            out.push("| line ")
+            for i in 0..4 {
+                let held = if i >= 2 {
+                    dice.stale(decimals[i])
+                } else if dice.roll(8) == 0 {
+                    ""
+                } else {
+                    dice.number(decimals[i])
+                }
+                out.push("| $held ")
+            }
+            out.push(if group == 0 && line == 0 { "| {name=first}\n" } else { "|\n" })
+        }
+        // A row that sums up the lines above it, in some of the columns.
+        let targets = [dice.roll(2) == 0 for _ in 0..4]
+        if !targets.contains(true) { targets[dice.roll(4)] = true }
+        let formula = dice.pick(["sum(above)", "max(above)", "min(above)", "count(above)", "sum(above) / count(above)"])
+        out.push("| sum ")
+        for i in 0..4 {
+            let held = if targets[i] { dice.stale(decimals[i]) } else { "" }
+            out.push("| $held ")
+        }
+        let names = std.text.join([MADE_UP_NAMES[i].clone() for i in 0..4 if targets[i]], " ")
+        out.push("| {name=group$group for=\"$names\" is=\"$formula\"}\n")
+    }
+    // A last row that reads the rows with a name.
+    let formula = if groups == 1 { "group0 * 2" } else { "group0 - group1" }
+    out.push("| all ")
+    for i in 0..4 { out.push("| ${dice.stale(decimals[i])} ") }
+    out.push("| {for=\"a b c d\" is=\"$formula\"}\n:::\n%PMD:end\n")
+    out
+}
+
+/// The text of every cell of the file's table, row by row.
+priv fn table_cells(src: str) -> Vec<Vec<str>> fails { Error } {
+    let doc = parse(src)?
+    let .Directive { children, .. } = doc.body[0].kind else { assert false; return [] }
+    for block in children {
+        let .Table { rows, .. } = block.kind else { continue }
+        return [[(cell.text() ?? "?").to_owned() for cell in row.cells] for row in rows]
+    }
+    assert false
+    []
+}
+
+test "any table is valid once its formulas are worked out" {
+    let dice = TableDice { state: 0x2545_f491_4f6c_dd1d }
+    let wrong: u64 = 0
+    let changed: u64 = 0
+    for round in 0..600 {
+        let src = made_up_table(mut dice)
+        let before = check(parse(src)?)
+        for error in before { assert "$round: ${error.code}" == "$round: wrong-value" }
+        if !before.is_empty() { wrong += 1 }
+
+        let out = recalculated(src)?
+        assert "$round: ${file_codes(out)?}" == "$round: "
+        // Working it out once more changes nothing.
+        assert recalculated(out)? == out
+        if out != src { changed += 1 }
+
+        // The numbers that no formula is about are as they were: those of
+        // `a` and `b` in the rows with no formula of their own.
+        let old = table_cells(src)?
+        let new = table_cells(out)?
+        assert old.len() == new.len()
+        let lines = parts_between(src, '\n')
+        assert lines.len() == parts_between(out, '\n').len()
+        lines.retain { line => line.starts_with("|") }
+        // The header row and the delimiter row are above the rows.
+        assert lines.len() == old.len() + 2
+        for i in 0..old.len() {
+            assert old[i][0] == new[i][0]
+            if !lines[i + 2].contains(" is=") { assert old[i][1..3] == new[i][1..3] }
+        }
+    }
+    assert wrong > 500
+    assert changed > 500
+}
