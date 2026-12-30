@@ -1,0 +1,161 @@
+/// The samples of `spec/samples`, read and checked.
+namespace pmd
+
+priv fn sample(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    pmd.testing.read_text("spec/samples/$name")?
+}
+
+/// What kind of block it is, or the name of its directive.
+priv fn block_word(block: Block) -> str {
+    match block.kind {
+        .Heading { .. } => "heading"
+        .Paragraph(_) => "paragraph"
+        .Code { .. } => "code"
+        .Quote(_) => "quote"
+        .List { .. } => "list"
+        .Table { .. } => "table"
+        .Rule => "rule"
+        .Html(_) => "html"
+        .Directive { name, .. } => name.clone()
+    }
+}
+
+test "minimal sample is valid" {
+    provide { std.sys.SystemFs } {
+        let doc = parse(sample("minimal.pmd")?)?
+        assert codes_of(check(doc)) == ""
+        assert doc.meta_value("title") == .Some("Hello")
+        assert doc.body.len() == 2
+    }
+}
+
+test "form sample is valid and its answers can be read" {
+    provide { std.sys.SystemFs } {
+        let doc = parse(sample("form.pmd")?)?
+        assert codes_of(check(doc)) == ""
+        assert doc.form_value("full-name") == .Some("Ada Lovelace")
+        assert doc.form_value("lunch") == .Some("vegetarian")
+        assert doc.form_value("organisation") == .None
+        assert to_json(doc).contains(r#""form":[["full-name","Ada Lovelace"],"#)
+    }
+}
+
+test "report sample is valid" {
+    provide { std.sys.SystemFs } {
+        let doc = parse(sample("report.pmd")?)?
+        assert codes_of(check(doc)) == ""
+
+        assert doc.meta_value("title") == .Some("Q3 2026 revenue report")
+        let authors = [pair.value.clone() for pair in doc.meta if pair.key == "author"]
+        assert authors == ["Jane Doe", "Sam Lee"]
+
+        assert [block_word(block) for block in doc.body] == [
+            "heading"
+            "paragraph"
+            "heading"
+            "table"
+            "figure"
+            "paragraph"
+            "list"
+            "note"
+            "page-break"
+            "heading"
+            "paragraph"
+            "code"
+            "quote"
+            "paragraph"
+        ]
+
+        let .Table { rows, .. } = doc.body[3].kind else { assert false; return }
+        assert rows.len() == 3
+        let .List { start, items, .. } = doc.body[6].kind else { assert false; return }
+        assert start == .Some(1)
+        assert items.len() == 3
+        let .List { start: inner_start, items: inner, .. } = items[1][1].kind else { assert false; return }
+        assert inner_start == .None
+        assert inner.len() == 2
+
+        let .Some(style) = doc.style else { assert false; return }
+        assert style.text.contains("\nh1 { font-size: 20pt; }\n")
+        let .Some(chart) = doc.asset("revenue-chart") else { assert false; return }
+        assert chart.media_type == "image/svg+xml"
+        assert chart.encoding == .Utf8
+        assert chart.data.starts_with("<svg")
+        assert chart.data.ends_with("</svg>")
+        let .Some(logo) = doc.asset("logo") else { assert false; return }
+        assert logo.bytes()?[..8] == b"\x89PNG\r\n\x1a\n"
+
+        let json = to_json(doc)
+        assert json.starts_with(r#"{"pmd":"0.1","meta":[["title","Q3 2026 revenue report"]"#)
+        assert json.contains(r##""type":"directive","name":"figure","id":"fig-revenue""##)
+    }
+}
+
+test "invoice sample is valid and its numbers can be read" {
+    provide { std.sys.SystemFs } {
+        let src = sample("invoice.pmd")?
+        let doc = parse(src)?
+        assert codes_of(check(doc)) == ""
+
+        // The fourth block is the table of order lines.
+        let .Directive { attrs, children, .. } = doc.body[3].kind else { assert false; return }
+        let table = Table.read(doc.body[3].line, attrs, children)?
+        assert [column.name for column in table.columns] == [.Some("item"), .Some("qty"), .Some("price"), .Some("net")]
+        let net = table.columns[3]
+        assert net.kind == .Number { decimals: 2 }
+        assert net.unit == .Some("EUR")
+        // A typed cell is read as it is written, with no parsing of what is shown.
+        assert net.number(table.rows[0].cells[3]) == .Some("5400.00")
+        assert net.number(table.rows[table.rows.len() - 1].cells[3]) == .Some("8127.64")
+        // The label of a total takes the places of the quantity and the price.
+        let .Some(spans) = table.spans()? else { assert false; return }
+        let total = spans.rows[spans.rows.len() - 1]
+        assert total[0].columns == 3
+        assert total[1].columns == 0
+        assert total[3].columns == 1
+
+        // A total that does not follow from the lines is caught.
+        let wrong = src.replace("|  8127.64 |", "|  8127.65 |")
+        let errors = check(parse(wrong)?)
+        assert errors.len() == 1
+        assert errors[0].code == "wrong-value"
+    }
+}
+
+// Each file in `samples/invalid` is named after the error it must produce.
+test "invalid samples fail with the error in their name" {
+    provide { std.sys.SystemFs } {
+        let names = pmd.testing.names("spec/samples/invalid")?
+        for name in names {
+            let codes: Vec<str> = match try parse(sample("invalid/$name")?) {
+                .Ok(doc) => [error.code.clone() for error in check(doc)]
+                .Err(error) => [error.code.clone()]
+            }
+            assert "${std.text.join(codes, " ")}.pmd" == name
+        }
+        assert names.len() >= 16
+    }
+}
+
+test "the headings of a body are listed in order wherever they are" {
+    let src = "%PMD-0.1\n%PMD:meta\ntitle: Headings\n%PMD:body\n# One *first*\n\nText.\n\n> ## Two\n\n- ### Three\n\n::: note\n#### Four\n:::\n%PMD:end\n"
+    let doc = parse(src)?
+    assert codes_of(check(doc)) == ""
+    let headings = doc.heading_list()
+    assert [heading.level for heading in headings] == [1, 2, 3, 4]
+    assert [heading.line for heading in headings] == [5, 9, 11, 14]
+    assert text_of(headings[0].content) == "One first"
+    assert text_of(headings[3].content) == "Four"
+}
+
+test "the fields of a body are listed in order wherever they are" {
+    let src = "%PMD-0.1\n%PMD:meta\ntitle: Fields\n%PMD:body\n# Name :field{name=who}\n\n| Day | Coming |\n|:--|:--|\n| One | :check{name=day-1} |\n\n> - *:choice{name=size value=s} small* [:choice{name=size value=\"extra large\"}](#top)\n\n::: note\n:page{of=top} :field{name=notes}\n:::\n%PMD:end\n"
+    let doc = parse(src)?
+    assert doc.field_list() == [
+        Field { kind: "field", name: "who", option: .None }
+        Field { kind: "check", name: "day-1", option: .None }
+        Field { kind: "choice", name: "size", option: .Some("s") }
+        Field { kind: "choice", name: "size", option: .Some("extra large") }
+        Field { kind: "field", name: "notes", option: .None }
+    ]
+}
