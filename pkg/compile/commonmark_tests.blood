@@ -1,0 +1,587 @@
+/// The body against CommonMark, on the examples of the CommonMark
+/// specification: how the parser reads each, beside a CommonMark reader, is
+/// recorded, no line changes a block that is complete, and what is read is
+/// written back.
+namespace pmd.compile
+
+/// The Markdown of each example of `commonmark/examples.txt`, in order.
+priv fn commonmark_examples() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fence = "`".repeat(32)
+    let text = pmd.testing.read_text("pkg/compile/commonmark/examples.txt")?
+    let examples: Vec<str> = []
+    let example = ""
+    let open = false
+    for line in text.lines() {
+        if !open {
+            open = line == "$fence example"
+        } else if line == fence {
+            examples.push(std.mem.take(mut example))
+            open = false
+        } else {
+            example.push(line.replace("→", "\t"))
+            example.push("\n")
+        }
+    }
+    assert !open
+    examples
+}
+
+/// A file with `markdown` as its body.
+priv fn body_file(markdown: str) -> str {
+    let end = if markdown.ends_with("\n") { markdown.len() - 1 } else { markdown.len() }
+    "%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n${markdown[..end]}\n%PMD:end\n"
+}
+
+/// A target, and its title after it if it has one.
+priv fn titled_target(target: str, title: str) -> str {
+    if title.is_empty() { in_quotes(target) } else { "${in_quotes(target)} ${in_quotes(title)}" }
+}
+
+priv fn in_quotes(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+/// Writes the text that has come and is not written yet.
+priv fn flush_text(mut out: str, mut text: str) {
+    if text.is_empty() { return }
+    out.push("t${in_quotes(text)} ")
+    text.clear()
+}
+
+/// What a CommonMark reader makes of `markdown`, written so that it can be
+/// compared with `tree_outline`: the blocks, the inlines and the text. The
+/// alternative text of an image is the text of what the image holds, which is
+/// what a tree of PMD has for it.
+priv fn commonmark_outline(markdown: str) -> str { reader_outline(markdown, pmd.markdown.Options {}) }
+
+/// The same of a reader of CommonMark with the tables of GitHub Flavored
+/// Markdown.
+priv fn outline_with_tables(markdown: str) -> str { reader_outline(markdown, pmd.markdown.Options { tables: true }) }
+
+/// What is open: whether it is a list item, and whether a paragraph was
+/// opened for it. A CommonMark reader gives the text of an item of a tight
+/// list with no paragraph around it, and a tree of PMD has one.
+@derive(Copy)
+priv struct OpenTag { item: bool, paragraph: bool }
+
+priv fn is_inline_event(event: pmd.markdown.Event) -> bool {
+    match event {
+        .Text(_) | .Code(_) | .SoftBreak | .HardBreak | .InlineHtml(_) => true
+        .Start(tag) => tag is .Emphasis | .Strong | .Strikethrough | .Link { .. } | .Image { .. }
+        _ => false
+    }
+}
+
+priv fn is_block_event(event: pmd.markdown.Event) -> bool {
+    match event {
+        .Rule | .Html(_) => true
+        .Start(tag) => {
+            tag is .Paragraph | .Heading { .. } | .BlockQuote(_) | .CodeBlock(_) | .HtmlBlock | .List(_) | .Item | .Table(_)
+        }
+        _ => false
+    }
+}
+
+priv fn reader_outline(markdown: str, options: pmd.markdown.Options) -> str {
+    let out = ""
+    let text = ""
+    // How deep in an image the events are: 1 straight in it, 0 outside.
+    let image: u64 = 0
+    let open: Vec<OpenTag> = []
+    // The lines of a block of HTML, which the reader gives one by one, and
+    // the spaces before its first line, which it gives as text.
+    let html = ""
+    let in_html = false
+    let read = pmd.markdown.parse(markdown, options)
+    for spanned in read.events {
+        let event: view pmd.markdown.Event = spanned.event
+        if !open.is_empty() && open[open.len() - 1].item {
+            let last = open.len() - 1
+            let paragraph = open[last].paragraph
+            if is_inline_event(event) && !paragraph {
+                open[last].paragraph = true
+                out.push("p[ ")
+            } else if paragraph && (is_block_event(event) || event is .End(.Item)) {
+                flush_text(mut out, mut text)
+                open[last].paragraph = false
+                out.push("] ")
+            }
+        }
+        match event {
+            .Text(part) => {
+                if in_html { html.push(part) } else { text.push(part) }
+            }
+            .SoftBreak => text.push("\n")
+            .Code(part) => {
+                if image > 0 {
+                    text.push(part)
+                } else {
+                    flush_text(mut out, mut text)
+                    out.push("c${in_quotes(part)} ")
+                }
+            }
+            .HardBreak => {
+                flush_text(mut out, mut text)
+                out.push("br ")
+            }
+            .Rule => out.push("hr ")
+            .Html(part) => html.push(part)
+            .InlineHtml(part) => {
+                if image > 0 {
+                    text.push(part)
+                } else {
+                    flush_text(mut out, mut text)
+                    out.push("html${in_quotes(part)} ")
+                }
+            }
+            .Start(tag) => {
+                if image > 0 {
+                    image += 1
+                    continue
+                }
+                flush_text(mut out, mut text)
+                if tag is .HtmlBlock { in_html = true }
+                if tag is .Image { .. } { image = 1 }
+                out.push("${tag_outline(tag)}[ ")
+                open.push(OpenTag { item: tag is .Item, paragraph: false })
+            }
+            .End(end) => {
+                if image > 1 {
+                    image -= 1
+                    continue
+                }
+                image = 0
+                if end is .HtmlBlock {
+                    // HTML with no end goes on to the end of what holds it. A
+                    // CommonMark reader keeps the blank lines that end it, and
+                    // a tree of PMD does not have them.
+                    let kept = html.rskip_bytes(html.len(), { c => c == ' ' || c == '\t' || c == '\n' })
+                    let line = html.skip_bytes(kept, { c => c != '\n' })
+                    let end = if kept == 0 { 0 } else { std.num.min(line + 1, html.len()) }
+                    out.push("html${in_quotes(html[..end])} ")
+                    html.clear()
+                    in_html = false
+                }
+                flush_text(mut out, mut text)
+                open.pop() ?? OpenTag { item: false, paragraph: false }
+                out.push("] ")
+            }
+            .TaskListMarker(ticked) => {
+                // The box of an item is said first in the item, wherever the
+                // reader has it: in the paragraph or the heading that the item
+                // starts with.
+                let at = match (try out.rfind("item[ ")) {
+                    .Ok(start) => start + 6
+                    .Err(_) => out.len()
+                }
+                out = "${out[..at]}${if ticked { "ticked " } else { "box " }}${out[at..]}"
+            }
+            .FootnoteReference(name) => {
+                flush_text(mut out, mut text)
+                out.push("other($name) ")
+            }
+        }
+    }
+    flush_text(mut out, mut text)
+    out
+}
+
+/// What a tag is written as before its bracket.
+priv fn tag_outline(tag: pmd.markdown.Tag) -> str {
+    match tag {
+        .Paragraph => "p"
+        .Heading { level } => "h$level"
+        .BlockQuote(_) => "quote"
+        .CodeBlock(.Fenced(info)) => "code(${in_quotes(info)})"
+        .CodeBlock(.Indented) => "code(\"\")"
+        .HtmlBlock => "htmlblock"
+        .List(.Some(start)) => "ol$start"
+        .List(.None) => "ul"
+        .Item => "item"
+        .Table(columns) => {
+            let names: Vec<str> = [
+                match align { .None => "none", .Left => "left", .Center => "center", .Right => "right" }
+                for align in columns
+            ]
+            "table(${std.text.join(names, ",")})"
+        }
+        .TableHead => "head"
+        .TableRow => "row"
+        .TableCell => "cell"
+        .Emphasis => "em"
+        .Strong => "strong"
+        .Strikethrough => "del"
+        // The reader gives an e-mail address as it is written, and CommonMark
+        // gives the link to it a target with `mailto:`.
+        .Link { kind: .Email, target, .. } => "a(${in_quotes("mailto:$target")})"
+        .Link { target, title, .. } => "a(${titled_target(target, title)})"
+        .Image { target, title, .. } => "img(${titled_target(target, title)})"
+        .FootnoteDefinition(name) => "other($name)"
+    }
+}
+
+/// The blocks of a body, written as `commonmark_outline` writes what it
+/// reads. What only PMD has, a directive, is written as nothing CommonMark
+/// has.
+priv fn tree_outline(blocks: [pmd.Block]) -> str {
+    let out = ""
+    for block in blocks {
+        match block.kind {
+            .Heading { level, content, .. } => out.push("h$level[ ${inline_outline(content)}] ")
+            .Paragraph(content) => out.push("p[ ${inline_outline(content)}] ")
+            .Code { info, text, .. } => {
+                out.push("code(${in_quotes(info)})[ ")
+                if !text.is_empty() { out.push("t${in_quotes("$text\n")} ") }
+                out.push("] ")
+            }
+            .Quote(children) => out.push("quote[ ${tree_outline(children)}] ")
+            .List { start, items, ticked } => {
+                out.push(if start is .Some(first) { "ol$first[ " } else { "ul[ " })
+                for index in 0..items.len() {
+                    let said = match pmd.ticked(ticked, index) {
+                        .None => ""
+                        .Some(true) => "ticked "
+                        .Some(false) => "box "
+                    }
+                    out.push("item[ $said${tree_outline(items[index])}] ")
+                }
+                out.push("] ")
+            }
+            .Table { align, head, rows, .. } => {
+                let names: Vec<str> = [
+                    match side { .None => "none", .Left => "left", .Center => "center", .Right => "right" }
+                    for side in align
+                ]
+                out.push("table(${std.text.join(names, ",")})[ ")
+                for row in head { out.push("head[ ${row_outline(row)}] ") }
+                for row in rows { out.push("row[ ${row_outline(row)}] ") }
+                out.push("] ")
+            }
+            .Rule => out.push("hr ")
+            .Html(text) => out.push("htmlblock[ html${in_quotes("$text\n")} ] ")
+            .Directive { .. } => out.push("directive ")
+        }
+    }
+    out
+}
+
+priv fn row_outline(row: pmd.TableRow) -> str {
+    let out = ""
+    for cell in row.cells { out.push("cell[ ${inline_outline(cell.content)}] ") }
+    out
+}
+
+priv fn inline_outline(content: [pmd.Inline]) -> str {
+    let out = ""
+    let text = ""
+    for inline in content {
+        if inline is .Text(part) {
+            text.push(part)
+            continue
+        }
+        if inline is .SoftBreak {
+            text.push("\n")
+            continue
+        }
+        flush_text(mut out, mut text)
+        match inline {
+            .Code(code) => out.push("c${in_quotes(code)} ")
+            .HardBreak => out.push("br ")
+            .Html(html) => out.push("html${in_quotes(html)} ")
+            .Emph(inner) => out.push("em[ ${inline_outline(inner)}] ")
+            .Strong(inner) => out.push("strong[ ${inline_outline(inner)}] ")
+            .Strike(inner) => out.push("del[ ${inline_outline(inner)}] ")
+            .Link { target, title, content: inner } => {
+                out.push("a(${titled_target(target, title)})[ ${inline_outline(inner)}] ")
+            }
+            .Image { target, title, alt } => {
+                out.push("img(${titled_target(target, title)})[ ")
+                if !alt.is_empty() { out.push("t${in_quotes(alt)} ") }
+                out.push("] ")
+            }
+            _ => out.push("directive ")
+        }
+    }
+    flush_text(mut out, mut text)
+    out
+}
+
+/// A body that is not read as another reader reads it.
+@derive(Show)
+priv struct ReadApart { body: str, ours: str, theirs: str }
+
+priv fn read_alike(body: str, ours: str, theirs: str) fails { ReadApart } {
+    if ours != theirs { fail ReadApart { body: body.clone(), ours: ours.clone(), theirs: theirs.clone() } }
+}
+
+/// How the parser reads one example: `refused` with the code of the error,
+/// or `same` or `other` as its tree is what the CommonMark reader gives or is
+/// not, with the code of the first rule of validity that the file breaks.
+priv fn example_reading(markdown: str) -> str {
+    match (try pmd.parse(body_file(markdown))) {
+        .Err(error) => "refused ${error.code}"
+        .Ok(document) => {
+            let same = tree_outline(document.body) == commonmark_outline(markdown)
+            let reading = if same { "same" } else { "other" }
+            match pmd.check(document).get_cloned(0) {
+                .Some(problem) => "$reading ${problem.code}"
+                .None => reading
+            }
+        }
+    }
+}
+
+/// `commonmark/readings.txt` holds one line for each example. The examples
+/// that are read the same are what the body has of CommonMark, so a line that
+/// stops saying `same` is a step back.
+test "every example is read as recorded" {
+    provide { std.sys.SystemFs } {
+        let readings = [example_reading(example) for example in commonmark_examples()?]
+        let same = readings.count({ reading => reading.starts_with("same") })
+        let other = readings.count({ reading => reading.starts_with("other") })
+        let refused = readings.count({ reading => reading.starts_with("refused") })
+        let valid = readings.count({ reading => reading == "same" || reading == "other" })
+        let record: Vec<str> = [
+            "# How the parser reads each example of `examples.txt`, beside a CommonMark reader.",
+            "# Written by the test `commonmark`. Of ${readings.len()}: read the same $same, read as something else $other,",
+            "# refused for their syntax $refused. Of those that are read, ${same + other - valid} are not valid, for the",
+            "# rule that follows the word.",
+        ]
+        for index in 0..readings.len() { record.push("${index + 1} ${readings[index]}") }
+        let recorded = pmd.testing.read_text("pkg/compile/commonmark/readings.txt")?.lines()
+        for index in 0..std.num.min(record.len(), recorded.len()) { assert record[index] == recorded[index] }
+        assert record.len() == recorded.len()
+    }
+}
+
+/// The parser has its own list of the characters that have a name. Each is
+/// read as the CommonMark reader reads it.
+test "every named character is read the same" {
+    provide { std.sys.SystemFs } {
+        let names: u64 = 0
+        for line in pmd.testing.read_text("pkg/pmd/entities.txt")?.lines() {
+            let name = line.split(" ")[0].clone()
+            let markdown = "a&$name;b [c](d&$name;e)\n"
+            let document = pmd.parse(body_file(markdown))?
+            read_alike(markdown, tree_outline(document.body), commonmark_outline(markdown))?
+            names += 1
+        }
+        assert names == 2125
+    }
+}
+
+/// CommonMark trims a line, a heading, an info string and a paragraph of
+/// spaces and tabs (its sections 2.1, 4.2, 4.3, 4.5 and 4.8). Other white
+/// space is text, such as a no-break space or an em space. No example of the
+/// specification has one at such a place. A form feed is left out here: by
+/// the text of the specification it is text too, and the reader that this
+/// test compares with trims it.
+test "white space that is no space and no tab is read the same" {
+    let spaces: [str; 3] = ["\u{a0}", "\u{2003}", "\u{3000}"]
+    let cases: [str; 14] = [
+        "@\n",
+        "a@\n",
+        "@a\n",
+        "a @ \nb\n",
+        "# a@\n",
+        "# a@ #\n",
+        "a@\n===\n",
+        "- @\n",
+        "> a@\n> b\n",
+        "``` @a @\ncode\n```\n",
+        "```\ncode\n```@\n```\n",
+        "~~~\ncode\n~~~@\n~~~\n",
+        "a\n---@\n",
+        "***@\n",
+    ]
+    for space in spaces {
+        for case in cases {
+            let markdown = case.replace("@", space)
+            let document = pmd.parse(body_file(markdown))?
+            read_alike(markdown, tree_outline(document.body), commonmark_outline(markdown))?
+        }
+    }
+}
+
+/// Whether a paragraph among the blocks starts with a tag alone on its line.
+priv fn starts_with_a_tag(blocks: [pmd.Block]) -> bool {
+    blocks.any({ block =>
+        match block.kind {
+            .Paragraph(content) => {
+                !content.is_empty() && content[0] is .Html(_)
+                    && (content.len() == 1 || content[1] is .SoftBreak | .HardBreak)
+            }
+            .Quote(children) | .Directive { children, .. } => starts_with_a_tag(children)
+            .List { items, .. } => items.any({ item => starts_with_a_tag(item) })
+            _ => false
+        }
+    })
+}
+
+/// What the parser reads, the writer writes: the tree of every example that
+/// is read, and of every made-up body that is read, is written as text that
+/// is read as that tree. A tree that the writer refuses, as it does some
+/// emphasis beside a word, is not among them, but for one kind: a paragraph
+/// that starts with a tag alone on its line. It is read so after a
+/// definition, which leaves nothing in the tree, and written with nothing
+/// before it the tag starts a block of HTML. No valid file holds one.
+@timeout(ms: 600000)
+test "every body that is read is written back" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let bodies: Vec<str> = []
+    provide { std.sys.SystemFs } { bodies = commonmark_examples()? }
+    for _ in 0..2000 { bodies.push(of_pieces(mut seed)) }
+    for _ in 0..20000 { bodies.push(of_marks(mut seed)) }
+    for _ in 0..10000 { bodies.push(of_starts(mut seed)) }
+    for _ in 0..10000 { bodies.push(of_tags(mut seed)) }
+    for _ in 0..10000 { bodies.push(of_names(mut seed)) }
+    for _ in 0..10000 { bodies.push(of_fences(mut seed)) }
+    for _ in 0..10000 { bodies.push(of_rows(mut seed)) }
+    let read: u64 = 0
+    let tags: u64 = 0
+    for body in bodies {
+        let document = pmd.parse(body_file(body)) catch { pmd.Error { .. } => continue }
+        read += 1
+        match (try write_body(document.body)) {
+            .Ok(text) => {
+                let again = pmd.parse(body_file(text))?
+                if bare_blocks(again.body) != bare_blocks(document.body) {
+                    fail ReadApart { body: text.clone(), ours: tree_outline(again.body), theirs: tree_outline(document.body) }
+                }
+            }
+            .Err(refused) => {
+                if !starts_with_a_tag(document.body) {
+                    fail ReadApart { body: body.clone(), ours: refused.reason.clone(), theirs: "" }
+                }
+                tags += 1
+            }
+        }
+    }
+    // Enough of the bodies are read for this to say something.
+    assert read > 68000 && tags < 20
+}
+
+/// The body of a sample: the lines between its marker and the next one.
+priv fn sample_body(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lines: Vec<str> = []
+    let inside = false
+    for line in pmd.testing.read_text("spec/samples/$name.pmd")?.lines() {
+        if line.starts_with("%PMD:") {
+            if inside { break }
+            inside = line == "%PMD:body"
+        } else if inside {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}
+
+/// The blocks that `lines` are read as, as the body of a file, if they are
+/// read.
+priv fn blocks_of(lines: [str]) -> Option<Vec<pmd.Block>> {
+    let body = ""
+    for index in 0..lines.len() {
+        if index > 0 { body.push("\n") }
+        body.push(lines[index])
+    }
+    let document = (try pmd.parse("%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n$body\n%PMD:end\n")).ok()?
+    .Some(document.body)
+}
+
+/// What each block is and the line it starts on, and the same for the blocks
+/// that it holds, with nothing of the text of a paragraph, of a heading or of
+/// a cell.
+priv fn block_shapes(blocks: [pmd.Block]) -> str {
+    let out = ""
+    for block in blocks {
+        out.push("${block.line} ")
+        match block.kind {
+            .Paragraph(_) => out.push("p ")
+            .Heading { level, attrs, .. } => out.push("h$level $attrs ")
+            .Quote(children) => out.push("quote[ ${block_shapes(children)}] ")
+            .List { start, items, .. } => {
+                out.push("list $start [ ")
+                for item in items { out.push("item[ ${block_shapes(item)}] ") }
+                out.push("] ")
+            }
+            .Directive { children, .. } => out.push("directive[ ${block_shapes(children)}] ")
+            .Table { align, head, rows, .. } => {
+                let head_cells = [row.cells.len() for row in head]
+                let row_cells = [row.cells.len() for row in rows]
+                out.push("table $align $head_cells $row_cells ")
+            }
+            _ => out.push("${block.kind} ")
+        }
+    }
+    out
+}
+
+priv fn is_blank_text(line: str) -> bool { trimmed(line).is_empty() }
+
+/// A body can be shown while it arrives. Of the lines that have come, every
+/// block but the last is complete, and so is the last after a blank line,
+/// unless it is a list, a code block or HTML, which a blank line does not
+/// end if the code is indented or waits for its closing line, or the HTML
+/// waits for its end. A complete block is in the whole body as it is in the
+/// part. A part that is not read, because a directive in it is open, shows
+/// nothing new.
+///
+/// One thing can still change in a complete block: a link or an image by
+/// reference is text until its definition has come. So where a definition
+/// may still come, in the paragraph that is open or in a later line, a
+/// complete block is in the whole body what it is in the part, a paragraph
+/// or a table or a list, on the same lines and with the same blocks in it,
+/// and the text in it may be read again. Where none can come, it is the
+/// same in all.
+@timeout(ms: 600000)
+test "no line changes a block that is complete" {
+    let bodies: Vec<Vec<str>> = []
+    provide { std.sys.SystemFs } {
+        let samples: [str; 5] = ["minimal", "article", "report", "invoice", "form"]
+        for name in samples { bodies.push(sample_body(name)?) }
+        for example in commonmark_examples()? { bodies.push(without_last_ends(example).split("\n")) }
+    }
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    for _ in 0..2000 { bodies.push(of_pieces(mut seed).split("\n")) }
+    for _ in 0..2000 { bodies.push(without_last_ends(of_fences(mut seed)).split("\n")) }
+    for _ in 0..2000 { bodies.push(without_last_ends(of_rows(mut seed)).split("\n")) }
+
+    let read: u64 = 0
+    let cuts: u64 = 0
+    // Of the cuts with a definition still to come, at how many a complete
+    // block is read again when the rest has come.
+    let again: u64 = 0
+    for body in bodies {
+        let .Some(whole) = blocks_of(body) else { continue }
+        read += 1
+        for count in 1..body.len() {
+            let .Some(part) = blocks_of(body[..count]) else { continue }
+            cuts += 1
+            let waits = !part.is_empty() && part[part.len() - 1].kind is .List { .. } | .Code { .. } | .Html(_)
+            let ended = is_blank_text(body[count - 1]) && !waits
+            let complete = if ended || part.is_empty() { part.len() } else { part.len() - 1 }
+            // A definition ends with the paragraph it is in, so one that is
+            // still to come is in a line after the last blank one.
+            let open: u64 = 0
+            for index in 0..count {
+                if is_blank_text(body[index]) { open = index + 1 }
+            }
+            let defines = body[open..].any({ line => line.contains("]:") })
+            assert whole.len() >= complete
+            let same = part[..complete] == whole[..complete]
+            if defines {
+                assert block_shapes(part[..complete]) == block_shapes(whole[..complete])
+                if !same { again += 1 }
+            } else {
+                assert same
+            }
+        }
+    }
+    // Enough bodies are read, and cut at enough places, for this to say
+    // something.
+    assert read > 5500 && cuts > 30000 && again > 100
+}
+
+/// The text without the line ends that it ends with.
+priv fn without_last_ends(text: str) -> str { text[..text.rskip_bytes(text.len(), { c => c == '\n' })].clone() }

@@ -91,6 +91,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+## The examples of CommonMark
+
+[`pkg/compile/commonmark/examples.txt`](pkg/compile/commonmark/examples.txt) holds the Markdown of the examples of the [CommonMark specification](https://spec.commonmark.org/) by John MacFarlane, which is under the [Creative Commons Attribution-ShareAlike 4.0 International License](https://creativecommons.org/licenses/by-sa/4.0/), and so is that file.
+
 ## The fonts
 
 The fonts in [`pkg/compile/fonts`](pkg/compile/fonts), which the compiler embeds, are Noto fonts, under the [SIL Open Font License 1.1](pkg/compile/fonts/OFL.txt). So are the `.blood` files there, which hold the same.

@@ -1,0 +1,652 @@
+/// Bodies made up of pieces, each kind of them read as a CommonMark reader
+/// reads it.
+namespace pmd.compile
+
+/// What a body is made up of: pieces that follow one another in any order,
+/// with a blank line between two of them or with none.
+priv const BODY_PIECES: [str; 70] = [
+    "# A heading",
+    "## Another {#place}",
+    "A line of text.",
+    "More *text* with `code`\nover two lines.",
+    "text | with a bar",
+    "a line that ends with a backslash\\",
+    "| a | b |\n|:--|--:|\n| 1 | 2 |",
+    "| a | b |",
+    "|:--|--:|",
+    "| one cell |",
+    "- an item",
+    "A heading\n=========",
+    "Another one\nover two lines\n---",
+    "===",
+    "~~~\ncode\n```\n~~~~",
+    "3) an item with a parenthesis",
+    "***",
+    "_ _ _",
+    "* an item of another list",
+    "+ a third list\n+ with two items",
+    "- an item\n  more of the item\n\n  - an item inside",
+    "1. the first\n2. the second\n   more of it",
+    "2. the second",
+    "> a quote",
+    "> a quote\n>\n> - an item in a quote",
+    "---",
+    "```\ncode\n\n# no heading\n```",
+    "```text\n| a |\n```",
+    "::: note\nInside the note.\n\n- an item\n:::",
+    ":: page-break",
+    "![a picture](asset:picture)",
+    ":page{of=place}",
+    "  # A heading after two spaces",
+    "   > a quote after three\n > and more of it",
+    " - an item after one space\n   more of the item\n\n     - an item inside",
+    "  ```\n  code\n    more\n ```",
+    "a line\n      and one far in\n    # no heading",
+    "   ---",
+    "-\tan item after a tab\n\n\tand more of it",
+    ">\ta quote after a tab\n>\t- an item",
+    "\tfar in after a tab",
+    "- ```\n\tcode after a tab\n  ```",
+    " | a |\n  |---|\n   | 1 |",
+    "    code far in\n\n      and more of it",
+    "\tcode after a tab\n  \n\t\tand after two",
+    "- an item\n\n      code in the item",
+    ">     code in a quote\n>\n>     and more of it",
+    "     \\%PMD:end",
+    "<div>\na *line* of HTML\n# and no heading",
+    "<!-- a comment\n\nover a blank line --> and more",
+    "text with <b>tags</b> in it <!-- and a\ncomment -->",
+    "<x-y>\na tag that ends no paragraph",
+    "> <pre>\n>\n> kept\n> </pre>",
+    "- <table>\n\n  <td>\n  a cell",
+    "::: note\n</div>\n:::",
+    "   <?no end",
+    "[a]: to:a",
+    "[b]: <to:b>\n  'a title'\nand text with [a], [b][] and ![c][a]",
+    "[c]:\n  to:c\n===",
+    "[a][b] and [c] in text",
+    "> [c]: to:c\n> text with [c]",
+    "- [a]: to:other\n\n\n  text in the item",
+    "\\[a]: text that is no definition",
+    "- [ ] an item with a box\n- [x] a ticked one\n  and more of it",
+    "1. [x] # no heading after a box\n2. no box",
+    "- [ ]\n  text under a box",
+    "- [x]",
+    "- [x] [a]: text and no definition",
+    "> - [ ] | a |\n>   |---|\n>   | 1 |",
+    "",
+]
+
+/// A number below `sides`: the next of a row that is the same on every run.
+priv fn rolled(mut seed: u64, sides: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed % sides
+}
+
+/// A body made up of some of the pieces.
+priv fn of_pieces(mut seed: u64) -> str {
+    let body = ""
+    for piece in 0..2 + rolled(mut seed, 7) {
+        if piece > 0 { body.push(if rolled(mut seed, 2) == 0 { "\n" } else { "\n\n" }) }
+        body.push(BODY_PIECES[rolled(mut seed, BODY_PIECES.len())])
+    }
+    body
+}
+
+/// What a line is made up of, for bodies that are not made of blocks that
+/// mean something: marks, and characters written by name or by number.
+priv const BODY_MARKS: [str; 55] = [
+    "a", "b", "word", " ", " ", " ", "*", "**", "`", "```", "[", "]", "(", ")", "!", ":", "::",
+    "note", "{", "}", "{#a}", "|", "\\", "#", "# ", "> ", "- ", "+ ", "1. ", "12.", "-", "---", "<",
+    "^", "_", "__", "~~", "~", "é", "\u{a0}", "\t", "=", "\"", ".", "&", "&amp;", "&#32;", "&#9;",
+    "&nbsp;", "&#10;", "1;", ";", "  ", "x:y", "](x:y)",
+]
+
+/// A body of a few lines, each made up of some of the marks.
+priv fn of_marks(mut seed: u64) -> str {
+    let body = ""
+    for _ in 0..1 + rolled(mut seed, 5) {
+        if rolled(mut seed, 5) == 0 { body.push("\n") }
+        for _ in 0..1 + rolled(mut seed, 7) { body.push(BODY_MARKS[rolled(mut seed, BODY_MARKS.len())]) }
+        body.push("\n")
+    }
+    body
+}
+
+/// What a line starts with, for bodies in which indentation says what a line
+/// is: the marks of quotes and of list items, spaces and a tab.
+priv const LINE_STARTS: [str; 14] = [
+    "", "", "", "> ", ">", "- ", "* ", "1. ", "  ", "   ", "    ", " ", "\t", "+ ",
+]
+
+/// What follows the start of such a line.
+priv const LINE_TEXTS: [str; 12] = [
+    "text", "more", "", "", "# heading", "---", "***", "===", "a  ", "-", "1.", "    far",
+]
+
+/// A body of a few lines, each a few starts and a text. Two things that the
+/// CommonMark reader of this test reads in its own way are left out: a tab
+/// before the `>` of a quote, and a tab that ends a line.
+priv fn of_starts(mut seed: u64) -> str {
+    let body = ""
+    for _ in 0..1 + rolled(mut seed, 7) {
+        let line = ""
+        for _ in 0..rolled(mut seed, 4) {
+            let start = LINE_STARTS[rolled(mut seed, LINE_STARTS.len())]
+            if !(start.starts_with(">") && line.contains("\t")) { line.push(start) }
+        }
+        line.push(LINE_TEXTS[rolled(mut seed, LINE_TEXTS.len())])
+        body.push(line[..line.rskip_bytes(line.len(), { c => c == '\t' })])
+        body.push("\n")
+    }
+    body
+}
+
+/// A line that is indented by four columns or more is code, or goes on with
+/// a paragraph, or is in a list item, as its place says. Every made-up body
+/// of such lines that is read is read as a CommonMark reader reads it.
+@timeout(ms: 600000)
+test "indented lines are read as commonmark reads them" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let read: u64 = 0
+    let with_code: u64 = 0
+    for _ in 0..60_000 {
+        let body = of_starts(mut seed)
+        let document = pmd.parse(body_file(body)) catch { pmd.Error { .. } => continue }
+        read += 1
+        let ours = tree_outline(document.body)
+        if ours.contains("code(") { with_code += 1 }
+        read_alike(body, ours, commonmark_outline(body))?
+    }
+    // Enough of the bodies are read, and hold code, for this to say something.
+    assert read > 50_000 && with_code > 20_000
+}
+
+/// What a line starts with, for bodies of code blocks: the marks of quotes
+/// and of list items, and spaces.
+priv const FENCE_STARTS: [str; 12] = [
+    "", "", "", "", "> ", ">", "- ", "1. ", "  ", "   ", "    ", "> > ",
+]
+
+/// What follows the start of such a line: lines that open a code block, or
+/// close one, or do neither.
+priv const FENCE_LINES: [str; 16] = [
+    "```", "```", "````", "~~~", "~~~~~", "``` rust", "~~~ a `b`", "~~~ ~~", "``` ", "text", "code",
+    "more", "", "", "# heading", "---",
+]
+
+/// A body of a few lines, each a few starts and one of the fences.
+priv fn of_fences(mut seed: u64) -> str {
+    let body = ""
+    for _ in 0..1 + rolled(mut seed, 8) {
+        for _ in 0..rolled(mut seed, 3) { body.push(FENCE_STARTS[rolled(mut seed, FENCE_STARTS.len())]) }
+        body.push(FENCE_LINES[rolled(mut seed, FENCE_LINES.len())])
+        body.push("\n")
+    }
+    body
+}
+
+/// A code block with no closing line ends with what holds it: the body, a
+/// quote or a list item. Every made-up body of lines that open and close
+/// code blocks is read as a CommonMark reader reads it, and a body with a
+/// block that is left open is read and not valid. Two kinds of body are
+/// left out: one with a code block of a single blank line, which the tree
+/// holds as a code block of no line, and one where the lines make code in a
+/// paragraph, which goes over lines here: the CommonMark reader of this test
+/// keeps in it the spaces that indent the later line.
+@timeout(ms: 600000)
+test "a code block with no closing line is read as commonmark reads it" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let read: u64 = 0
+    let with_code: u64 = 0
+    let open: u64 = 0
+    for _ in 0..60_000 {
+        let body = of_fences(mut seed)
+        let theirs = commonmark_outline(body)
+        if theirs.contains("[ t\"\\n\" ]") || theirs.contains(" c\"") { continue }
+        let document = pmd.parse(body_file(body)) catch { pmd.Error { .. } => continue }
+        read += 1
+        let ours = tree_outline(document.body)
+        if ours.contains("code(") { with_code += 1 }
+        if pmd.check(document).any({ problem => problem.code == "unclosed-fence" }) { open += 1 }
+        read_alike(body, ours, theirs)?
+    }
+    // Enough of the bodies are read, hold code and leave it open, for this
+    // to say something.
+    assert read > 55_000 && with_code > 50_000 && open > 40_000
+}
+
+/// What a line of a body with tables is: rows of one to four cells, some
+/// with no pipe at their start, at their end or anywhere, rows that can be
+/// delimiter rows, and lines that end a table.
+priv const ROW_LINES: [str; 41] = [
+    "| a |", "| b |", "| a", "| a | b", "a | b", "c | d |", "x | y | z", "a \\| b | c", "a|",
+    "text", "===", "-|-", "--- | ---", ":-|-:|", "-|", "| a | b |", "| c | d |", "| 1 | 2 | 3 |",
+    "| x | y | z | w |", "| *a* | `b` |", "| a \\| b | c |", "| `a \\| b` |", "| [a](x:y) | | c |",
+    "| |", "| a | |", "|a|b|", "|---|", "|---|", "|---|---|", "|---|---|", "|:--|--:|",
+    "| :-: | - | --- |", "|-|-|-|-|", "| --- | --- |", "|--|--|--|", "", "", "", "# heading", "---",
+    "***",
+]
+
+/// A header row and a delimiter row of as many cells, which start a table.
+priv const ROW_HEADS: [(str, str); 11] = [
+    ("a | b", "-|-"),
+    ("a | b |", "|---|---"),
+    ("| a | b", "--- | ---|"),
+    ("a|", "-|"),
+    ("| a | b |", ":-|-:"),
+    ("| a |", "|---|"),
+    ("| a | b |", "|---|:-:|"),
+    ("| a | b |", "| --- | --- |"),
+    ("| a | b | c |", "|:--|--:|---|"),
+    ("| *a* | b | `c` |", "|-|-|-|"),
+    ("|a|b|c|d|", "|-|-|-|-|"),
+]
+
+/// What every line of such a body starts with, most often nothing: the
+/// start of its first line, and of the lines after it.
+priv const ROW_STARTS: [(str, str); 8] = [
+    ("", ""),
+    ("", ""),
+    ("", ""),
+    ("", ""),
+    ("> ", "> "),
+    ("- ", "  "),
+    ("1. ", "   "),
+    ("  ", "  "),
+]
+
+/// A body of a few such lines, with the two rows that start a table among
+/// them, all in the body, in one quote or in one list item.
+priv fn of_rows(mut seed: u64) -> str {
+    let starts = ROW_STARTS[rolled(mut seed, ROW_STARTS.len())]
+    let lines: Vec<str> = []
+    for _ in 0..2 + rolled(mut seed, 8) {
+        if rolled(mut seed, 4) == 0 {
+            let head = ROW_HEADS[rolled(mut seed, ROW_HEADS.len())]
+            lines.push(head.0.clone())
+            lines.push(head.1.clone())
+        } else {
+            lines.push(ROW_LINES[rolled(mut seed, ROW_LINES.len())].clone())
+        }
+    }
+    let body = ""
+    for index in 0..lines.len() {
+        body.push(if index == 0 { starts.0 } else { starts.1 })
+        body.push(lines[index])
+        body.push("\n")
+    }
+    body
+}
+
+/// The lines, counted from one, of the header rows with no pipe at their
+/// start that are the first of their table.
+priv fn bare_heads(blocks: [pmd.Block], mut lines: Vec<u64>) {
+    for block in blocks {
+        match block.kind {
+            .Table { head, .. } => {
+                if head[0].bare { lines.push(head[0].line) }
+            }
+            .Quote(children) => bare_heads(children, mut lines)
+            .List { items, .. } => {
+                for item in items { bare_heads(item, mut lines) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a line is after what holds it.
+priv fn after_holder(line: str) -> str {
+    let holders: [str; 5] = ["> ", "- ", "1. ", "   ", "  "]
+    for holder in holders {
+        if line.starts_with(holder) { return line[holder.len()..].clone() }
+    }
+    line.clone()
+}
+
+/// A table is read as GitHub Flavored Markdown reads it: a row that is
+/// written with fewer cells than the table has columns has empty cells
+/// after them, one with more is without those that have no column, a row
+/// needs no pipe at its start or at its end, a line of text straight after
+/// a table is a row of it, and a delimiter row under a row with another
+/// number of cells makes no table. Every made-up body of such rows is read
+/// as a reader of that Markdown reads it, and a body with a row of another
+/// number of cells or without one of the two pipes is read and not valid.
+/// One kind of body is left out: with two or more header rows, which that
+/// Markdown does not have and reads as a paragraph and one header row. And
+/// the reader of this test has a table whose header row starts with no pipe
+/// only at the start of a paragraph, where that Markdown has it under any
+/// line of one: it is given a blank line above such a header row.
+@timeout(ms: 600000)
+test "a table row is read as github flavored markdown reads it" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let read: u64 = 0
+    let tables: u64 = 0
+    let uneven: u64 = 0
+    let text: u64 = 0
+    let bare: u64 = 0
+    let apart: u64 = 0
+    for _ in 0..60_000 {
+        let body = of_rows(mut seed)
+        let whole = body_file(body)
+        let document = pmd.parse(whole)?
+        let ours = tree_outline(document.body)
+        if ours.count("head[") != ours.count("table(") { continue }
+        read += 1
+        if ours.contains("table(") { tables += 1 }
+        // A line of dashes between pipes that is text: no table came of it.
+        if ours.contains("t\"|-") || ours.contains("\\n|-") { text += 1 }
+        let problems = pmd.check(document)
+        assert problems.all({ problem => problem.code == "bad-table" })
+        if problems.any({ problem => !problem.message.contains("starts with `|`") }) { uneven += 1 }
+        if problems.any({ problem => problem.message.contains("starts with `|`") }) { bare += 1 }
+        let lines: Vec<u64> = []
+        bare_heads(document.body, mut lines)
+        let first = whole[..whole.find(body)?].count("\n") + 1
+        let theirs = body.split("\n")
+        for index in 0..lines.len() {
+            let line = lines[lines.len() - 1 - index]
+            if line <= first { continue }
+            let above = theirs[line - first - 1].clone()
+            if after_holder(theirs[line - first]).starts_with("|") || after_holder(above).is_empty() { continue }
+            theirs.insert(line - first, if above.starts_with(">") { ">" } else { "" })?
+            apart += 1
+        }
+        read_alike(body, ours, outline_with_tables(std.text.join(theirs, "\n")))?
+    }
+    // Enough of the bodies have a table, a row of another number of cells,
+    // a row without one of its two pipes and a delimiter row that makes no
+    // table, for this to say something.
+    assert read > 50_000 && tables > 40_000 && uneven > 28_000
+    assert bare > 30_000 && text > 10_000 && apart > 6_000
+}
+
+/// What a line of a body with struck text is made of: runs of tildes, the
+/// marks of emphasis, of code and of links, words and punctuation.
+priv const TILDE_PIECES: [str; 30] = [
+    "a", "b", "word", "2", " ", " ", " ", "~", "~", "~", "~~", "~~", "~~~", "*", "**", "_", "`",
+    "\\", ".", "!", "(", ")", "[", "]", "](x:y)", "é", "\u{a0}", "&amp;", "<b>", "-",
+]
+
+/// A body of one line made up of some of those.
+priv fn of_tildes(mut seed: u64) -> str {
+    let body = ""
+    for _ in 0..2 + rolled(mut seed, 9) { body.push(TILDE_PIECES[rolled(mut seed, TILDE_PIECES.len())]) }
+    body.push("\n")
+    body
+}
+
+/// Whether the reader that this compares with is known to read the tildes
+/// of a line in another way than GitHub Flavored Markdown does. One tilde
+/// between two characters of a word opens and closes nothing there, two
+/// tildes after a word open before punctuation, and a run that closes
+/// nothing hides the runs of the other length that are before it, so a
+/// line with runs of both lengths is left out. A run after a tilde that a
+/// backslash makes text closes there, as if the two were one run.
+priv fn tildes_read_apart(body: str) -> bool {
+    let chars: Vec<std.text.Char> = [c for c in body.chars()]
+    let ones = false
+    let twos = false
+    let at: u64 = 0
+    while at < chars.len() {
+        if chars[at] != '~' {
+            // A tilde after a backslash is in no run, and that reader takes
+            // a run after it to go on from it.
+            if chars[at] == '\\' && at + 1 < chars.len() && chars[at + 1] == '~' {
+                if at + 2 < chars.len() && chars[at + 2] == '~' { return true }
+                at += 1
+            }
+            at += 1
+            continue
+        }
+        let run: u64 = 1
+        while at + run < chars.len() && chars[at + run] == '~' { run += 1 }
+        let after_word = at > 0 && std.text.is_alphanumeric(chars[at - 1])
+        let before_word = false
+        let before_mark = false
+        if at + run < chars.len() {
+            let next = chars[at + run]
+            before_word = std.text.is_alphanumeric(next)
+            before_mark = !before_word && !std.text.is_whitespace(next)
+        }
+        if run == 1 && after_word && before_word { return true }
+        if run == 2 && after_word && before_mark { return true }
+        if run == 1 { ones = true }
+        if run == 2 { twos = true }
+        at += run
+    }
+    ones && twos
+}
+
+@timeout(ms: 600000)
+test "struck text is read as github flavored markdown reads it" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let same: u64 = 0
+    let struck: u64 = 0
+    for _ in 0..60_000 {
+        let body = of_tildes(mut seed)
+        if tildes_read_apart(body) { continue }
+        let document = pmd.parse(body_file(body))?
+        let ours = tree_outline(document.body)
+        read_alike(body, ours, reader_outline(body, pmd.markdown.Options { strikethrough: true }))?
+        same += 1
+        if ours.contains("del[") { struck += 1 }
+    }
+    // Enough of the lines hold struck text for this to say something.
+    assert same > 50_000 && struck > 2_000
+}
+
+/// What a line of a body with HTML is made of. The first eight can go on
+/// to a later line where they are in a paragraph.
+priv const TAG_PIECES: [str; 41] = [
+    "<!--", "<?php", "<!x", "<![CDATA[", "<a b=\"", "<b c='d'", "<img src=x alt=\"y", "<div",
+    "text", "more", "", "", "", "# heading", "---", "<div>", "</div>", "<div/>",
+    "<DIV class=\"a\">", "<pre>", "</pre>", "-->", "<!-- a -->", "<!-->", "?>", "<!DOCTYPE html>",
+    "a>", "]]>", "<a>", "</a>", "<a href=\"b\">", "<span>text</span>", "<br/>", "<hr />", "<p>",
+    "*a*", "`<a>`", "\">", "<ab:c>", "<a b=c d>", "</ins>",
+]
+
+/// What a line of a body with HTML starts with.
+priv const TAG_STARTS: [str; 10] = ["", "", "", "> ", ">", "- ", "1. ", "  ", "   ", "    "]
+priv const TAG_STARTS_OF_ITEMS: [str; 5] = ["", "", "", "- ", "1. "]
+
+/// A body of a few lines, each a few starts and a few of the tags. Three
+/// things that the CommonMark reader of this test reads in its own way are
+/// left out: a tab, a block of `pre` and its kind that ends with the
+/// closing tag of another of them, and HTML that goes on to a line with
+/// the mark of a quote or with spaces before it, so a body has either
+/// quotes and spaces or such HTML.
+priv fn of_tags(mut seed: u64) -> str {
+    let quotes = rolled(mut seed, 2) == 0
+    let skipped: u64 = if quotes { 8 } else { 0 }
+    let body = ""
+    for _ in 0..1 + rolled(mut seed, 7) {
+        for _ in 0..rolled(mut seed, 3) {
+            body.push(
+                if quotes {
+                    TAG_STARTS[rolled(mut seed, TAG_STARTS.len())]
+                } else {
+                    TAG_STARTS_OF_ITEMS[rolled(mut seed, TAG_STARTS_OF_ITEMS.len())]
+                },
+            )
+        }
+        for tag in 0..rolled(mut seed, 4) {
+            // A space between two of them, and none that starts a line.
+            let at_start = body.is_empty() || body.ends_with("\n")
+            if tag > 0 && rolled(mut seed, 2) == 0 && !at_start { body.push(" ") }
+            body.push(TAG_PIECES[skipped + rolled(mut seed, TAG_PIECES.len() - skipped)])
+        }
+        body.push("\n")
+    }
+    body
+}
+
+/// HTML is found where a CommonMark reader finds it, in a line and as a
+/// block: every made-up body with tags, comments and their kind is read as
+/// that reader reads it.
+@timeout(ms: 600000)
+test "html is found where commonmark finds it" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let blocks: u64 = 0
+    let inline: u64 = 0
+    for _ in 0..60_000 {
+        let body = of_tags(mut seed)
+        let document = pmd.parse(body_file(body))?
+        let ours = tree_outline(document.body)
+        if ours.contains("htmlblock[") { blocks += 1 }
+        if ours.replace("htmlblock[ html", "").contains("html\"") { inline += 1 }
+        read_alike(body, ours, commonmark_outline(body))?
+    }
+    // Enough of the bodies hold HTML for this to say something.
+    assert blocks > 20_000 && inline > 15_000
+}
+
+/// What a line of a body with links by reference is made of: definitions
+/// and parts of them, and brackets that name one or name nothing.
+priv const NAME_PIECES: [str; 48] = [
+    "[a]: x:a", "[b]: <x:b> 'title'", "[A]: x:other", "[c d]: x:c \"t\"", "[a]:",
+    "[b]: x:b \"t\" no", "[e]: x:e (t", "x:y", "'t'", "\"t", "text", "more", "", "", "", "===",
+    "---", "# [a]", "[a]", "[b]", "[c  D]", "[e]", "[a][b]", "[a][]", "[b][x]", "[x][a]", "[x]",
+    "![a]", "![x][b]", "*[a*]", "[a](x:q)", "[*a*][b]", "[a\\]]", "`[a]`", "[a", "]", "[", "[]",
+    "[ ]", "(x:r)", "-", "- ", "--", "[a [b] c]", "[a [x] c][b]", "\\[a]", "<x:z>", "[x]: x:x",
+]
+
+/// What such a line starts with.
+priv const NAME_STARTS: [str; 9] = ["", "", "", "", "> ", "- ", "1. ", "  ", "    "]
+
+/// A body of a few lines, each a few starts and a few of the names. Two
+/// things that the CommonMark reader of this test reads in its own way are
+/// left out: a backslash and a bracket straight after a bracket, where it
+/// reads a name, and a definition in a quote or a list item whose target is
+/// on a line without the mark of the quote or the indentation of the item,
+/// which it reads as text. A colon straight before a word and a bracket is
+/// left out too, since it is an inline directive here.
+priv fn of_names(mut seed: u64) -> str {
+    let body = ""
+    for _ in 0..1 + rolled(mut seed, 8) {
+        let line_start = body.len()
+        for _ in 0..rolled(mut seed, 3) { body.push(NAME_STARTS[rolled(mut seed, NAME_STARTS.len())]) }
+        for nth in 0..rolled(mut seed, 4) {
+            let at_start = body.is_empty() || body.ends_with("\n")
+            let name = NAME_PIECES[rolled(mut seed, NAME_PIECES.len())]
+            let space = nth > 0 && rolled(mut seed, 2) == 0 && !at_start
+            let escaped = name.starts_with("\\[") && body.ends_with("]")
+            let directive = !name.is_empty() && std.text.is_ascii_alpha(name.byte(0)) && body.ends_with(":")
+            if space || escaped || directive { body.push(" ") }
+            body.push(name)
+        }
+        // A target on the next line is for definitions that nothing holds.
+        let line = body[line_start..].trim_end()
+        let held = line.starts_with(">") || line.starts_with("-") || line.starts_with("1")
+        if held && line.ends_with("]:") { body.push(" x:y") }
+        body.push("\n")
+    }
+    // Half of the bodies end with definitions, so that names find one.
+    if rolled(mut seed, 2) == 0 { body.push("\n[a]: x:last\n[b]: x:b\n") }
+    body
+}
+
+/// Whether a body has a line that is the markers of list items and a box
+/// and nothing else, with a blank line after it. The reader of this test
+/// ends the item there, as it ends an item that holds nothing, and what
+/// comes after the blank line is in the item for CommonMark, whose item
+/// holds the brackets.
+priv fn box_alone_over_a_blank_line(body: str) -> bool {
+    let lines = body.split_views("\n")
+    for at in 1..lines.len() {
+        if is_box_alone(lines[at - 1]) && lines[at].skip_bytes(0, is_space_or_tab) == lines[at].len() { return true }
+    }
+    false
+}
+
+priv fn is_box_alone(line: str) -> bool {
+    let text = line.trim_bytes(is_space_or_tab)
+    let at: u64 = 0
+    let items: u64 = 0
+    loop {
+        let start = text.skip_bytes(at, { c => c == '>' || c == ' ' })
+        let mark = text.skip_bytes(start, std.text.is_ascii_digit)
+        if mark + 1 >= text.len() { break }
+        let c = text.byte(mark)
+        let is_marker = if mark > start { c == '.' || c == ')' } else { c == '-' || c == '*' || c == '+' }
+        if !is_marker || !is_space_or_tab(text.byte(mark + 1)) { break }
+        at = text.skip_bytes(mark + 1, is_space_or_tab)
+        items += 1
+    }
+    let rest = text[at..]
+    items > 0 && (rest == "[ ]" || rest == "[x]" || rest == "[X]" || rest == "[\t]")
+}
+
+priv fn is_space_or_tab(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// How a line of a body with boxes starts, and what follows.
+priv const BOX_STARTS: [str; 14] = [
+    "- ", "- ", "- ", "* ", "1. ", "2) ", "> ", "> - ", "- - ", "-   ", "  ", "    ", "", "-",
+]
+priv const BOX_LINES: [str; 24] = [
+    "[ ] a", "[x] a", "[X] a", "[ ]", "[x]", "[ ] ", "[x]\ta", "[\t] a", "[ ]a", "[] a", "[-] a",
+    "[  ] a", "\\[ ] a", "[ ] # a", "[x] - a", "[ ] > a", "[ ] [x] a", "[x](to:a) b", "[ ] a  ",
+    "a", "", "---", "===", "    a",
+]
+
+/// A body of a few lines, each a start and what follows it.
+priv fn of_boxes(mut seed: u64) -> str {
+    let body = ""
+    for line in 0..1 + rolled(mut seed, 5) {
+        if line > 0 { body.push("\n") }
+        body.push(BOX_STARTS[rolled(mut seed, BOX_STARTS.len())])
+        body.push(BOX_LINES[rolled(mut seed, BOX_LINES.len())])
+    }
+    body
+}
+
+/// The box of a list item is read as a reader of GitHub Flavored Markdown
+/// reads it: where it is, whether it is ticked, and what the lines after
+/// it are. One shape is left out, a box alone on its line over a blank line,
+/// where that reader ends the item.
+@timeout(ms: 600000)
+test "a box is read as github flavored markdown reads it" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let same: u64 = 0
+    let boxed: u64 = 0
+    for _ in 0..60_000 {
+        let body = of_boxes(mut seed)
+        if box_alone_over_a_blank_line(body) { continue }
+        let document = pmd.parse(body_file(body))?
+        let ours = tree_outline(document.body)
+        // That reader finds no box in brackets that end the text, so the
+        // text it is given ends with a line end.
+        read_alike(body, ours, reader_outline("$body\n", pmd.markdown.Options { tasklists: true }))?
+        same += 1
+        if ours.contains("item[ box ") || ours.contains("item[ ticked ") { boxed += 1 }
+    }
+    // Enough of the bodies hold a box for this to say something.
+    assert same > 50_000 && boxed > 20_000
+}
+
+/// A link and an image by reference, and the definitions they name, are
+/// read as a CommonMark reader reads them: every made-up body with
+/// definitions and names that is read is read as that reader reads it. The
+/// reader reads the box of a list item too, since brackets start an item in
+/// some of the bodies.
+@timeout(ms: 600000)
+test "links by reference are read as commonmark reads them" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let read: u64 = 0
+    let named: u64 = 0
+    for _ in 0..60_000 {
+        let body = of_names(mut seed)
+        let document = pmd.parse(body_file(body)) catch { pmd.Error { .. } => continue }
+        read += 1
+        let ours = tree_outline(document.body)
+        if ours.contains("(\"x:") { named += 1 }
+        if box_alone_over_a_blank_line(body) { continue }
+        read_alike(body, ours, reader_outline(body, pmd.markdown.Options { tasklists: true }))?
+    }
+    // Enough of the bodies are read, and hold a link or an image that names
+    // a definition, for this to say something.
+    assert read > 55_000 && named > 25_000
+}
