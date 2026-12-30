@@ -10,7 +10,10 @@ priv struct LinkLabel { end: u64, label: str }
 /// `linebreak` gets the offset after a line break and returns the one where the
 /// label goes on, after the markers of containers. `None` ends the label.
 priv fn scan_link_label_rest(
-    text: str, start: u64, linebreak: u64 -> Option<u64>, is_in_table: bool
+    text: str,
+    start: u64,
+    linebreak: u64 -> Option<u64>,
+    is_in_table: bool,
 ) -> Option<LinkLabel> {
     let bytes: [u8] = text
     let ix = start

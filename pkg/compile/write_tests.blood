@@ -30,7 +30,9 @@ priv fn tree_list(start: Option<u64>, move items: Vec<Vec<pmd.Block>>) -> pmd.Bl
 }
 
 priv fn tree_boxes(
-    start: Option<u64>, move ticked: Vec<Option<bool>>, move items: Vec<Vec<pmd.Block>>,
+    start: Option<u64>,
+    move ticked: Vec<Option<bool>>,
+    move items: Vec<Vec<pmd.Block>>,
 ) -> pmd.Block {
     tree_block(pmd.BlockKind.List { start, items, ticked })
 }

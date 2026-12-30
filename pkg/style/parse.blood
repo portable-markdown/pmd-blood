@@ -724,7 +724,10 @@ priv fn holds_whitespace(s: str) -> bool {
 /// The margin boxes of an `@page` rule, such as
 /// `@bottom-center { content: counter(page); }`.
 priv fn parse_margin_boxes(
-    mut into: Vec<Option<MarginBox>>, boxes: [Nested], src: str, mut count: LineCount,
+    mut into: Vec<Option<MarginBox>>,
+    boxes: [Nested],
+    src: str,
+    mut count: LineCount,
 ) fails { BadStyle } {
     for nested in boxes {
         let line = count.line_at(src, nested.at)

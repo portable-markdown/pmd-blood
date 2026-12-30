@@ -552,7 +552,12 @@ priv fn angle_between(u: ShapePoint, v: ShapePoint) -> f64 {
 /// An arc of an ellipse from where the outline is to `to`, as SVG describes
 /// arcs: by its radii, its turn, and which of four arcs it is.
 priv fn ShapeOutline.arc_to(
-    mut o: ShapeOutline, radii: ShapePoint, turn: f64, large: bool, sweep: bool, to: ShapePoint,
+    mut o: ShapeOutline,
+    radii: ShapePoint,
+    turn: f64,
+    large: bool,
+    sweep: bool,
+    to: ShapePoint,
 ) {
     let from = o.at
     let (rx, ry) = (radii.x.abs(), radii.y.abs())
@@ -614,7 +619,13 @@ priv fn ShapeOutline.ellipse(mut o: ShapeOutline, cx: f64, cy: f64, rx: f64, ry:
 }
 
 priv fn ShapeOutline.rect(
-    mut o: ShapeOutline, x: f64, y: f64, width: f64, height: f64, rx: f64, ry: f64,
+    mut o: ShapeOutline,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    rx: f64,
+    ry: f64,
 ) {
     if rx <= 0.0 || ry <= 0.0 {
         o.put([x, y, width, height], "re")
@@ -636,7 +647,13 @@ priv fn ShapeOutline.rect(
 
 /// A curve by the numbers of its handles and its end.
 priv fn ShapeOutline.curve(
-    mut o: ShapeOutline, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64,
+    mut o: ShapeOutline,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    x: f64,
+    y: f64,
 ) {
     o.curve_to(ShapePoint { x: ax, y: ay }, ShapePoint { x: bx, y: by }, ShapePoint { x, y })
 }
@@ -745,7 +762,9 @@ priv struct ShapeWriter {
 
 /// Reads an attribute that is a length. One that is not there is nought.
 priv fn ShapeElement.length(
-    element: ShapeElement, key: str, whole: Option<f64>,
+    element: ShapeElement,
+    key: str,
+    whole: Option<f64>,
 ) -> f64 fails { Refusal } {
     let .Some(value) = element.attr(key) else { return 0.0 }
     shape_length(value, whole)?
@@ -776,7 +795,8 @@ priv fn ShapeWriter.number(mut w: ShapeWriter, value: f64, op: str) {
 
 /// The outline of an element that is a shape.
 priv fn ShapeWriter.outline(
-    w: ShapeWriter, element: ShapeElement,
+    w: ShapeWriter,
+    element: ShapeElement,
 ) -> ShapeOutline fails { Refusal } {
     let (width, height): (Option<f64>, Option<f64>) = (.Some(w.width), .Some(w.height))
     let outline = ShapeOutline {}
@@ -848,7 +868,10 @@ priv fn ShapeLook.declare(mut look: ShapeLook, style: str) fails { Refusal } {
 }
 
 priv fn ShapeWriter.element(
-    mut w: ShapeWriter, element: ShapeElement, inherited: ShapePaint, root: bool,
+    mut w: ShapeWriter,
+    element: ShapeElement,
+    inherited: ShapePaint,
+    root: bool,
 ) fails { Refusal } {
     if element.name is "title" | "desc" | "metadata" | "defs" { return }
     let look = ShapeLook { paint: inherited.clone() }

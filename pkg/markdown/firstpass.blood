@@ -244,7 +244,12 @@ priv const MAX_AUTOCOMPLETED_CELLS: u64 = 1 << 18
 /// Reads a row from after the markers of its containers. Returns the offset
 /// after it.
 priv fn parse_table_row_inner(
-    mut p: FirstPass, text: str, start: u64, body: Body, columns: u64, mut missing_cells: u64
+    mut p: FirstPass,
+    text: str,
+    start: u64,
+    body: Body,
+    columns: u64,
+    mut missing_cells: u64,
 ) -> Option<u64> {
     let bytes: [u8] = text
     let ix = start
@@ -288,7 +293,11 @@ priv fn parse_table_row_inner(
 
 /// Reads the next row of a table, if its line is not something else.
 priv fn parse_table_row(
-    mut p: FirstPass, text: str, start: u64, columns: u64, mut missing_cells: u64
+    mut p: FirstPass,
+    text: str,
+    start: u64,
+    columns: u64,
+    mut missing_cells: u64,
 ) -> Option<u64> {
     let bytes: [u8] = text
     let line = LineStart { bytes: bytes[start..] }
@@ -501,7 +510,13 @@ priv fn parse_line(mut p: FirstPass, text: str, start: u64, mode: TableParseMode
 
 /// What the end of a line at `ix` means.
 priv fn scan_line_break(
-    mut p: FirstPass, text: str, start: u64, ix: u64, mode: TableParseMode, pipes: u64, last_pipe_ix: u64
+    mut p: FirstPass,
+    text: str,
+    start: u64,
+    ix: u64,
+    mode: TableParseMode,
+    pipes: u64,
+    last_pipe_ix: u64,
 ) -> Item {
     let bytes: [u8] = text
     let end = ix + (scan_eol(bytes[ix..]) ?? 0)
@@ -528,7 +543,11 @@ priv fn scan_line_break(
 /// in it. `space` is the indentation of its first line. Returns the offset
 /// after it.
 priv fn parse_html_block_type_1_to_5(
-    mut p: FirstPass, text: str, start_ix: u64, end_tag: str, space: u64
+    mut p: FirstPass,
+    text: str,
+    start_ix: u64,
+    end_tag: str,
+    space: u64,
 ) -> u64 {
     let bytes: [u8] = text
     let _ = append_node(mut p.tree, start_ix, 0, .HtmlBlock)

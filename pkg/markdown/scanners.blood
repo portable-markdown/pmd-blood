@@ -570,7 +570,10 @@ priv fn scan_attribute(text: str, start: u64, newline: u64 -> Option<u64>, mut j
 /// Reads white space with newlines from `start`, and returns the offset after
 /// it. `newline` is the one of `scan_html_block_inner`.
 priv fn scan_whitespace_with_newlines(
-    text: str, start: u64, newline: u64 -> Option<u64>, mut joined: Joined
+    text: str,
+    start: u64,
+    newline: u64 -> Option<u64>,
+    mut joined: Joined,
 ) -> Option<u64> {
     let bytes: [u8] = text
     let i = start

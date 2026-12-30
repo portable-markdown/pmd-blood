@@ -189,7 +189,11 @@ priv fn is_nested(inline: pmd.Inline) -> bool {
 /// last of them touch: an asterisk, a tilde, or neither. `tildes` says which
 /// is looked for: struck text, or emphasis.
 priv fn is_stuck(
-    inlines: [pmd.Inline], before: Option<u32>, after: Option<u32>, inside: Option<u32>, tildes: bool,
+    inlines: [pmd.Inline],
+    before: Option<u32>,
+    after: Option<u32>,
+    inside: Option<u32>,
+    tildes: bool,
 ) -> bool {
     for at in 0..inlines.len() {
         let inline = inlines[at]
@@ -507,7 +511,11 @@ priv fn closing_marks(line: str, mark: u8) -> u64 {
 priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
 
 priv fn write_list(
-    start: Option<u64>, items: [Vec<pmd.Block>], ticked: [Option<bool>], with: ListMark, mut lines: Vec<str>,
+    start: Option<u64>,
+    items: [Vec<pmd.Block>],
+    ticked: [Option<bool>],
+    with: ListMark,
+    mut lines: Vec<str>,
 ) {
     let mark = std.text.from_scalar(with.mark.to_u32())
     let tight = items.all({ item => is_short_item(item) })
