@@ -93,9 +93,12 @@ Files that the program holds, such as the fonts and the built-in style sheet, ar
 `tools/compare.blood` runs this program and the Rust one with the same arguments, on files that you name, and compares what they print, the status they end with, and every file they write:
 
 ```
+export CARGO_PROFILE_RELEASE_LTO=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 cargo install --locked portable-markdown@0.1.0
 blood run tools/compare.blood -- build/pmd ~/.cargo/bin/pmd spec/samples/*.pmd spec/samples/invalid/*.pmd README.md
 ```
+
+The two settings are those that the Rust project builds with. Without them, `harfrust` 0.16.2 gives other widths to words that start with a mark, in some fonts with Apple's tables `morx` or `mort`.
 
 These differences are known:
 
