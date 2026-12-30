@@ -1,0 +1,355 @@
+/// The formulas of a table: section 3.5 of `SPEC.md`.
+///
+/// A formula is read once into steps for a stack, and the steps are run for
+/// each cell the formula is about. Reading is one pass with no backtracking,
+/// and running is one pass over the steps.
+namespace pmd
+
+/// A formula is at most this many bytes long.
+priv const MAX_FORMULA_LENGTH: u64 = 255
+/// Brackets and minus signs nest at most this deep.
+priv const MAX_FORMULA_DEPTH: u64 = 32
+
+@derive(Copy, Eq, Show)
+priv enum Aggregate { Sum, Count, Min, Max }
+
+@derive(Copy, Eq, Show)
+priv enum FormulaStep {
+    Number(Number)
+    /// The cell of this column, in the row the formula is run for.
+    Column(u64)
+    /// The cell of this row, in the column the formula is run for.
+    Row(u64)
+    Cell { column: u64, row: u64 }
+    Above(Aggregate)
+    Negate
+    Abs
+    Round(u64)
+    Add
+    Subtract
+    Multiply
+    Divide
+}
+
+/// What the names in a formula stand for.
+priv struct FormulaNames {
+    /// The table's named columns, and whether each holds numbers.
+    columns: std.BTreeMap<str, NamedColumn>
+    /// The table's named rows.
+    rows: std.BTreeMap<str, u64>
+}
+
+@derive(Copy)
+priv struct NamedColumn { index: u64, numbers: bool }
+
+@derive(Eq, Show)
+priv struct Formula { steps: Vec<FormulaStep> }
+
+/// What is wrong with a formula that cannot be read.
+@derive(Eq, Show)
+priv struct BadFormula { message: str }
+
+/// What a formula reads from a cell.
+@derive(Copy, Eq, Show)
+priv enum FormulaInput {
+    Empty
+    Number(Number)
+    /// The cell does not hold what its column should, which is reported elsewhere.
+    Unreadable
+}
+
+/// Where a formula is run: a cell of a table, and the cells it can read.
+@derive(Copy)
+priv struct FormulaPlace {
+    /// What a formula reads from each cell, row after row.
+    inputs: [FormulaInput]
+    /// How many columns the table has.
+    width: u64
+    row: u64
+    column: u64
+    /// The rows that `above` stands for: from this one to before `above_end`.
+    above_start: u64
+    above_end: u64
+}
+
+/// Why a formula has no result to compare, other than [[TooLarge]].
+@derive(Copy, Eq, Show)
+priv struct UnreadableCell {}
+
+priv struct FormulaReader {
+    text: str
+    at: u64
+    depth: u64
+    names: view FormulaNames
+    /// The formula is a row's: a name alone is a row, and `above` has a meaning.
+    of_row: bool
+    steps: Vec<FormulaStep>
+}
+
+/// The next byte that is not a space, or zero at the end.
+priv fn FormulaReader.peek(mut r: FormulaReader) -> u8 {
+    let bytes: [u8] = r.text
+    while r.at < bytes.len() && bytes[r.at] == ' ' { r.at += 1 }
+    if r.at < bytes.len() { bytes[r.at] } else { 0 }
+}
+
+priv fn FormulaReader.unexpected(mut r: FormulaReader) -> BadFormula {
+    let _ = r.peek()
+    if r.at == r.text.len() { return BadFormula { message: "the formula ends too soon" } }
+    let len = std.text.decode_char(r.text, r.at).len
+    BadFormula { message: "unexpected `${r.text[r.at..r.at + len]}` in the formula" }
+}
+
+priv fn FormulaReader.expect(mut r: FormulaReader, byte: u8) fails { BadFormula } {
+    if r.peek() != byte { fail r.unexpected() }
+    r.at += 1
+}
+
+/// Reads the bytes from here that `keep` accepts.
+priv fn FormulaReader.take(mut r: FormulaReader, keep: u8 -> bool) -> str {
+    let start = r.at
+    let bytes: [u8] = r.text
+    while r.at < bytes.len() && keep(bytes[r.at]) { r.at += 1 }
+    r.text[start..r.at].clone()
+}
+
+priv fn FormulaReader.name(mut r: FormulaReader) -> str fails { BadFormula } {
+    if !std.text.is_ascii_lower(r.peek()) { fail r.unexpected() }
+    r.take { b => is_name_byte(b) }
+}
+
+/// Whether the name of a column or of a row may hold `b`.
+priv fn is_name_byte(b: u8) -> bool {
+    std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_'
+}
+
+/// Terms joined by `+` and `-`.
+priv fn FormulaReader.sum(mut r: FormulaReader) fails { BadFormula } {
+    r.product()?
+    loop {
+        let step: FormulaStep = match r.peek() {
+            '+' => .Add
+            '-' => .Subtract
+            _ => return
+        }
+        r.at += 1
+        r.product()?
+        r.steps.push(step)
+    }
+}
+
+/// Factors joined by `*` and `/`.
+priv fn FormulaReader.product(mut r: FormulaReader) fails { BadFormula } {
+    r.factor()?
+    loop {
+        let step: FormulaStep = match r.peek() {
+            '*' => .Multiply
+            '/' => .Divide
+            _ => return
+        }
+        r.at += 1
+        r.factor()?
+        r.steps.push(step)
+    }
+}
+
+/// Goes one level deeper into brackets or minus signs.
+priv fn FormulaReader.deeper(mut r: FormulaReader) fails { BadFormula } {
+    r.at += 1
+    r.depth += 1
+    if r.depth > MAX_FORMULA_DEPTH {
+        fail BadFormula { message: "the formula nests more than $MAX_FORMULA_DEPTH levels deep" }
+    }
+}
+
+priv fn FormulaReader.factor(mut r: FormulaReader) fails { BadFormula } {
+    let next = r.peek()
+    if next == '-' {
+        r.deeper()?
+        r.factor()?
+        r.depth -= 1
+        r.steps.push(.Negate)
+    } else if next == '(' {
+        r.deeper()?
+        r.sum()?
+        r.depth -= 1
+        r.expect(')')?
+    } else if std.text.is_ascii_digit(next) {
+        let digits = r.take { b => std.text.is_ascii_digit(b) || b == '.' }
+        let .Some(number) = number_literal(digits) else {
+            fail BadFormula {
+                message: "`$digits` is not a number of at most 18 digits such as `0.22`"
+            }
+        }
+        r.steps.push(.Number(number))
+    } else if std.text.is_ascii_lower(next) {
+        let name = r.name()?
+        if r.peek() == '(' {
+            r.deeper()?
+            r.function(name)?
+            r.depth -= 1
+            r.expect(')')?
+        } else {
+            r.reference(name)?
+        }
+    } else {
+        fail r.unexpected()
+    }
+}
+
+/// Reads what is between the brackets of the function `name`.
+priv fn FormulaReader.function(mut r: FormulaReader, name: str) fails { BadFormula } {
+    let aggregate: Aggregate = match name {
+        "sum" => .Sum
+        "count" => .Count
+        "min" => .Min
+        "max" => .Max
+        "abs" => {
+            r.sum()?
+            r.steps.push(.Abs)
+            return
+        }
+        "round" => {
+            r.sum()?
+            r.expect(',')?
+            let _ = r.peek()
+            let digits = r.take { b => std.text.is_ascii_digit(b) }
+            // One digit is never more than `MAX_DECIMALS`.
+            if digits.len() != 1 {
+                fail BadFormula {
+                    message: "`round` takes a number of decimals from 0 to $MAX_DECIMALS"
+                }
+            }
+            r.steps.push(.Round(std.num.parse_u64(digits) ?? 0))
+            return
+        }
+        _ => fail BadFormula { message: "`$name` is not a function" }
+    }
+    if r.name()? != "above" {
+        fail BadFormula { message: "`$name` is written `$name(above)`" }
+    }
+    if !r.of_row {
+        fail BadFormula { message: "`$name(above)` is for the formula of a row" }
+    }
+    r.steps.push(.Above(aggregate))
+}
+
+/// A cell: `name`, or `column@row`.
+priv fn FormulaReader.reference(mut r: FormulaReader, name: str) fails { BadFormula } {
+    let step: FormulaStep = if r.peek() == '@' {
+        let column = r.named_column(name)?
+        r.at += 1
+        let row = r.name()?
+        .Cell { column, row: r.named_row(row)? }
+    } else if r.of_row {
+        .Row(r.named_row(name)?)
+    } else {
+        .Column(r.named_column(name)?)
+    }
+    r.steps.push(step)
+}
+
+priv fn FormulaReader.named_column(r: FormulaReader, name: str) -> u64 fails { BadFormula } {
+    let .Some(column) = r.names.columns.get_cloned(name) else {
+        fail BadFormula { message: "no column is named `$name`" }
+    }
+    if !column.numbers { fail BadFormula { message: "column `$name` does not hold numbers" } }
+    column.index
+}
+
+priv fn FormulaReader.named_row(r: FormulaReader, name: str) -> u64 fails { BadFormula } {
+    let .Some(row) = r.names.rows.get_cloned(name) else {
+        fail BadFormula { message: "no row is named `$name`" }
+    }
+    row
+}
+
+/// Reads a formula: of a row if `of_row`, or of a column. The error says what
+/// is wrong with it.
+priv fn read_formula(text: str, names: FormulaNames, of_row: bool) -> Formula fails { BadFormula } {
+    if text.len() > MAX_FORMULA_LENGTH {
+        fail BadFormula { message: "a formula is at most $MAX_FORMULA_LENGTH bytes long" }
+    }
+    let r = FormulaReader { text: text[..].clone(), at: 0, depth: 0, names, of_row, steps: [] }
+    r.sum()?
+    if r.peek() != 0 || r.at < text.len() { fail r.unexpected() }
+    Formula { steps: move r.steps }
+}
+
+/// Runs the formula. `None` is a formula with no value: it read an empty
+/// cell, or divided by zero. `stack` is scratch space.
+priv fn formula_value(
+    formula: Formula,
+    place: FormulaPlace,
+    mut stack: Vec<Option<Number>>,
+) -> Option<Number> fails { TooLarge, UnreadableCell } {
+    stack.clear()
+    for step in formula.steps {
+        let value: Option<Number> = match step {
+            .Number(number) => .Some(number)
+            .Column(column) => place.held(column, place.row)?
+            .Row(row) => place.held(place.column, row)?
+            .Cell { column, row } => place.held(column, row)?
+            .Above(aggregate) => place.above(aggregate)?
+            .Negate => pop_value(mut stack).map { move number => number_negated(number) }
+            .Abs => pop_value(mut stack).map { move number => number_abs(number) }
+            .Round(decimals) => match pop_value(mut stack) {
+                .Some(number) => .Some(number_round(number, decimals)?)
+                .None => .None
+            }
+            .Add | .Subtract | .Multiply | .Divide => {
+                let right = pop_value(mut stack)
+                let left = pop_value(mut stack)
+                match (left, right) {
+                    (.Some(left), .Some(right)) => match step {
+                        .Add => .Some(number_add(left, right)?)
+                        .Subtract => .Some(number_sub(left, right)?)
+                        .Multiply => .Some(number_mul(left, right)?)
+                        _ if number_is_zero(right) => .None
+                        _ => .Some(number_div(left, right)?)
+                    }
+                    _ => .None
+                }
+            }
+        }
+        stack.push(value)
+    }
+    pop_value(mut stack)
+}
+
+/// The value that the steps before left last.
+priv fn pop_value(mut stack: Vec<Option<Number>>) -> Option<Number> { (try stack.pop()).ok()? }
+
+/// The number in a cell, or nothing if it is empty.
+priv fn FormulaPlace.held(place: FormulaPlace, column: u64, row: u64) -> Option<Number> fails { UnreadableCell } {
+    match place.inputs[row * place.width + column] {
+        .Empty => .None
+        .Number(number) => .Some(number)
+        .Unreadable => fail UnreadableCell {}
+    }
+}
+
+/// An aggregate of the numbers above. Empty cells are left out.
+priv fn FormulaPlace.above(
+    place: FormulaPlace,
+    aggregate: Aggregate,
+) -> Option<Number> fails { TooLarge, UnreadableCell } {
+    let count: i64 = 0
+    let found: Option<Number> = .None
+    for row in place.above_start..place.above_end {
+        let .Some(number) = place.held(place.column, row)? else { continue }
+        count += 1
+        let .Some(kept) = found else { found = .Some(number); continue }
+        match aggregate {
+            .Sum => { found = .Some(number_add(kept, number)?) }
+            .Count => {}
+            .Min => if number_less_than(number, kept) { found = .Some(number) }
+            .Max => if number_less_than(kept, number) { found = .Some(number) }
+        }
+    }
+    match aggregate {
+        .Sum => .Some(found ?? NUMBER_ZERO)
+        .Count => .Some(number_whole(count))
+        .Min | .Max => found
+    }
+}

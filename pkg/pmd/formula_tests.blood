@@ -1,0 +1,570 @@
+namespace pmd
+
+/// Two rows of the cells of columns `a`, `b` and `c`: nothing, a number, or
+/// `?` for a cell that cannot be read.
+priv const SHEET: [[str; 3]; 2] = [["12", "4.50", "0"], ["7", "", "?"]]
+
+priv const LARGE_SHEET: [[str; 3]; 2] = [["999999999999999999", "2", ""], ["", "", ""]]
+
+/// Reads a formula of a table with the columns `a`, `b` and `c` of numbers and
+/// `label` of text, and with the rows `first` and `last`.
+priv fn formula_of(text: str, of_row: bool) -> Formula fails { BadFormula } {
+    let names = FormulaNames { columns: std.BTreeMap.new(), rows: std.BTreeMap.new() }
+    names.columns.insert("a", NamedColumn { index: 0, numbers: true })
+    names.columns.insert("b", NamedColumn { index: 1, numbers: true })
+    names.columns.insert("c", NamedColumn { index: 2, numbers: true })
+    names.columns.insert("label", NamedColumn { index: 3, numbers: false })
+    names.rows.insert("first", 0)
+    names.rows.insert("last", 1)
+    read_formula(text, names, of_row)?
+}
+
+priv fn sheet_input(text: str) -> FormulaInput {
+    match text {
+        "" => .Empty
+        "?" => .Unreadable
+        _ => .Number(number_said(text))
+    }
+}
+
+/// What the formula gives in the first column of the first row, to so many
+/// decimals. The numbers `above` are in rows of their own.
+priv fn formula_outcome(formula: Formula, sheet: [[str; 3]; 2], above: [str], decimals: u64) -> str {
+    let inputs: Vec<FormulaInput> = []
+    for row in sheet {
+        for text in row { inputs.push(sheet_input(text)) }
+    }
+    for text in above {
+        inputs.push(sheet_input(text))
+        inputs.push(.Unreadable)
+        inputs.push(.Unreadable)
+    }
+    let place = FormulaPlace {
+        inputs
+        width: 3
+        row: 0
+        column: 0
+        above_start: 2
+        above_end: 2 + above.len()
+    }
+    let stack: Vec<Option<Number>> = []
+    try {
+        match formula_value(formula, place, mut stack)? {
+            .Some(number) => number_text(number, decimals)?
+            .None => "nothing"
+        }
+    } catch {
+        TooLarge {} => "too large"
+        UnreadableCell {} => "unreadable"
+    }
+}
+
+/// The value of a column's formula in the first row, to four decimals.
+priv fn column_value(text: str, sheet: [[str; 3]; 2]) -> str fails { BadFormula } {
+    formula_outcome(formula_of(text, false)?, sheet, [], 4)
+}
+
+/// The value of a row's formula with these numbers above it, to two decimals.
+priv fn row_value(text: str, above: [str]) -> str fails { BadFormula } {
+    formula_outcome(formula_of(text, true)?, SHEET, above, 2)
+}
+
+test "arithmetic follows the usual order" {
+    let values: [(str, str); 16] = [
+        ("a * b", "54.0000")
+        ("a + b * 2", "21.0000")
+        ("(a + b) * 2", "33.0000")
+        ("a - b - 1", "6.5000")
+        ("a / 8 / 3", "0.5000")
+        ("a/b*b", "12.0000")
+        ("-a + 2", "-10.0000")
+        ("a - -b", "16.5000")
+        ("--a", "12.0000")
+        ("2 * -(a + 1)", "-26.0000")
+        ("  1/3 ", "0.3333")
+        ("1 / 3 * 3", "1.0000")
+        ("abs(b - a)", "7.5000")
+        ("round(b * 0.33, 2)", "1.4900")
+        ("round(a / 8, 0) + round(-a / 8, 0)", "0.0000")
+        ("a@last + a@first", "19.0000")
+    ]
+    for (text, value) in values {
+        assert column_value(text, SHEET)? == value
+    }
+}
+
+test "a formula that reads an empty cell or divides by zero has no value" {
+    assert column_value("a / c", SHEET)? == "nothing"
+    assert column_value("a + b@last", SHEET)? == "nothing"
+    assert column_value("abs(-round(b@last, 2)) * 0", SHEET)? == "nothing"
+    assert column_value("a + c@last", SHEET)? == "unreadable"
+    assert column_value("a * b", LARGE_SHEET)? == "too large"
+    assert column_value("a * b / b", LARGE_SHEET)? == "too large"
+}
+
+test "a row reads other rows and the numbers above it" {
+    assert row_value("first - last", [])? == "5.00"
+    assert row_value("b@first * first", [])? == "54.00"
+    let above: [str; 4] = ["1.50", "", "-4", "2.25"]
+    assert row_value("sum(above)", above)? == "-0.25"
+    assert row_value("count(above)", above)? == "3.00"
+    assert row_value("min(above)", above)? == "-4.00"
+    assert row_value("max(above)", above)? == "2.25"
+    assert row_value("sum(above) / count(above)", above)? == "-0.08"
+    // With nothing above, a sum is zero and a least number is missing.
+    assert row_value("sum(above) + count(above)", [""])? == "0.00"
+    assert row_value("min(above)", [])? == "nothing"
+    assert row_value("sum(above) / count(above)", [])? == "nothing"
+    assert row_value("sum(above)", ["1", "?"])? == "unreadable"
+}
+
+test "what is not a formula is refused" {
+    let refused: [(str, bool); 33] = [
+        ("", false)
+        ("   ", false)
+        ("a +", false)
+        ("a b", false)
+        ("a ** b", false)
+        ("(a + b", false)
+        ("a + b)", false)
+        ("a ^ 2", false)
+        ("A", false)
+        ("a + é", false)
+        ("1.", false)
+        ("1.2.3", false)
+        (".5", false)
+        ("1234567890123456789", false)
+        ("x", false)
+        ("label", false)
+        ("label@first", false)
+        ("a@nowhere", false)
+        ("a@", false)
+        ("first", false)
+        ("a", true)
+        ("sum(above)", false)
+        ("sum(a)", true)
+        ("sum()", true)
+        ("sum above", true)
+        ("round(a)", false)
+        ("round(a, 10)", false)
+        ("round(a, 02)", false)
+        ("round(a, b)", false)
+        ("abs()", false)
+        ("abs(a, b)", false)
+        ("sqrt(a)", false)
+        ("if(a, b, c)", false)
+    ]
+    for (text, of_row) in refused {
+        assert (try formula_of(text, of_row)).is_err()
+    }
+    let .Err(error) = try formula_of("a + $$", false) else { assert false; return }
+    assert error.message == "unexpected `$$` in the formula"
+    let .Err(error) = try formula_of("a +", false) else { assert false; return }
+    assert error.message == "the formula ends too soon"
+}
+
+test "length and depth are limited" {
+    let deep = "${"(".repeat(32)}a${")".repeat(32)}"
+    assert (try formula_of(deep, false)).is_ok()
+    let deeper = "${"(".repeat(33)}a${")".repeat(33)}"
+    assert (try formula_of(deeper, false)).is_err()
+    assert (try formula_of("${"-".repeat(40)}a", false)).is_err()
+    let long = "a${" + a".repeat(63)}"
+    assert long.len() == 253
+    assert (try formula_of(long, false)).is_ok()
+    assert (try formula_of("$long + a", false)).is_err()
+}
+
+// What follows checks formulas that are made up, thousands at a time, and not
+// chosen by hand. The numbers of `Fraction` are worked out apart from
+// `Number`, by section 3.5 of `SPEC.md` alone.
+
+/// Numbers to pick from, one after another, the same on every run.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+priv fn Dice.roll(mut dice: Dice, sides: u64) -> u64 {
+    dice.state ^= dice.state << 13
+    dice.state ^= dice.state >> 7
+    dice.state ^= dice.state << 17
+    dice.state % sides
+}
+
+priv fn Dice.pick(mut dice: Dice, from: [str]) -> str { from[dice.roll(from.len())].clone() }
+
+/// A formula as a tree.
+priv enum Expr {
+    Literal(str)
+    /// A cell: the name that the formula writes, and its row and column.
+    Cell { name: str, row: u64, column: u64 }
+    Above(Aggregate)
+    Negate(Box<Expr>)
+    Abs(Box<Expr>)
+    Round { inner: Box<Expr>, decimals: u64 }
+    /// `+`, `-`, `*` or `/`.
+    Binary { sign: str, left: Box<Expr>, right: Box<Expr> }
+}
+
+priv const LITERALS: [str; 16] = [
+    "0"
+    "1"
+    "2"
+    "3"
+    "7"
+    "10"
+    "0.5"
+    "0.125"
+    "0.005"
+    "2.675"
+    "0.22"
+    "100"
+    "1000000000"
+    "0.000000001"
+    "123456789.123456789"
+    "999999999999999999"
+]
+
+/// What a cell of the made-up sheet holds: nothing, a number, or `?` for a
+/// cell that cannot be read.
+priv const HELD: [str; 19] = [
+    ""
+    "?"
+    "0"
+    "1"
+    "2"
+    "-3"
+    "7"
+    "12"
+    "0.5"
+    "-0.25"
+    "4.50"
+    "0.125"
+    "1.005"
+    "33.333"
+    "0.000000001"
+    "-123456789.123456789"
+    "1000000000"
+    "999999999999999999"
+    "-999999999999999999"
+]
+
+priv const SIGNS: [str; 4] = ["+", "-", "*", "/"]
+priv const COLUMN_NAMES: [str; 3] = ["a", "b", "c"]
+priv const ROW_NAMES: [str; 2] = ["first", "last"]
+
+priv fn Dice.expr(mut dice: Dice, depth: u64, of_row: bool) -> Expr {
+    if depth == 0 || dice.roll(4) == 0 {
+        let kind = dice.roll(6)
+        if kind < 2 { return .Literal(dice.pick(LITERALS)) }
+        if kind == 2 && of_row {
+            let aggregates: [Aggregate; 4] = [.Sum, .Count, .Min, .Max]
+            return .Above(aggregates[dice.roll(4)])
+        }
+        // A name alone is a column in a column's formula, and a row in a row's.
+        if (kind == 3 || kind == 4) && !of_row {
+            let column = dice.roll(3)
+            return .Cell { name: COLUMN_NAMES[column].clone(), row: 0, column }
+        }
+        if kind == 3 || kind == 4 {
+            let row = dice.roll(2)
+            return .Cell { name: ROW_NAMES[row].clone(), row, column: 0 }
+        }
+        let row = dice.roll(2)
+        let column = dice.roll(3)
+        return .Cell { name: "${COLUMN_NAMES[column]}@${ROW_NAMES[row]}", row, column }
+    }
+    match dice.roll(10) {
+        0 => .Negate(Box.new(dice.expr(depth - 1, of_row)))
+        1 => .Abs(Box.new(dice.expr(depth - 1, of_row)))
+        2 => {
+            let inner = Box.new(dice.expr(depth - 1, of_row))
+            .Round { inner, decimals: dice.roll(10) }
+        }
+        _ => {
+            let sign = dice.pick(SIGNS)
+            let left = Box.new(dice.expr(depth - 1, of_row))
+            let right = Box.new(dice.expr(depth - 1, of_row))
+            .Binary { sign, left, right }
+        }
+    }
+}
+
+/// Spaces, or none, where the grammar lets them stand.
+priv fn Dice.gap(mut dice: Dice) -> str { ["", "", " ", "  "][dice.roll(4)].clone() }
+
+/// The formula as text that is read as this tree and no other. `tight` is how
+/// tightly what is around it binds: 1 for a sum, 2 for a product, 3 for a
+/// minus sign.
+priv fn Dice.written(mut dice: Dice, expr: Expr, tight: u64) -> str {
+    let own: u64 = match expr {
+        .Binary { sign, .. } => if sign == "+" || sign == "-" { 1 } else { 2 }
+        .Negate(_) => 3
+        _ => 4
+    }
+    let text = match expr {
+        .Literal(text) => text.clone()
+        .Cell { name, .. } => name.clone()
+        .Above(aggregate) => {
+            let name = match aggregate {
+                .Sum => "sum"
+                .Count => "count"
+                .Min => "min"
+                .Max => "max"
+            }
+            "$name(${dice.gap()}above${dice.gap()})"
+        }
+        .Negate(inner) => "-${dice.gap()}${dice.written(inner.view(), 3)}"
+        .Abs(inner) => "abs(${dice.gap()}${dice.written(inner.view(), 0)}${dice.gap()})"
+        .Round { inner, decimals } => {
+            let start = "round(${dice.gap()}${dice.written(inner.view(), 0)}${dice.gap()}"
+            "$start,${dice.gap()}$decimals${dice.gap()})"
+        }
+        // The right side of two that bind alike is in brackets, so that
+        // `a - (b - c)` is not read as `a - b - c`.
+        .Binary { sign, left, right } => {
+            let start = "${dice.written(left.view(), own)}${dice.gap()}$sign"
+            "$start${dice.gap()}${dice.written(right.view(), own + 1)}"
+        }
+    }
+    if own < tight || dice.roll(8) == 0 { "(${dice.gap()}$text${dice.gap()})" } else { text }
+}
+
+/// A fraction in lowest terms, with its sign on top.
+@derive(Eq, Show)
+priv struct Fraction {
+    top: std.bigint.BigInt
+    bottom: std.bigint.BigInt
+}
+
+priv fn ten_power(exponent: u64) -> std.bigint.BigInt {
+    std.bigint.BigInt.from_u64(10).pow(exponent.to_u32())
+}
+
+/// `top / bottom`, if both of its parts are below ten to the eighteenth in
+/// lowest terms. `bottom` is not zero.
+priv fn fraction(top: std.bigint.BigInt, bottom: std.bigint.BigInt) -> Fraction fails { TooLarge } {
+    let shared = top.abs()
+    let rest = bottom.abs()
+    while !rest.is_zero() {
+        let next = shared.rem(rest) ?? std.bigint.BigInt.zero()
+        shared = rest
+        rest = next
+    }
+    let above = top.abs().div(shared) ?? std.bigint.BigInt.zero()
+    let below = bottom.abs().div(shared) ?? std.bigint.BigInt.zero()
+    if above >= ten_power(18) || below >= ten_power(18) { fail TooLarge {} }
+    Fraction { top: if top.is_neg() == bottom.is_neg() { above } else { above.neg() }, bottom: below }
+}
+
+/// The fraction that digits with a point, and a minus sign or none, say.
+priv fn fraction_said(text: str) -> Fraction fails { TooLarge } {
+    let top = std.bigint.BigInt.parse(text.replace(".", "")) ?? std.bigint.BigInt.zero()
+    let after = if text.contains(".") { text.len() - 1 - (text.find(".") ?? 0) } else { 0 }
+    fraction(top, ten_power(after))?
+}
+
+/// The fraction times ten to the `decimals`, as the nearest whole number: half
+/// goes away from zero.
+priv fn nearest(value: Fraction, decimals: u64) -> std.bigint.BigInt {
+    let two = std.bigint.BigInt.from_u64(2)
+    let scaled = value.top.abs().mul(ten_power(decimals))
+    let whole = scaled.mul(two).add(value.bottom).div(value.bottom.mul(two)) ?? std.bigint.BigInt.zero()
+    if value.top.is_neg() { whole.neg() } else { whole }
+}
+
+/// The fraction as a cell writes it, with `decimals` digits after the point,
+/// if that is at most eighteen digits.
+priv fn fraction_text(value: Fraction, decimals: u64) -> str fails { TooLarge } {
+    let whole = nearest(value, decimals)
+    let digits = whole.abs().to_str()
+    while digits.len() <= decimals { digits = "0$digits" }
+    if digits.len() > 18 { fail TooLarge {} }
+    let sign = if whole.is_neg() { "-" } else { "" }
+    if decimals == 0 { return "$sign$digits" }
+    let point = digits.len() - decimals
+    "$sign${digits[..point]}.${digits[point..]}"
+}
+
+/// What a cell gives: nothing if it is empty.
+priv fn cell_fraction(text: str) -> Option<Fraction> fails { TooLarge, UnreadableCell } {
+    match text {
+        "" => .None
+        "?" => fail UnreadableCell {}
+        _ => .Some(fraction_said(text)?)
+    }
+}
+
+/// `a + b`.
+priv fn fraction_sum(a: Fraction, b: Fraction) -> Fraction fails { TooLarge } {
+    fraction(a.top.mul(b.bottom).add(b.top.mul(a.bottom)), a.bottom.mul(b.bottom))?
+}
+
+/// The value of the tree by section 3.5, worked out with [[Fraction]].
+priv fn worked_out(
+    expr: Expr,
+    sheet: [[str; 3]; 2],
+    above: [str],
+) -> Option<Fraction> fails { TooLarge, UnreadableCell } {
+    match expr {
+        .Literal(text) => .Some(fraction_said(text)?)
+        .Cell { row, column, .. } => cell_fraction(sheet[row][column])?
+        .Above(aggregate) => {
+            let numbers: Vec<Fraction> = []
+            let sum = fraction_said("0")?
+            for text in above {
+                let .Some(number) = cell_fraction(text)? else { continue }
+                if aggregate == .Sum { sum = fraction_sum(sum, number)? }
+                numbers.push(number)
+            }
+            // The place of the least number, or of the greatest.
+            let best: u64 = 0
+            for i in 1..numbers.len() {
+                let left = numbers[i].top.mul(numbers[best].bottom)
+                let right = numbers[best].top.mul(numbers[i].bottom)
+                if left != right && (left < right) == (aggregate == .Min) { best = i }
+            }
+            match aggregate {
+                .Sum => .Some(sum)
+                .Count => .Some(fraction_said("${numbers.len()}")?)
+                _ => (try numbers.swap_remove(best)).ok()
+            }
+        }
+        .Negate(inner) => match move worked_out(inner.view(), sheet, above)? {
+            .Some(number) => .Some(Fraction { top: number.top.neg(), bottom: number.bottom })
+            .None => .None
+        }
+        .Abs(inner) => match move worked_out(inner.view(), sheet, above)? {
+            .Some(number) => .Some(Fraction { top: number.top.abs(), bottom: number.bottom })
+            .None => .None
+        }
+        .Round { inner, decimals } => match worked_out(inner.view(), sheet, above)? {
+            .Some(number) => .Some(fraction(nearest(number, decimals), ten_power(decimals))?)
+            .None => .None
+        }
+        .Binary { sign, left, right } => {
+            let left = worked_out(left.view(), sheet, above)?
+            let right = worked_out(right.view(), sheet, above)?
+            let .Some(left) = left else { return .None }
+            let .Some(right) = right else { return .None }
+            match sign {
+                "+" => .Some(fraction_sum(left, right)?)
+                "-" => .Some(fraction_sum(left, Fraction { top: right.top.neg(), bottom: right.bottom })?)
+                "*" => .Some(fraction(left.top.mul(right.top), left.bottom.mul(right.bottom))?)
+                _ if right.top.is_zero() => .None
+                _ => .Some(fraction(left.top.mul(right.bottom), left.bottom.mul(right.top))?)
+            }
+        }
+    }
+}
+
+test "any formula gives what the specification says" {
+    let dice = Dice { state: 0x2545_f491_4f6c_dd1d }
+    let numbers: u64 = 0
+    let nothing: u64 = 0
+    let large: u64 = 0
+    let unread: u64 = 0
+    for _ in 0..20_000 {
+        let of_row = dice.roll(2) == 0
+        let expr = dice.expr(4, of_row)
+        let text = dice.written(expr, 0)
+        if text.len() > MAX_FORMULA_LENGTH { continue }
+        let sheet: [[str; 3]; 2] = [["", "", ""], ["", "", ""]]
+        for row in 0..2 {
+            for column in 0..3 {
+                // Most cells hold a number, so that most formulas have a value.
+                sheet[row][column] = match dice.roll(12) {
+                    0 => ""
+                    1 => "?"
+                    _ => HELD[2 + dice.roll(HELD.len() - 2)].clone()
+                }
+            }
+        }
+        let above: Vec<str> = []
+        for _ in 0..dice.roll(5) { above.push(dice.pick(HELD)) }
+        let decimals = dice.roll(10)
+
+        let given = formula_outcome(formula_of(text, of_row)?, sheet, above, decimals)
+        let expected = try {
+            match worked_out(expr, sheet, above)? {
+                .Some(number) => fraction_text(number, decimals)?
+                .None => "nothing"
+            }
+        } catch {
+            TooLarge {} => "too large"
+            UnreadableCell {} => "unreadable"
+        }
+        if given != expected {
+            // This says what the formula was.
+            assert "`$text` to $decimals decimals: $given" == expected
+        }
+        match given {
+            "nothing" => { nothing += 1 }
+            "too large" => { large += 1 }
+            "unreadable" => { unread += 1 }
+            _ => { numbers += 1 }
+        }
+    }
+    // Every kind of outcome is met often.
+    assert numbers > 4000
+    assert nothing > 1000
+    assert large > 500
+    assert unread > 500
+}
+
+test "any text is a formula or is refused" {
+    let pieces: [str; 40] = [
+        "a"
+        "b"
+        "c"
+        "label"
+        "first"
+        "last"
+        "nowhere"
+        "above"
+        "sum"
+        "count"
+        "min"
+        "max"
+        "abs"
+        "round"
+        "("
+        "("
+        ")"
+        ")"
+        ","
+        "@"
+        "+"
+        "-"
+        "*"
+        "/"
+        " "
+        "  "
+        "\t"
+        "0"
+        "1"
+        "12"
+        "4.50"
+        "."
+        "1."
+        "999999999999999999"
+        "9999999999999999999"
+        "é"
+        "$$"
+        "A"
+        "_"
+        "x"
+    ]
+    let dice = Dice { state: 0x9e37_79b9_7f4a_7c15 }
+    let read: u64 = 0
+    for _ in 0..40_000 {
+        let text = ""
+        for _ in 0..dice.roll(12) { text.push(dice.pick(pieces)) }
+        for of_row in [false, true] {
+            let .Ok(formula) = try formula_of(text, of_row) else { continue }
+            read += 1
+            // Whatever it gives, working it out comes to an end.
+            let _ = formula_outcome(formula, SHEET, ["1", "", "?"], 4)
+        }
+    }
+    assert read > 1000
+}
