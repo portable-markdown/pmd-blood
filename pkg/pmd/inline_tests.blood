@@ -1,0 +1,613 @@
+namespace pmd
+
+/// Reads a text of a body that holds no definition.
+priv fn read_inlines(src: str) -> Vec<Inline> { parse_inlines(src, no_definitions()) }
+
+priv fn link_to(target: str, move content: Vec<Inline>) -> Inline {
+    .Link { target: target.clone(), title: "", content }
+}
+
+test "emphasis and strong" {
+    assert read_inlines("a *b* **c**") == [.Text("a "), .Emph([.Text("b")]), .Text(" "), .Strong([.Text("c")])]
+    assert read_inlines("***a***") == [.Emph([.Strong([.Text("a")])])]
+    assert read_inlines("*a**") == [.Emph([.Text("a")]), .Text("*")]
+}
+
+test "underscores are emphasis but inside a word" {
+    assert read_inlines("_a_ __b__") == [.Emph([.Text("a")]), .Text(" "), .Strong([.Text("b")])]
+    assert read_inlines("___a___") == [.Emph([.Strong([.Text("a")])])]
+    assert read_inlines("snake_case_name") == [.Text("snake_case_name")]
+    assert read_inlines("a_b_ and _c_d") == [.Text("a_b_ and _c_d")]
+    assert read_inlines("é_è_é and 1_2_3") == [.Text("é_è_é and 1_2_3")]
+    // After punctuation an underscore opens, and before it one closes.
+    assert read_inlines("a-_(b)_") == [.Text("a-"), .Emph([.Text("(b)")])]
+    assert read_inlines("_(b)_-a") == [.Emph([.Text("(b)")]), .Text("-a")]
+    assert read_inlines("__a_") == [.Text("_"), .Emph([.Text("a")])]
+}
+
+test "a run pairs with a run of its own character" {
+    assert read_inlines("*a_") == [.Text("*a_")]
+    assert read_inlines("_a*") == [.Text("_a*")]
+    assert read_inlines("*a_ and _b*") == [.Emph([.Text("a_ and _b")])]
+    assert read_inlines("_a*b_") == [.Emph([.Text("a*b")])]
+    assert read_inlines("*a _b_*") == [.Emph([.Text("a "), .Emph([.Text("b")])])]
+    assert read_inlines("**a _b_ c**") == [.Strong([.Text("a "), .Emph([.Text("b")]), .Text(" c")])]
+}
+
+test "punctuation beside a run decides what it does" {
+    // Between a word and punctuation a run opens nothing, and between
+    // punctuation and a word it closes nothing.
+    assert read_inlines("a*\"b\"*") == [.Text("a*\"b\"*")]
+    assert read_inlines("*(a)*b") == [.Text("*(a)*b")]
+    assert read_inlines("a *\"b\"* c") == [.Text("a "), .Emph([.Text("\"b\"")]), .Text(" c")]
+    assert read_inlines("(*\"b\"*)") == [.Text("("), .Emph([.Text("\"b\"")]), .Text(")")]
+    // A symbol is punctuation: a currency sign, a quotation mark that is not
+    // of ASCII, a full stop of Chinese.
+    assert read_inlines("*£*bravo") == [.Text("*£*bravo")]
+    assert read_inlines("a*«b»*") == [.Text("a*«b»*")]
+    assert read_inlines("中*。*文") == [.Text("中*。*文")]
+    // A letter is not, of whatever script.
+    assert read_inlines("中*文*字") == [.Text("中"), .Emph([.Text("文")]), .Text("字")]
+    // A no-break space is whitespace.
+    assert read_inlines("*\u{a0}a\u{a0}*") == [.Text("*\u{a0}a\u{a0}*")]
+    // A code span and a link start and end with punctuation.
+    assert read_inlines("a*`b`*") == [.Text("a*"), .Code("b"), .Text("*")]
+}
+
+test "a character is written by name or by number" {
+    assert read_inlines("&copy; &#169; &#xA9; &amp; AT&T &x; &copy") == [.Text("© © © & AT&T &x; &copy")]
+    // What it gives is text, and opens and closes nothing.
+    assert read_inlines("&#42;a&#42;") == [.Text("*a*")]
+    assert read_inlines("&#91;a](b)") == [.Text("[a](b)")]
+    assert read_inlines(r"\&copy; and `&copy;`") == [.Text("&copy; and "), .Code("&copy;")]
+    // It is read in a target.
+    assert read_inlines("[a](b?c&amp;d&e=&#102;)") == [link_to("b?c&d&e=f", [.Text("a")])]
+    // A space written so stays at the end of a line, and makes no hard break
+    // of it.
+    assert read_inlines("a&#32;&#32;\nb&nbsp;") == [.Text("a  "), .SoftBreak, .Text("b\u{a0}")]
+}
+
+test "rule of three" {
+    assert read_inlines("*foo**bar**baz*") == [.Emph([.Text("foo"), .Strong([.Text("bar")]), .Text("baz")])]
+}
+
+priv fn struck(text: str) -> Inline { .Strike([.Text(text.clone())]) }
+
+test "tildes strike text" {
+    // One tilde on each side, or two.
+    assert read_inlines("was ~~20~~, ~now~ 15") == [
+        .Text("was "),
+        struck("20"),
+        .Text(", "),
+        struck("now"),
+        .Text(" 15"),
+    ]
+    // Inside a word too, as asterisks are.
+    assert read_inlines("H~2~O") == [.Text("H"), struck("2"), .Text("O")]
+    assert read_inlines("a~~b~~c") == [.Text("a"), struck("b"), .Text("c")]
+    // A run pairs with the nearest run before it of as many tildes.
+    assert read_inlines("~~a~") == [.Text("~~a~")]
+    assert read_inlines("~a~~") == [.Text("~a~~")]
+    assert read_inlines("~~a~ and ~a~~") == [struck("a~ and ~a")]
+    assert read_inlines("~~a~b~~") == [struck("a~b")]
+    assert read_inlines("~~about ~5 items~~") == [struck("about ~5 items")]
+    assert read_inlines("~a~~b~") == [struck("a~~b")]
+    assert read_inlines("~~a~~b~~") == [struck("a"), .Text("b~~")]
+    assert read_inlines("~~a ~b~ c~~") == [.Strike([.Text("a "), struck("b"), .Text(" c")])]
+    // Three tildes or more are text, and close nothing.
+    assert read_inlines("x ~~~a~~~") == [.Text("x ~~~a~~~")]
+    assert read_inlines("~~a~~~") == [.Text("~~a~~~")]
+    assert read_inlines("~~a~~~~b~~") == [struck("a~~~~b")]
+    // A run opens and closes where a run of asterisks does.
+    assert read_inlines("~~ a~~ and ~~a ~~") == [.Text("~~ a~~ and ~~a ~~")]
+    assert read_inlines("a~~\"b\"~~") == [.Text("a~~\"b\"~~")]
+    assert read_inlines("a ~ b ~ c and ~5 or ~6") == [.Text("a ~ b ~ c and ~5 or ~6")]
+    // With emphasis, the one that closes first is the one that is read.
+    assert read_inlines("*~~a~~* ~~*b*~~") == [
+        .Emph([struck("a")]),
+        .Text(" "),
+        .Strike([.Emph([.Text("b")])]),
+    ]
+    assert read_inlines("*~~a*~~") == [.Emph([.Text("~~a")]), .Text("~~")]
+    assert read_inlines("~~*a~~*") == [struck("*a"), .Text("*")]
+    // A link and a code span bind tighter, and a backslash makes a tilde
+    // text.
+    assert read_inlines("~~[a](x:y)~~ [~~b](x:y)~~") == [
+        .Strike([link_to("x:y", [.Text("a")])]),
+        .Text(" "),
+        link_to("x:y", [.Text("~~b")]),
+        .Text("~~"),
+    ]
+    assert read_inlines("~~`a~~`") == [.Text("~~"), .Code("a~~")]
+    assert read_inlines(r"\~~a~~ ~\~a~") == [.Text("~~a~~ "), struck("~a")]
+}
+
+test "unpaired markers are text" {
+    assert read_inlines("2 * 3 * 4 and *open") == [.Text("2 * 3 * 4 and *open")]
+    assert read_inlines("a] [b") == [.Text("a] [b")]
+    assert read_inlines("`open") == [.Text("`open")]
+}
+
+test "code spans" {
+    assert read_inlines("`a*b*` and `` c`d ``") == [.Code("a*b*"), .Text(" and "), .Code("c`d")]
+}
+
+test "links and images" {
+    assert read_inlines("[*x*](https://e.com/a_(b))") == [link_to("https://e.com/a_(b)", [.Emph([.Text("x")])])]
+    assert read_inlines("![alt *text*](asset:chart)") == [
+        .Image { target: "asset:chart", title: "", alt: "alt text" },
+    ]
+}
+
+/// A directive with the attributes that are written so.
+priv fn inline_directive(name: str, attrs: str, move content: Vec<Inline>) -> Inline fails { std.NotFound } {
+    .Directive { name: name.clone(), attrs: parse_attrs(attrs).get()?, content }
+}
+
+test "inline directives" {
+    assert read_inlines("a :span[b *c*]{.x lang=fr} d") == [
+        .Text("a "),
+        inline_directive("span", "{.x lang=fr}", [.Text("b "), .Emph([.Text("c")])])?,
+        .Text(" d"),
+    ]
+    assert read_inlines("see :page{of=intro}.") == [
+        .Text("see "),
+        inline_directive("page", "{of=intro}", [])?,
+        .Text("."),
+    ]
+    assert read_inlines(":a[]:b-2[x]") == [
+        inline_directive("a", "{}", [])?,
+        inline_directive("b-2", "{}", [.Text("x")])?,
+    ]
+    // They nest, inside each other and inside links and emphasis.
+    assert read_inlines("*[:a[:b[x]{#i}]](#t)*") == [
+        .Emph([link_to("#t", [inline_directive("a", "{}", [inline_directive("b", "{#i}", [.Text("x")])?])?])]),
+    ]
+    assert read_inlines("![a :k[b] c](asset:p)") == [.Image { target: "asset:p", title: "", alt: "a b c" }]
+    // A quoted value may hold a brace or a bracket.
+    assert read_inlines(r#":a[x]{k="}]"}"#) == [inline_directive("a", r#"{k="}]"}"#, [.Text("x")])?]
+}
+
+test "colons that start no directive are text" {
+    for text in [
+        "at 10:30, note: this",
+        ":smile: and :name alone",
+        "a:b[c] and std::vec[0] and https://e.com/x[1]",
+        ":Name[x] :9[x] :-a[x] :[x] :{.a}",
+        ":a{bad} :a{k=} :a{.x",
+        ":a[never closed",
+        r"\:a[x] \:a{.b}",
+    ] {
+        assert read_inlines(text) == [.Text(text.replace("\\", ""))]
+    }
+    // An attribute block that is not one is text after the directive.
+    assert read_inlines(":a[x]{bad}") == [inline_directive("a", "{}", [.Text("x")])?, .Text("{bad}")]
+    // The block is on one line.
+    assert read_inlines(":a{k=\"x\ny\"}") == [.Text(":a{k=\"x"), .SoftBreak, .Text("y\"}")]
+}
+
+test "links bind tighter than emphasis" {
+    assert read_inlines("*a [b* c](#d)") == [.Text("*a "), link_to("#d", [.Text("b* c")])]
+}
+
+test "a link holds no link" {
+    // Of two links, one in the other, the inner one is the link.
+    assert read_inlines("[a [b](x:1) c](x:2)") == [
+        .Text("[a "),
+        link_to("x:1", [.Text("b")]),
+        .Text(" c](x:2)"),
+    ]
+    // An image holds a link, and a link holds an image.
+    assert read_inlines("[![a](asset:i)](x:1)") == [
+        link_to("x:1", [.Image { target: "asset:i", title: "", alt: "a" }]),
+    ]
+    // A directive holds a link, and a link after it is one too.
+    assert read_inlines(":span[[a](x:1)] [b](x:2)") == [
+        .Directive { name: "span", attrs: Attrs {}, content: [link_to("x:1", [.Text("a")])] },
+        .Text(" "),
+        link_to("x:2", [.Text("b")]),
+    ]
+}
+
+test "HTML is found before what is around it is read" {
+    // The mark in the tag closes nothing, and neither does the one in the
+    // comment.
+    assert read_inlines("*a <b title=\"*\">") == [.Text("*a "), .Html("<b title=\"*\">")]
+    assert read_inlines("a <!-- ` --> [b](c:d <e f=\")\">)") == [
+        .Text("a "),
+        .Html("<!-- ` -->"),
+        .Text(" [b](c:d "),
+        .Html("<e f=\")\">"),
+        .Text(")"),
+    ]
+    // A code span and an address that start first are read first.
+    assert read_inlines("`<a>` <bc:d> <e>") == [
+        .Code("<a>"),
+        .Text(" "),
+        link_to("bc:d", [.Text("bc:d")]),
+        .Text(" "),
+        .Html("<e>"),
+    ]
+    // It is in emphasis and in a link as text is, and goes over a line end.
+    assert read_inlines("*</a >* [<b\nc>](d:e)") == [
+        .Emph([.Html("</a >")]),
+        .Text(" "),
+        link_to("d:e", [.Html("<b\nc>")]),
+    ]
+    // After a backslash it is text, and so is what is no HTML.
+    for text in [r"\<a>", "<a", "< a>", "<a b=>", "<1>", "</a b>", "<!1>", "<a\n\nb>"] {
+        let read = read_inlines(text)
+        assert !read.any { inline => inline is .Html(_) }
+    }
+}
+
+test "an address in angle brackets is a link" {
+    assert read_inlines("<https://example.org/a?b=*c*> and <me@example.org>.") == [
+        link_to("https://example.org/a?b=*c*", [.Text("https://example.org/a?b=*c*")]),
+        .Text(" and "),
+        link_to("mailto:me@example.org", [.Text("me@example.org")]),
+        .Text("."),
+    ]
+    for text in ["<https://a b>", "<m:>x", "< https://a>", "<a@b.-c>", "<@b.c>", "a < b > c", "<"] {
+        let read = read_inlines(text)
+        assert read.len() == 1
+        assert read[0] is .Text(_)
+    }
+    // A scheme has two characters or more, and nothing need follow its colon.
+    assert read_inlines("<ab:>") == [link_to("ab:", [.Text("ab:")])]
+    // It is read before the brackets around it, and a link holds no link.
+    assert read_inlines("[a <to:1](to:2)>") == [.Text("[a "), link_to("to:1](to:2)", [.Text("to:1](to:2)")])]
+    assert read_inlines("[a <to:1> b](to:2)") == [
+        .Text("[a "),
+        link_to("to:1", [.Text("to:1")]),
+        .Text(" b](to:2)"),
+    ]
+}
+
+test "brackets without a target are text" {
+    assert read_inlines("[a] and [b](has space) ![c]") == [.Text("[a] and [b](has space) ![c]")]
+    assert read_inlines("[a] (b)") == [.Text("[a] (b)")]
+}
+
+/// Whether the text is one link and nothing else.
+priv fn is_one_link(text: str) -> bool {
+    let read = read_inlines(text)
+    read.len() == 1 && read[0] is .Link { .. }
+}
+
+test "a target is written as it is or in angle brackets" {
+    for case in [
+        ("[a](<b c>)", "b c"),
+        ("[a](<b>)", "b"),
+        ("[a](<b)c>)", "b)c"),
+        ("[a](<b(c>)", "b(c"),
+        (r"[a](<b\>c&amp;>)", "b>c&"),
+        (r"[a](\<b>)", "<b>"),
+        // An empty one, and blanks around one.
+        ("[a]()", ""),
+        ("[a](<>)", ""),
+        ("[a]( b )", "b"),
+        ("[a](\n  b\n)", "b"),
+        ("[a](\t<b c>  )", "b c"),
+    ] {
+        assert read_inlines(case.0) == [link_to(case.1, [.Text("a")])]
+    }
+    // What is no target: a line end or a `<` between the angle brackets,
+    // text after them, two line ends, a parenthesis left open.
+    for text in [
+        "[a](<b\nc>)",
+        "[a](<b<c>)",
+        "[a](<b>c)",
+        "[a](<b)",
+        "[a](b\n\n)",
+        "[a](b(c)",
+        "[a](b c)",
+    ] {
+        assert !is_one_link(text)
+    }
+}
+
+test "a link and an image may have a title" {
+    for case in [
+        (r#"[a](b "c d")"#, "c d"),
+        ("[a](b 'c d')", "c d"),
+        ("[a](b (c d))", "c d"),
+        ("[a](<b>\n  \"c\"  )", "c"),
+        ("[a](b \"c\nd\")", "c\nd"),
+        // The mark that closes a title is in it after a backslash, and the
+        // other marks as they are.
+        (r#"[a](b "c \"d\" &amp; 'e'")"#, "c \"d\" & 'e'"),
+        (r#"[a](b 'c \'d\' "e"')"#, "c 'd' \"e\""),
+        (r"[a](b (c \(d\)))", "c (d)"),
+        // An empty title is none.
+        (r#"[a](b "")"#, ""),
+    ] {
+        assert read_inlines(case.0) == [.Link { target: "b", title: case.1.clone(), content: [.Text("a")] }]
+    }
+    assert read_inlines(r#"![a](asset:p "c")"#) == [.Image { target: "asset:p", title: "c", alt: "a" }]
+    // Straight after a target that is written as it is, quotes are of the
+    // target.
+    assert read_inlines(r#"[a](b"c")"#) == [link_to("b\"c\"", [.Text("a")])]
+    // What is no title: one with nothing between the target and it, with
+    // text after it, with a parenthesis in parentheses, with a blank line, or
+    // left open.
+    for text in [
+        r#"[a](<b>"c")"#,
+        r#"[a](b "c" d)"#,
+        "[a](b (c (d)))",
+        "[a](b \"c\n\nd\")",
+        "[a](b \"c\n  \nd\")",
+        r#"[a](b "c)"#,
+    ] {
+        assert !is_one_link(text)
+    }
+}
+
+test "breaks" {
+    assert read_inlines("a \n  b\\\nc  \nd\t\ne") == [
+        .Text("a"),
+        .SoftBreak,
+        .Text("b"),
+        .HardBreak,
+        .Text("c"),
+        .HardBreak,
+        .Text("d"),
+        .SoftBreak,
+        .Text("e"),
+    ]
+}
+
+test "escapes" {
+    assert read_inlines(r"\*not\* \%PMD: \a \[x\](y)") == [.Text(r"*not* %PMD: \a [x](y)")]
+}
+
+/// How many links, directives, emphasis and strong emphasis are in each other.
+priv fn inline_height(inlines: [Inline]) -> u64 {
+    let height: u64 = 0
+    for inline in inlines {
+        if inline is .Link { content, .. } | .Directive { content, .. } | .Emph(content) | .Strong(content) {
+            height = std.num.max(height, 1 + inline_height(content))
+        }
+    }
+    height
+}
+
+test "deep nesting stays flat" {
+    // A link holds no link, so the links are each in a directive.
+    let links = "${":a[[".repeat(100)}x${"](#a)]".repeat(100)}"
+    assert inline_height(read_inlines(links)) == MAX_INLINE_DEPTH.to_u64()
+    let directives = "${":a[".repeat(100)}x${"]".repeat(100)}"
+    assert inline_height(read_inlines(directives)) == MAX_INLINE_DEPTH.to_u64()
+}
+
+test "only what holds something is a level of nesting" {
+    // How high the nest is that each of these is the innermost of. A
+    // directive with no content is a level for what counts them here and not
+    // for the reader, and an address is a link.
+    for case in [
+        ("x", 32u64),
+        ("x\ny", 32),
+        ("`x`", 32),
+        ("&#32;", 32),
+        ("<b>", 32),
+        ("[x]", 32),
+        ("x_", 32),
+        (":a{.b}", 33),
+        ("<ab:c>", 32),
+    ] {
+        let text = "${"*a ".repeat(32)}${case.0}${" a*".repeat(32)}"
+        assert inline_height(read_inlines(text)) == case.1
+    }
+}
+
+test "deep nests that close are read in linear time" {
+    // Past the deepest nesting that is read, what closes is text. Each of
+    // these took a time that grew with the square of its length.
+    for case in [
+        ("[", "]"),
+        ("[a", "](b:c)"),
+        ("![a", "](b:c)"),
+        ("[![a", "](b:c)]"),
+        (":a[", "]"),
+        ("*a ", " a*"),
+        ("_a ", " a_"),
+        ("**a ", " a**"),
+        ("***a ", " a***"),
+        ("*a ", " a**"),
+        ("*a _b ", " b_ a*"),
+        ("*a _b ", " a* b_"),
+        ("[*a ", "*]"),
+        ("*[a", "]*"),
+        ("*a ", "]"),
+    ] {
+        let open = case.0.clone()
+        let close = case.1.clone()
+        let _ = pmd.testing.in_line_with_length(
+            12_500,
+            { n => "${open.repeat(n)}${close.repeat(n)}" },
+            { src => read_inlines(src) },
+        )?
+    }
+}
+
+test "a run of backticks with no end is looked for once" {
+    // The backslash takes the first backtick of each two, and the one after
+    // it finds no run of one.
+    let _ = pmd.testing.in_line_with_length(50_000, { n => "\\``".repeat(n) }, { src => read_inlines(src) })?
+}
+
+test "pathological input is fast" {
+    let n: u64 = 50_000
+    for text in [
+        "*a ",
+        "a* ",
+        "_a ",
+        "a_ ",
+        "*_a ",
+        "*a_ ",
+        "~a ",
+        "a~ ",
+        "~a ~~a ",
+        "a~ a~~ ",
+        "~~a a~ ",
+        "*~a ",
+        "~",
+        "~~",
+        "a~",
+        "*_",
+        "_",
+        "a_",
+        "[",
+        "[a](b",
+        "`a ``b ",
+        ":a[",
+        ":a{.b ",
+        ":a{k=\"",
+        ":a{a=\" :a{b=\" ",
+        ":a{k=\\\" ",
+        "x]{.a ",
+        ":",
+        " :abcdefgh",
+        "<",
+        "[a](<b",
+        "[a](<",
+        "[a]( ",
+        "[a](\n",
+        "[a](b \"",
+        "[a](b '",
+        "[a](b (",
+        "[a](b \"\\\" ",
+        "[a](b \"\n \n",
+        "&",
+        "&#",
+        "&CounterClockwiseContourIntegra",
+        "<ab:c",
+        "[a <ab:c> ",
+        "[a [b](c:d) ",
+        // HTML that does not end, or ends far away.
+        "<!--",
+        "<!-- a ",
+        "<!-- a -",
+        "<?",
+        "<? a ?",
+        "<!a ",
+        "<![CDATA[",
+        "<![CDATA[ ]] ",
+        "<a ",
+        "</a ",
+        "<a b=",
+        "<a b=\"",
+        "<a b='",
+        "<a b=\"<a c='",
+        "<a b=\"\n",
+        "<a\n",
+        "<a b c ",
+        "<a><b c=\"d\"></a>",
+        "*<a>*",
+        "[<a>",
+    ] {
+        assert !read_inlines(text.repeat(n)).is_empty()
+    }
+    for text in [
+        "${":a{x ".repeat(n)}}",
+        "${":a{k=\"x ".repeat(n)}\"}",
+        "[a](b \"${"c\n".repeat(n)}",
+        "${"[a]".repeat(n)}${"(<b".repeat(n)}",
+        "<a${" b".repeat(n)}",
+        "<a${" b=\"c\"".repeat(n)}",
+        "<a b=\"${"<a c='d' ".repeat(n)}",
+        "<a b='${"<a c=\"d\" <!-- <? <!e ".repeat(n)}",
+    ] {
+        assert !read_inlines(text).is_empty()
+    }
+}
+
+/// Reads a text of a body that holds these definitions.
+priv fn read_inlines_with(definitions: str, src: str) -> Vec<Inline> {
+    let named = no_definitions()
+    let _ = leading_definitions(mut named, definitions, 1)
+    parse_inlines(src, named)
+}
+
+/// The link that `[b]` is.
+priv fn link_b() -> Inline { link_to("to:b", [.Text("b")]) }
+
+test "a link and an image name a definition" {
+    let named = "[b]: to:b\n[Two  Words]: <to:two> 'a title'\n[a*]: to:star\n"
+    // All of it is definitions.
+    assert leading_definitions(mut no_definitions(), named, 1) == named.len()
+    // With the name after the text, with `[]` after it, and alone.
+    assert read_inlines_with(named, "[a][b]") == [link_to("to:b", [.Text("a")])]
+    assert read_inlines_with(named, "[b][]") == [link_b()]
+    assert read_inlines_with(named, "[b]") == [link_b()]
+    assert read_inlines_with(named, "[*a* `c`][B]") == [
+        link_to("to:b", [.Emph([.Text("a")]), .Text(" "), .Code("c")]),
+    ]
+    assert read_inlines_with(named, "[x][two\n words]") == [
+        .Link { target: "to:two", title: "a title", content: [.Text("x")] },
+    ]
+    assert read_inlines_with(named, "![a *picture*][b]!") == [
+        .Image { target: "to:b", title: "", alt: "a picture" },
+        .Text("!"),
+    ]
+    // A target in parentheses comes first, and what is none is text.
+    assert read_inlines_with(named, "[b](to:c)") == [link_to("to:c", [.Text("b")])]
+    assert read_inlines_with(named, "[b](no target)") == [link_b(), .Text("(no target)")]
+    // The text is the name only with no name after it.
+    assert read_inlines_with(named, "[b][c]") == [.Text("[b][c]")]
+    assert read_inlines_with(named, "[c][d][b]") == [.Text("[c]"), link_to("to:b", [.Text("d")])]
+    assert read_inlines_with(named, "[b] [b]") == [link_b(), .Text(" "), link_b()]
+    assert read_inlines_with(named, "[b][ ]") == [link_b(), .Text("[ ]")]
+    assert read_inlines_with(named, "[b]\n[]") == [link_b(), .SoftBreak, .Text("[]")]
+    // A name holds no bracket, and a link holds no link.
+    assert read_inlines_with(named, "[a [b] c]") == [.Text("[a "), link_b(), .Text(" c]")]
+    assert read_inlines_with(named, "[a [c] d][b]") == [link_to("to:b", [.Text("a [c] d")])]
+    assert read_inlines_with(named, "[a [b] c][b]") == [.Text("[a "), link_b(), .Text(" c]"), link_b()]
+    // The brackets are read before the emphasis around them.
+    assert read_inlines_with(named, "*[a*]") == [.Text("*"), link_to("to:star", [.Text("a*")])]
+    // A backslash, and a name that is written otherwise, name nothing.
+    assert read_inlines_with(named, r"\[b]") == [.Text("[b]")]
+    assert read_inlines_with(named, r"[a\*]") == [.Text("[a*]")]
+    assert read_inlines_with(named, "[twowords]") == [.Text("[twowords]")]
+    // A bracket after a backslash closes no name, and neither does the end.
+    assert read_inlines_with(named, r"[b][a\]") == [link_b(), .Text("[a]")]
+    assert read_inlines_with(named, "[b][a\\") == [link_b(), .Text("[a\\")]
+    // The brackets of an inline directive name nothing.
+    assert read_inlines_with(named, ":b[b]") == [inline_directive("b", "{}", [.Text("b")])?]
+    // With no definitions, all of it is text.
+    assert read_inlines("[a][b] [b][] [b]") == [.Text("[a][b] [b][] [b]")]
+}
+
+/// Fails if the time to read a text that `make` gives does not grow with its
+/// length alone, in a body with one definition, of `a`.
+priv fn assert_names_in_line(make: u64 -> str) fails { pmd.testing.TooSlow } {
+    let _ = pmd.testing.in_line_with_length(12_500, make, { src => read_inlines_with("[a]: b\n", src) })?
+}
+
+test "many names are looked up once" {
+    for text in [
+        "[a]",
+        "[b]",
+        "[a][",
+        "[a][b",
+        "[b][a",
+        "[a][]",
+        "[b][a]",
+        "[b][c]",
+        "![a]",
+        "[a\n",
+        "][a",
+        "[a]: b\n",
+        "*[a*]",
+        "[*a][*a]",
+    ] {
+        let part = text.clone()
+        assert_names_in_line({ n => part.repeat(n) })?
+    }
+    assert_names_in_line({ n => "${"[".repeat(n)}${"]".repeat(n)}" })?
+    assert_names_in_line({ n => "${"[a".repeat(n)}${"][a]".repeat(n)}" })?
+    assert_names_in_line({ n => "[a][${"b".repeat(990)}".repeat(n / 100) })?
+    assert_names_in_line({ n => "[${"b".repeat(990)}][${"b".repeat(990)}]".repeat(n / 100) })?
+    assert_names_in_line({ n => "[${"a ".repeat(n)}]" })?
+    assert_names_in_line({ n => "[a][${"a ".repeat(n)}]" })?
+}

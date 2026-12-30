@@ -1,8 +1,503 @@
 namespace pmd
 
+/// Emphasis and links nested deeper than this stay literal text.
+priv const MAX_INLINE_DEPTH: u8 = 32
 /// Targets with parentheses nested deeper than this are not links. The bound
 /// keeps the cost of failed target scans linear in the input.
 priv const MAX_PARENS: u64 = 8
+
+/// A parsed inline with its nesting depth, or a marker that may still pair up.
+priv enum InlineNode {
+    Inline { inline: Inline, depth: u8 }
+    Run(MarkRun)
+    Open(Opener)
+}
+
+/// A run of marks that can open emphasis or close it.
+@derive(Copy)
+priv struct MarkRun {
+    /// The mark: an asterisk, an underscore or a tilde.
+    mark: u8
+    /// How many marks are left of it, and how many it is written with.
+    count: u64
+    orig: u64
+    opens: bool
+    closes: bool
+}
+
+/// What an open bracket would start if it is closed.
+@derive(Copy)
+priv enum Opener {
+    Link
+    Image
+    /// An inline directive, with where its name starts and ends.
+    Directive { from: u64, to: u64 }
+}
+
+/// The opener as the text it is when nothing closes it.
+priv fn opener_text(src: str, opener: Opener) -> str {
+    match opener {
+        .Link => "["
+        .Image => "!["
+        .Directive { from, to } => ":${src[from..to]}["
+    }
+}
+
+/// A bracket that is still open.
+@derive(Copy)
+priv struct Bracket {
+    opener: Opener
+    /// Its index among the nodes.
+    node: u64
+    /// Where the text after it starts.
+    from: u64
+    /// Whether a bracket was opened after it.
+    holds: bool
+    /// How deep the nesting of what has come after it is. It is kept here,
+    /// and not counted when the bracket closes, so that many brackets that
+    /// close one after another are read in linear time.
+    deepest: u8
+}
+
+/// What stands after a bracket that closes a link, an image or a directive.
+priv struct Closing {
+    /// The target and the title of a link or an image.
+    target: str = ""
+    title: str = ""
+    /// The attributes of a directive.
+    attrs: Attrs = Attrs {}
+    /// Where the text goes on after it.
+    end: u64
+}
+
+/// What has been read of a text.
+priv struct InlineReader {
+    /// Where what is not read yet starts.
+    pos: u64
+    nodes: Vec<InlineNode>
+    /// The text that has come after the last node.
+    text: std.text.Builder
+    /// The brackets that are still open.
+    brackets: Vec<Bracket>
+    /// A link holds no link: once a link has come, the brackets of links that
+    /// were open around it close nothing. They are the lowest of `brackets`,
+    /// this many.
+    around: u64
+    /// no_closer[n]: no run of exactly n backticks remains ahead.
+    no_closer: Vec<bool>
+    /// The ends of HTML that are not ahead, looked for once.
+    missing: HtmlMissing
+}
+
+/// Reads the content of a paragraph, a heading or a cell. `named` is the
+/// definitions of the body, which a link or an image by reference names.
+priv fn parse_inlines(src: str, named: Definitions) -> Vec<Inline> {
+    let b: [u8] = src
+    let read = InlineReader {
+        pos: 0
+        nodes: []
+        text: std.text.Builder.new()
+        brackets: []
+        around: 0
+        no_closer: []
+        missing: HtmlMissing {}
+    }
+    while read.pos < b.len() {
+        match b[read.pos] {
+            '\\' => read.backslash(src)
+            '\n' => read.line_end(src)
+            '`' => read.backticks(src)
+            '*' | '_' | '~' => read.mark_run(src)
+            '!' if has_byte(b, read.pos + 1, '[') => read.open_bracket(.Image, read.pos + 2)
+            '[' => read.open_bracket(.Link, read.pos + 1)
+            ':' => read.colon(src)
+            ']' => read.close_bracket(src, named)
+            '&' => read.ampersand(src)
+            '<' => read.angle_bracket(src)
+            _ => read.add_text(src, src.skip_bytes(read.pos + 1, { c => !is_inline_mark(c) }))
+        }
+    }
+    read.flush()
+    resolve_emphasis(src, move read.nodes)
+}
+
+/// Whether text ends before `c`, which can be the start of something else.
+priv fn is_inline_mark(c: u8) -> bool {
+    match c {
+        '\\' | '\n' | '`' | '*' | '_' | '~' | '[' | ']' | '!' | ':' | '<' | '&' => true
+        _ => false
+    }
+}
+
+/// Adds what is written up to `end` as text, and goes on from there.
+priv fn InlineReader.add_text(mut read: InlineReader, src: str, end: u64) {
+    read.text.push_str(src[read.pos..end])
+    read.pos = end
+}
+
+/// Ends the text that has come, so that a node can follow it.
+priv fn InlineReader.flush(mut read: InlineReader) {
+    if read.text.is_empty() { return }
+    read.nodes.push(.Inline { inline: .Text(read.text.to_str()), depth: 0 })
+    read.text.clear()
+}
+
+/// Adds something nested `depth` deep after the text that has come.
+priv fn InlineReader.add(mut read: InlineReader, move inline: Inline, depth: u8) {
+    read.flush()
+    read.nodes.push(.Inline { inline, depth })
+    read.deepen(depth)
+}
+
+/// Something nested `depth` deep has come, in the innermost open bracket.
+priv fn InlineReader.deepen(mut read: InlineReader, depth: u8) {
+    let open = read.brackets.len()
+    if open > 0 && read.brackets[open - 1].deepest < depth { read.brackets[open - 1].deepest = depth }
+}
+
+/// Adds a line end, without the spaces and the tabs before it, and goes on
+/// after the spaces that start the line at `next`.
+priv fn InlineReader.add_break(mut read: InlineReader, src: str, move line_end: Inline, next: u64) {
+    let end = read.text.len()
+    while end > 0 && is_blank_byte(read.text.byte(end - 1)) { end -= 1 }
+    read.text.truncate(end)
+    read.add(line_end, 0)
+    read.pos = src.skip_bytes(next, { c => c == ' ' })
+}
+
+/// Reads a backslash, and what it escapes.
+priv fn InlineReader.backslash(mut read: InlineReader, src: str) {
+    let b: [u8] = src
+    let after = read.pos + 1
+    if has_byte(b, after, '\n') {
+        read.add_break(src, .HardBreak, after + 1)
+    } else if after < b.len() && is_ascii_punctuation(b[after]) {
+        read.pos = after
+        read.add_text(src, after + 1)
+    } else {
+        read.add_text(src, after)
+    }
+}
+
+/// Reads a line end.
+priv fn InlineReader.line_end(mut read: InlineReader, src: str) {
+    let at = read.pos
+    // Two or more spaces before the line end make it a hard break.
+    let hard = at >= 2 && src.matches_at(at - 2, "  ")
+    read.add_break(src, if hard { .HardBreak } else { .SoftBreak }, at + 1)
+}
+
+/// Reads a run of backticks, and the code after it if another one ends it.
+priv fn InlineReader.backticks(mut read: InlineReader, src: str) {
+    let start = run_end(src, read.pos)
+    let count = start - read.pos
+    if read.code_close(src, start, count) is .Some(close) {
+        read.add(.Code(code_text(src[start..close])), 0)
+        read.pos = close + count
+    } else {
+        read.add_text(src, start)
+    }
+}
+
+/// Finds the start of the next run of exactly `count` backticks.
+priv fn InlineReader.code_close(mut read: InlineReader, src: str, from: u64, count: u64) -> Option<u64> {
+    if count < read.no_closer.len() && read.no_closer[count] { return .None }
+    let end = src.len()
+    let at = src.find_byte_in(from, end, '`')
+    while at < end {
+        let after = run_end(src, at)
+        if after - at == count { return .Some(at) }
+        at = src.find_byte_in(after, end, '`')
+    }
+    let known = read.no_closer.len()
+    if known <= count {
+        read.no_closer.reserve(count + 1 - known)
+        for _ in known..count + 1 { read.no_closer.push(false) }
+    }
+    read.no_closer[count] = true
+    .None
+}
+
+/// Reads a run of asterisks, underscores or tildes.
+priv fn InlineReader.mark_run(mut read: InlineReader, src: str) {
+    let b: [u8] = src
+    let mark = b[read.pos]
+    let end = run_end(src, read.pos)
+    let count = end - read.pos
+    let can = flanking(mark.to_u32(), char_before(src, read.pos), char_after(src, end))
+    // One tilde or two strike text, and a longer run is text.
+    let strikes = mark != '~' || count <= 2
+    if strikes && (can.opens || can.closes) {
+        read.flush()
+        read.nodes.push(.Run(MarkRun { mark, count, orig: count, opens: can.opens, closes: can.closes }))
+        read.pos = end
+    } else {
+        read.add_text(src, end)
+    }
+}
+
+/// Opens a bracket. What it holds starts at `from`.
+priv fn InlineReader.open_bracket(mut read: InlineReader, opener: Opener, from: u64) {
+    read.flush()
+    let open = read.brackets.len()
+    if open > 0 { read.brackets[open - 1].holds = true }
+    read.brackets.push(Bracket { opener, node: read.nodes.len(), from, holds: false, deepest: 0 })
+    read.nodes.push(.Open(opener))
+    read.pos = from
+}
+
+/// Reads a colon, and the name of a directive after it.
+priv fn InlineReader.colon(mut read: InlineReader, src: str) {
+    let from = read.pos + 1
+    // A colon inside a word or after another colon starts nothing.
+    let to = if follows_word(src, read.pos) { from } else { directive_name_end(src, from) }
+    if to > from && has_byte(src, to, '{') && parse_attrs_at(src[to..]) is .Some(found) {
+        read.add(.Directive { name: src[from..to].clone(), attrs: found.attrs, content: [] }, 0)
+        read.pos = to + found.end
+    } else if to > from && has_byte(src, to, '[') {
+        read.open_bracket(.Directive { from, to }, to + 1)
+    } else {
+        read.add_text(src, from)
+    }
+}
+
+/// Reads a closing bracket, and what stands after it.
+priv fn InlineReader.close_bracket(mut read: InlineReader, src: str, named: Definitions) {
+    let close = read.pos
+    let .Some(bracket) = read.brackets.try_pop() else {
+        read.add_text(src, close + 1)
+        return
+    }
+    let is_link = bracket.opener is .Link
+    let active = read.brackets.len() >= read.around || !is_link
+    read.around = std.num.min(read.around, read.brackets.len())
+    let closing: Option<Closing> = if active && bracket.deepest < MAX_INLINE_DEPTH {
+        closing_at(src, bracket, close, named)
+    } else {
+        .None
+    }
+    let .Some(after) = closing else {
+        // What it held is now in the bracket around it.
+        read.nodes[bracket.node] = .Inline { inline: .Text(opener_text(src, bracket.opener)), depth: 0 }
+        read.deepen(bracket.deepest)
+        read.add_text(src, close + 1)
+        return
+    }
+    read.flush()
+    let inner = nodes_from(mut read.nodes, bracket.node + 1)
+    read.nodes.truncate(bracket.node)
+    let content = resolve_emphasis(src, move inner)
+    if is_link { read.around = read.brackets.len() }
+    let inline: Inline = match bracket.opener {
+        .Link => .Link { target: after.target, title: after.title, content }
+        .Image => .Image { target: after.target, title: after.title, alt: plain_text(content) }
+        .Directive { from, to } => .Directive { name: src[from..to].clone(), attrs: after.attrs, content }
+    }
+    read.add(inline, bracket.deepest + 1)
+    read.pos = after.end
+}
+
+/// What stands after the closing bracket at `close`, if the two brackets are
+/// a link, an image or a directive.
+priv fn closing_at(src: str, bracket: Bracket, close: u64, named: Definitions) -> Option<Closing> {
+    if bracket.opener is .Directive { .. } {
+        // Its attribute block is optional.
+        let .Some(found) = parse_attrs_at(src[close + 1..]) else { return .Some(Closing { end: close + 1 }) }
+        return .Some(Closing { attrs: found.attrs, end: close + 1 + found.end })
+    }
+    // With no target after it, it can name a definition.
+    let written = destination(src, close + 1)
+    if written.is_some() { written } else { reference_at(src, bracket, close, named) }
+}
+
+/// Reads an ampersand, and the character that is written by name or by
+/// number after it.
+priv fn InlineReader.ampersand(mut read: InlineReader, src: str) {
+    let .Some(found) = reference(src[read.pos..]) else {
+        read.add_text(src, read.pos + 1)
+        return
+    }
+    let len = found.len
+    if found.text.ends_with(" ") || found.text.ends_with("\t") {
+        // A space that is written so is not one that the end of a line
+        // drops: it is kept apart from the text before it.
+        read.add(.Text(found.text), 0)
+    } else {
+        read.text.push_str(found.text)
+    }
+    read.pos += len
+}
+
+/// Reads a `<`: an address, HTML or text.
+priv fn InlineReader.angle_bracket(mut read: InlineReader, src: str) {
+    let at = read.pos
+    if address_at(src, at) is .Some(address) {
+        read.around = read.brackets.len()
+        let content: Vec<Inline> = [.Text(src[at + 1..address.end - 1].clone())]
+        read.add(.Link { target: address.text, title: "", content }, 1)
+        read.pos = address.end
+    } else if inline_html(src, at, mut read.missing) is .Some(len) {
+        read.add(.Html(src[at..at + len].clone()), 0)
+        read.pos = at + len
+    } else {
+        read.add_text(src, at + 1)
+    }
+}
+
+/// An address between `<` and `>` that starts at `at`, as CommonMark's
+/// autolinks are: its target, and where it ends. The address is a scheme, a
+/// colon and what follows, or an e-mail address, whose target begins with
+/// `mailto:`.
+priv fn address_at(src: str, at: u64) -> Option<TextAt> {
+    // A space and every control character end it, and so does a `<`.
+    let end = src.skip_bytes(at + 1, { c => c > ' ' && c != '<' && c != '>' && c != 127 })
+    if !has_byte(src, end, '>') { return .None }
+    let inner: view str = src[at + 1..end]
+    if has_scheme(inner) { return .Some(TextAt { text: inner.to_owned(), end: end + 1 }) }
+    if is_email(inner) { return .Some(TextAt { text: "mailto:$inner", end: end + 1 }) }
+    .None
+}
+
+/// Whether `s` starts with a scheme and a colon: 2 to 32 characters, of
+/// which the first is a letter.
+priv fn has_scheme(s: str) -> bool {
+    let b: [u8] = s
+    let end = s.skip_bytes(0, { c => std.text.is_ascii_alnum(c) || c == '+' || c == '.' || c == '-' })
+    end >= 2 && end <= 32 && std.text.is_ascii_alpha(b[0]) && has_byte(b, end, ':')
+}
+
+/// Whether `s` is an e-mail address.
+priv fn is_email(s: str) -> bool {
+    let b: [u8] = s
+    let at = s.skip_bytes(0, { c => is_email_name_byte(c) })
+    if at == 0 || !has_byte(b, at, '@') { return false }
+    // Each label of the host is 1 to 63 letters, digits and hyphens, and has
+    // no hyphen at either end.
+    let from = at + 1
+    loop {
+        let end = s.skip_bytes(from, { c => std.text.is_ascii_alnum(c) || c == '-' })
+        if end == from || end - from > 63 || b[from] == '-' || b[end - 1] == '-' { return false }
+        if end == b.len() { return true }
+        if b[end] != '.' { return false }
+        from = end + 1
+    }
+}
+
+priv fn is_email_name_byte(c: u8) -> bool {
+    match c {
+        '.' | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '-' => {
+            true
+        }
+        _ => std.text.is_ascii_alnum(c)
+    }
+}
+
+/// Where the directive name that starts at `at` ends: `[a-z][a-z0-9-]*`.
+/// With no name there, it ends where it starts.
+priv fn directive_name_end(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    if at >= b.len() || b[at] < 'a' || b[at] > 'z' { return at }
+    s.skip_bytes(at, { c => (c >= 'a' && c <= 'z') || std.text.is_ascii_digit(c) || c == '-' })
+}
+
+/// Whether the character before `at` is a letter, a digit or a colon.
+priv fn follows_word(s: str, at: u64) -> bool {
+    if at == 0 { return false }
+    let before = std.text.decode_char(s, s.char_start_before(at)).c
+    std.text.is_alphanumeric(before) || before == ':'
+}
+
+/// The character before `at`, if there is one.
+priv fn char_before(s: str, at: u64) -> Option<u32> {
+    if at == 0 { .None } else { .Some(s.scalar_at(s.char_start_before(at))) }
+}
+
+/// The character that starts at `at`, if there is one.
+priv fn char_after(s: str, at: u64) -> Option<u32> {
+    if at == s.len() { .None } else { .Some(s.scalar_at(at)) }
+}
+
+/// Where the run of the character of ASCII that is at `at` ends.
+priv fn run_end(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let end = at + 1
+    while end < b.len() && b[end] == b[at] { end += 1 }
+    end
+}
+
+/// Takes the nodes from `from` on out of a list.
+priv fn nodes_from(mut nodes: Vec<InlineNode>, from: u64) -> Vec<InlineNode> {
+    let tail: Vec<InlineNode> = Vec.with_capacity(nodes.len() - from)
+    while nodes.len() > from {
+        let .Some(node) = nodes.try_pop() else { break }
+        tail.push(node)
+    }
+    tail.reverse()
+    tail
+}
+
+/// The code between two runs of backticks. A line end is a space, and one
+/// space on each side is no part of the code, unless there are only spaces.
+priv fn code_text(raw: str) -> str {
+    let b: [u8] = raw
+    let from: u64 = 0
+    let to = b.len()
+    if raw.skip_bytes(0, { c => is_code_space(c) }) < to && is_code_space(b[0]) && is_code_space(b[to - 1]) {
+        from = 1
+        to -= 1
+    }
+    let out = std.text.Builder.with_capacity(to - from)
+    while from < to {
+        let end = raw.find_byte_in(from, to, '\n')
+        out.push_str(raw[from..end])
+        if end < to { out.push_byte(' ') }
+        from = end + 1
+    }
+    out.finish()
+}
+
+priv fn is_code_space(c: u8) -> bool { c == ' ' || c == '\n' }
+
+/// The target of a link or of an image and its title, in the parentheses
+/// that start at `at`. The title is empty if there is none. The target is
+/// written as it is or between `<` and `>`, and spaces, tabs and one line end
+/// may stand before it and after it. The title comes after them, between
+/// double quotes, single quotes or parentheses.
+priv fn destination(src: str, at: u64) -> Option<Closing> {
+    if !has_byte(src, at, '(') { return .None }
+    let target = target_at(src, skip_gap(src, at + 1))?
+    let after = skip_gap(src, target.end)
+    if has_byte(src, after, ')') { return .Some(Closing { target: target.text, end: after + 1 }) }
+    // Something stands between the target and the title.
+    if after == target.end { return .None }
+    let title = title_at(src, after)?
+    let close = skip_gap(src, title.end)
+    if !has_byte(src, close, ')') { return .None }
+    .Some(Closing { target: target.text, title: title.text, end: close + 1 })
+}
+
+/// The target and the title of the definition that a link or an image names,
+/// where its text starts after `bracket` and ends at `close`. A label in
+/// brackets after it is the name, and `[]` or nothing says that the text is
+/// the name, which it cannot be if it holds a bracket.
+priv fn reference_at(src: str, bracket: Bracket, close: u64, named: Definitions) -> Option<Closing> {
+    if named.list.is_empty() { return .None }
+    let after = close + 1
+    let from = bracket.from
+    let to = close
+    let end = after
+    if label_at(src, after) is .Some(label_end) {
+        from = after + 1
+        to = label_end - 1
+        end = label_end
+    } else if bracket.holds {
+        return .None
+    } else if src.matches_at(after, "[]") {
+        end = after + 2
+    }
+    let found = definition_named(named, src[from..to])?
+    .Some(Closing { target: found.target.clone(), title: found.title.clone(), end })
+}
 
 /// A text that is written at some place, with its escapes and references
 /// read, and where the text around it goes on.
@@ -85,4 +580,159 @@ pub fn flanking(mark: u32, before: Option<u32>, after: Option<u32>) -> Flanking 
     if mark != '_' { return Flanking { opens: left, closes: right } }
     // An underscore inside a word opens and closes nothing.
     Flanking { opens: left && (!right || punct_before), closes: right && (!left || punct_after) }
+}
+
+/// Pairs up runs of `*` and of `_` into emphasis and strong emphasis,
+/// following CommonMark's delimiter algorithm, and turns whatever stays
+/// unpaired into text. Runs of `~` pair up into struck text the same way, a
+/// run with the nearest run before it that has as many tildes.
+priv fn resolve_emphasis(src: str, move nodes: Vec<InlineNode>) -> Vec<Inline> {
+    let out: Vec<InlineNode> = Vec.with_capacity(nodes.len())
+    // For each kind of closer, the height of `out` below which no opener
+    // matches it.
+    let floor: [u64; 18] = [0; 18]
+    for node in move nodes {
+        if node is .Run(run) {
+            let left = close_run(src, run, mut out, mut floor)
+            if left > 0 && run.opens {
+                out.push(.Run(MarkRun { count: left, ..run }))
+            } else if left > 0 {
+                out.push(.Inline { inline: .Text(marks(run.mark, left)), depth: 0 })
+            }
+        } else {
+            out.push(node)
+        }
+    }
+    finish_inlines(src, move out)
+}
+
+/// Which of the kinds of closers a run is: they differ in their mark, in
+/// whether they can open too, and in how many marks they are written with.
+priv fn closer_kind(run: MarkRun) -> u64 {
+    let mark: u64 = match run.mark { '*' => 0, '_' => 1, _ => 2 }
+    let opens: u64 = if run.opens { 1 } else { 0 }
+    mark * 6 + opens * 3 + run.orig % 3
+}
+
+/// Pairs `run`, if it can close, with runs of `out` that can open, and gives
+/// how many of its marks are left.
+priv fn close_run(src: str, run: MarkRun, mut out: Vec<InlineNode>, mut floor: [u64; 18]) -> u64 {
+    let count = run.count
+    let kind = closer_kind(run)
+    while run.closes && count > 0 {
+        let .Some(at) = opener_before(out, floor[kind], run, count) else {
+            floor[kind] = out.len()
+            break
+        }
+        let level = deepest_from(out, at + 1) + 1
+        if level > MAX_INLINE_DEPTH {
+            // Nothing pairs around what is nested as deep as can be: a run
+            // before it opens nothing any more. So no later run looks for one
+            // there, and many runs that close one after another are read in
+            // linear time.
+            let wall = out.len()
+            while wall > 0 && node_depth(out[wall - 1]) < MAX_INLINE_DEPTH { wall -= 1 }
+            for k in 0..floor.len() { floor[k] = std.num.max(floor[k], wall) }
+            break
+        }
+        let have = if out[at] is .Run(opener) { opener.count } else { 0 }
+        let used: u64 = if run.mark == '~' { count } else if count >= 2 && have >= 2 { 2 } else { 1 }
+        let inner = finish_inlines(src, nodes_from(mut out, at + 1))
+        if have == used {
+            out.truncate(at)
+        } else if out[at] is .Run(opener) {
+            out[at] = .Run(MarkRun { count: have - used, ..opener })
+        }
+        let wrapped: Inline = if run.mark == '~' {
+            .Strike(inner)
+        } else if used == 2 {
+            .Strong(inner)
+        } else {
+            .Emph(inner)
+        }
+        out.push(.Inline { inline: wrapped, depth: level })
+        count -= used
+        for k in 0..floor.len() { floor[k] = std.num.min(floor[k], out.len()) }
+    }
+    count
+}
+
+/// The nearest run of `out` that opens what `closer` closes, with `count` of
+/// its marks left. Below `floor` there is none.
+priv fn opener_before(out: Vec<InlineNode>, floor: u64, closer: MarkRun, count: u64) -> Option<u64> {
+    let at = out.len()
+    while at > floor {
+        at -= 1
+        if out[at] is .Run(opener) && opener.opens && opener.mark == closer.mark {
+            let pairs = if closer.mark == '~' {
+                // Tildes pair with as many tildes.
+                opener.count == count
+            } else {
+                // CommonMark's "rule of three" for runs that can both open
+                // and close.
+                !(opener.closes || closer.opens)
+                    || (opener.orig + closer.orig) % 3 != 0
+                    || (opener.orig % 3 == 0 && closer.orig % 3 == 0)
+            }
+            if pairs { return .Some(at) }
+        }
+    }
+    .None
+}
+
+priv fn node_depth(node: InlineNode) -> u8 {
+    if node is .Inline { depth, .. } { depth } else { 0 }
+}
+
+/// How deep the nesting of the nodes from `from` on is.
+priv fn deepest_from(nodes: Vec<InlineNode>, from: u64) -> u8 {
+    let deepest: u8 = 0
+    for at in from..nodes.len() { deepest = std.num.max(deepest, node_depth(nodes[at])) }
+    deepest
+}
+
+/// A run of `count` marks, as the text it is.
+priv fn marks(mark: u8, count: u64) -> str { std.text.from_scalar(mark.to_u32()).repeat(count) }
+
+/// Turns unpaired markers into text and merges neighbouring text.
+priv fn finish_inlines(src: str, move nodes: Vec<InlineNode>) -> Vec<Inline> {
+    let out: Vec<Inline> = Vec.with_capacity(nodes.len())
+    // The text that has come after the last inline.
+    let text = ""
+    for node in move nodes {
+        match move node {
+            .Run(run) => text.push(marks(run.mark, run.count))
+            .Open(opener) => text.push(opener_text(src, opener))
+            .Inline { inline, .. } => {
+                if inline is .Text(more) {
+                    text.push(more)
+                } else {
+                    if !text.is_empty() { out.push(.Text(std.mem.replace(mut text, ""))) }
+                    out.push(inline)
+                }
+            }
+        }
+    }
+    if !text.is_empty() { out.push(.Text(text)) }
+    out
+}
+
+/// The text of inline content, as the text for an image has it.
+priv fn plain_text(inlines: [Inline]) -> str {
+    let out = std.text.Builder.new()
+    collect_plain_text(inlines, mut out)
+    out.finish()
+}
+
+priv fn collect_plain_text(inlines: [Inline], mut out: std.text.Builder) {
+    for inline in inlines {
+        match inline {
+            .Text(text) | .Code(text) | .Html(text) => out.push_str(text)
+            .Emph(content) | .Strong(content) | .Strike(content) | .Link { content, .. } | .Directive { content, .. } => {
+                collect_plain_text(content, mut out)
+            }
+            .Image { alt, .. } => out.push_str(alt)
+            .SoftBreak | .HardBreak => out.push_byte(' ')
+        }
+    }
 }
