@@ -1,0 +1,270 @@
+namespace pmd.layout
+
+priv fn plain_row(height: i64, cut: Cut) -> Row {
+    Row {
+        margin: 10
+        lead: 0
+        height
+        trail: 0
+        cut
+        items: []
+        baseline: .None
+        header: false
+        repeat: .None
+        columns: .None
+    }
+}
+
+/// `count` rows of 100, with a cut permitted above each.
+priv fn plain_rows(count: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for _ in 0..count { rows.push(plain_row(100, .Allowed)) }
+    rows
+}
+
+@derive(Copy, Eq, Show)
+priv struct TestPage { start: u64, end: u64, overfull: bool }
+
+priv fn test_page(start: u64, end: u64, overfull: bool) -> TestPage { TestPage { start, end, overfull } }
+
+priv fn test_pages(rows: [Row], height: i64) -> Vec<TestPage> {
+    let (sheets, _) = paginate(rows, [], height)
+    let pages: Vec<TestPage> = []
+    for sheet in sheets { pages.push(test_page(sheet.rows.start, sheet.rows.end, sheet.overfull)) }
+    pages
+}
+
+test "rows fill a page and the margin at its top is dropped" {
+    // Three rows need 100 + 110 + 110; the first row's margin does not count.
+    let rows = plain_rows(6)
+    assert test_pages(rows, 320) == [test_page(0, 3, false), test_page(3, 6, false)]
+    assert test_pages(rows, 319) == [test_page(0, 2, false), test_page(2, 4, false), test_page(4, 6, false)]
+}
+
+test "a forced cut ends the page early" {
+    let rows: Vec<Row> = [plain_row(100, .Allowed), plain_row(100, .Page), plain_row(100, .Allowed)]
+    assert test_pages(rows, 1000) == [test_page(0, 1, false), test_page(1, 3, false)]
+}
+
+test "a forbidden cut moves back to the last permitted one" {
+    let rows = plain_rows(4)
+    rows[2].cut = .Forbidden
+    rows[3].cut = .Forbidden
+    assert test_pages(rows, 350) == [test_page(0, 1, false), test_page(1, 4, false)]
+}
+
+test "rows that cannot be cut overflow and say so" {
+    let rows = plain_rows(4)
+    rows[1].cut = .Forbidden
+    rows[2].cut = .Forbidden
+    assert test_pages(rows, 250) == [test_page(0, 3, true), test_page(3, 4, false)]
+    // A single row taller than the page still gets a page.
+    let tall: Vec<Row> = [plain_row(500, .Allowed)]
+    assert test_pages(tall, 250) == [test_page(0, 1, true)]
+}
+
+test "a repeated header takes room on the pages a table continues on" {
+    // A header and five rows of 100, with no margins. A page of 300 holds
+    // the header and two rows, then the repeated header and two rows.
+    let rows = plain_rows(6)
+    for index in 0..rows.len() {
+        rows[index].margin = 0
+        rows[index].header = index == 0
+        if index > 0 { rows[index].repeat = .Some(RowRange { start: 0, end: 1 }) }
+    }
+    rows[1].cut = .Forbidden
+    assert test_pages(rows, 300) == [test_page(0, 3, false), test_page(3, 5, false), test_page(5, 6, false)]
+}
+
+/// Puts the rows of `range` in the two columns of one block, which starts with
+/// the first of them and ends with the last.
+priv fn put_in_columns(mut rows: Vec<Row>, range: RowRange, balance: bool) -> Vec<Columns> {
+    for index in range.start..range.end { rows[index].columns = .Some(0) }
+    [Columns { count: 2, step: 1000, balance, rows: range, lead: 0, trail: 0 }]
+}
+
+@derive(Copy, Eq, Show)
+priv struct TestStrip { start: u64, end: u64, x: i64 }
+
+priv fn test_strip(start: u64, end: u64, x: i64) -> TestStrip { TestStrip { start, end, x } }
+
+/// The columns and the other strips of each page: their rows and how far
+/// right they are.
+priv fn test_strips(rows: [Row], sets: [Columns], height: i64) -> Vec<Vec<TestStrip>> {
+    let (sheets, _) = paginate(rows, sets, height)
+    let pages: Vec<Vec<TestStrip>> = []
+    for sheet in sheets { pages.push([test_strip(s.rows.start, s.rows.end, s.x) for s in sheet.strips]) }
+    pages
+}
+
+test "columns fill the page and are made equal where their rows end" {
+    // Three rows fit a column of 350: 100, and 110 for each one after it.
+    let rows = plain_rows(10)
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 10 }, true)
+    // Four rows are left for the second page: two and two, not three and one.
+    let expected: Vec<Vec<TestStrip>> = [
+        [test_strip(0, 3, 0), test_strip(3, 6, 1000)],
+        [test_strip(6, 8, 0), test_strip(8, 10, 1000)],
+    ]
+    assert test_strips(rows, sets, 350) == expected
+    let (_, spots) = paginate(rows, sets, 350)
+    assert spots[3].top == 0
+    assert spots[5].bottom == 320
+    assert spots[7].bottom == 210
+    assert spots[8].top == 0
+    assert spots[9].bottom == 210
+
+    // A block that does not ask for equal columns fills them in order.
+    let rows = plain_rows(4)
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 4 }, false)
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 3, 0), test_strip(3, 4, 1000)]]
+    assert test_strips(rows, sets, 350) == expected
+
+    // A forced cut of the page ends the columns as the end of the block does.
+    let rows = plain_rows(5)
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 5 }, true)
+    rows[4].cut = .Page
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 2, 0), test_strip(2, 4, 1000)], [test_strip(4, 5, 0)]]
+    assert test_strips(rows, sets, 350) == expected
+    let rows = plain_rows(5)
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 5 }, false)
+    rows[4].cut = .Page
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 3, 0), test_strip(3, 4, 1000)], [test_strip(4, 5, 0)]]
+    assert test_strips(rows, sets, 350) == expected
+}
+
+test "columns are cut only where a cut is permitted" {
+    let rows = plain_rows(3)
+    rows[2].cut = .Forbidden
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 3 }, true)
+    // The last two rows stay together, so the least height is theirs.
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 1, 0), test_strip(1, 3, 1000)]]
+    assert test_strips(rows, sets, 350) == expected
+
+    // A forced cut between columns, and one of the page.
+    let rows = plain_rows(4)
+    rows[1].cut = .Column
+    rows[3].cut = .Page
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 4 }, true)
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 1, 0), test_strip(1, 3, 1000)], [test_strip(3, 4, 0)]]
+    assert test_strips(rows, sets, 350) == expected
+}
+
+test "columns start under what is above them and end above what follows" {
+    let rows = plain_rows(6)
+    let sets = put_in_columns(mut rows, RowRange { start: 1, end: 5 }, true)
+    let (sheets, spots) = paginate(rows, sets, 1000)
+    assert sheets.len() == 1
+    // The margin above the first row of the columns is above all of them.
+    assert spots[1].top == 110
+    assert spots[2].bottom == 320
+    assert spots[3].top == 110
+    assert spots[4].bottom == 320
+    assert spots[5].top == 330
+    assert spots[5].bottom == 430
+
+    // With 320 used, what is left of the page holds no row of 100: the
+    // columns start the next page.
+    let rows = plain_rows(6)
+    let sets = put_in_columns(mut rows, RowRange { start: 3, end: 6 }, true)
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 3, 0)], [test_strip(3, 5, 0), test_strip(5, 6, 1000)]]
+    assert test_strips(rows, sets, 350) == expected
+    // If no cut is permitted above them, they stay and overflow: each
+    // column takes its rows up to the first permitted cut.
+    for index in 1..4 { rows[index].cut = .Forbidden }
+    let (sheets, _) = paginate(rows, sets, 350)
+    assert sheets[0].rows == RowRange { start: 0, end: 5 }
+    assert sheets[0].overfull
+}
+
+test "a row taller than its column overflows and says so" {
+    let rows: Vec<Row> = [plain_row(100, .Allowed), plain_row(500, .Allowed), plain_row(100, .Allowed)]
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 3 }, true)
+    let (sheets, spots) = paginate(rows, sets, 350)
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 1, 0), test_strip(1, 2, 1000)], [test_strip(2, 3, 0)]]
+    assert test_strips(rows, sets, 350) == expected
+    assert sheets[0].overfull
+    assert spots[1].top == 0
+    assert spots[1].bottom == 500
+}
+
+/// Three rows in two columns, with the margin above each.
+priv fn rows_with_margins(margins: [i64], heights: [i64], second: Cut) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for index in 0..3 { rows.push(Row { margin: margins[index], ..plain_row(heights[index], .Allowed) }) }
+    rows[1].cut = second
+    rows
+}
+
+test "rows with negative margins are shared between columns" {
+    // The second row ends above the end of the first, and may not be cut
+    // from it. A column with room for the two is as tall as the first
+    // alone, and then the third fits under the second.
+    let rows = rows_with_margins([0, -200, 0], [300, 100, 100], .Forbidden)
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 3 }, true)
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 3, 0)]]
+    assert test_strips(rows, sets, 1000) == expected
+
+    // Each row lies over most of the one above it. Two of them take 110
+    // and three take 120, so 110 is enough for two columns, though the
+    // rows are 150 for each column if nothing is taken back.
+    let rows = rows_with_margins([-90, -90, -90], [100, 100, 100], .Allowed)
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 3 }, true)
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 2, 0), test_strip(2, 3, 1000)]]
+    assert test_strips(rows, sets, 1000) == expected
+}
+
+test "what a block has above and under its columns is outside them" {
+    let rows = plain_rows(4)
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 4 }, true)
+    // 30 of border and padding above the block's first row, 7 of which is
+    // of a box inside the columns. 20 under its last row, 5 of it inside.
+    rows[0].lead = 30
+    sets[0].lead = 23
+    rows[3].trail = 20
+    sets[0].trail = 5
+    let (sheets, spots) = paginate(rows, sets, 1000)
+    // The first column: 7 + 100, then 10 + 100. The second: 100, then 10 + 100 + 5.
+    assert spots[0].top == 0
+    assert spots[0].content == 30
+    assert spots[1].bottom == 240
+    assert spots[2].top == 23
+    assert spots[2].content == 23
+    assert spots[3].bottom == 238
+    assert sheets[0].strips[1].floor == 240
+    assert sheets[0].strips[1].bottom == 255
+}
+
+test "a table that continues in a column starts with its header rows again" {
+    // A header and five rows of 100, with no margins. Each column of 300
+    // holds a header and two rows.
+    let rows = plain_rows(6)
+    for index in 0..rows.len() {
+        rows[index].margin = 0
+        rows[index].header = index == 0
+        if index > 0 { rows[index].repeat = .Some(RowRange { start: 0, end: 1 }) }
+    }
+    rows[1].cut = .Forbidden
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 6 }, false)
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 3, 0), test_strip(3, 5, 1000)], [test_strip(5, 6, 0)]]
+    assert test_strips(rows, sets, 300) == expected
+    let (_, spots) = paginate(rows, sets, 300)
+    assert spots[3] == Spot { top: 0, content: 100, bottom: 200 }
+}
+
+test "what was placed after the last permitted cut is on the next page" {
+    let rows = plain_rows(4)
+    rows[2].cut = .Forbidden
+    rows[3].cut = .Forbidden
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 1, 0)], [test_strip(1, 4, 0)]]
+    assert test_strips(rows, [], 350) == expected
+    let (_, spots) = paginate(rows, [], 350)
+    assert spots[1] == Spot { top: 0, content: 0, bottom: 100 }
+}
+
+test "a forced cut of the page ends the columns after a row that is too tall" {
+    let rows: Vec<Row> = [plain_row(500, .Allowed), plain_row(100, .Page)]
+    let sets = put_in_columns(mut rows, RowRange { start: 0, end: 2 }, true)
+    let expected: Vec<Vec<TestStrip>> = [[test_strip(0, 1, 0)], [test_strip(1, 2, 0)]]
+    assert test_strips(rows, sets, 350) == expected
+}

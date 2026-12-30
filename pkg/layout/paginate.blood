@@ -1,0 +1,407 @@
+/// Cuts the rows of the body into pages and columns: sections 8.2, 8.3 and 8.5
+/// of `LAYOUT.md`.
+///
+/// Lengths wrap when a style sheet asks for absurd ones, so that no document
+/// can stop the program here.
+namespace pmd.layout
+
+@derive(Copy, Eq, Show)
+priv enum Cut {
+    Allowed
+    Forbidden
+    /// The row starts a column: section 8.5.
+    Column
+    /// The row starts a page.
+    Page
+}
+
+/// Rows from `start` up to `end`, which is the first one after them.
+@derive(Copy, Eq, Show)
+priv struct RowRange { start: u64, end: u64 }
+
+/// A strip of the column that is never split: a line of text, a table row or
+/// an empty block.
+priv struct Row {
+    /// Space above, dropped while nothing on the page has height yet.
+    margin: i64
+    /// Top borders and padding of the boxes that start at this row.
+    lead: i64
+    height: i64
+    /// Bottom padding and borders of the boxes that end at this row.
+    trail: i64
+    /// Whether the column may be cut just above this row.
+    cut: Cut
+    /// Items positioned horizontally on the page and vertically from the row's top.
+    items: Vec<Item>
+    /// For a line of text, how far its baseline is below the row's top.
+    baseline: Option<i64>
+    /// A header row of a table, which is painted again wherever the table continues.
+    header: bool
+    /// For a table's other rows, the header rows to repeat above a row that
+    /// starts a page or a column.
+    repeat: Option<RowRange>
+    /// The block whose columns the row is in, by its place in `Flow.columns`.
+    columns: Option<u64>
+}
+
+/// The columns of a block: section 8.5.
+@derive(Copy)
+priv struct Columns {
+    count: u64
+    /// From the start of one column to the start of the next.
+    step: i64
+    /// Whether the columns are made equal where the block ends.
+    balance: bool
+    /// The rows of the block, with those of the blocks that take all its columns.
+    rows: RowRange
+    /// What of the first row's lead is above the columns: the top borders and
+    /// padding of the block, and of the boxes around it that start with it.
+    lead: i64
+    /// What of the last row's trail is in the last column: the bottom padding
+    /// and borders of the boxes inside the block that end with it.
+    trail: i64
+}
+
+/// The margin above a row, given the height already used on its page. Section
+/// 8.3: margins are dropped until something on the page has height.
+priv fn top_margin(row: Row, used: i64) -> i64 {
+    if used > 0 { row.margin } else { 0 }
+}
+
+/// The height of the header rows that are painted again above row `index`,
+/// if a page starts with it.
+@overflow(wrap)
+priv fn repeated_height(rows: [Row], index: u64) -> i64 {
+    let .Some(header) = rows[index].repeat else { return 0 }
+    let height: i64 = 0
+    for at in header.start..header.end { height += rows[at].height }
+    height
+}
+
+/// Where a row is on its page, down from the top of the page's content area.
+@derive(Copy, Eq, Show)
+priv struct Spot {
+    /// Where the row starts, under the margin above it. For the first row of
+    /// a block with columns, that is above what the block has over its columns.
+    top: i64
+    /// Where the row's own height starts.
+    content: i64
+    bottom: i64
+}
+
+/// Rows of a page that follow each other downward: rows as wide as the page
+/// allows, or one column of a block with columns.
+@derive(Copy)
+priv struct Strip {
+    rows: RowRange
+    /// How far right of where they were laid out the rows are.
+    x: i64
+    /// The block whose column this is.
+    columns: Option<u64>
+    /// For a column: where the tallest of the columns beside it ends.
+    floor: i64
+    /// For a column: where the columns end, with what the block has under them.
+    bottom: i64
+}
+
+/// The rows of one page.
+priv struct Sheet {
+    rows: RowRange
+    /// Whether something on the page is taller than the page allows.
+    overfull: bool
+    /// In reading order.
+    strips: Vec<Strip>
+}
+
+/// A row's lead and trail, less what a block with columns has above and
+/// under its columns.
+@overflow(wrap)
+priv fn lead_and_trail(rows: [Row], sets: [Columns], index: u64) -> (i64, i64) {
+    let lead = rows[index].lead
+    let trail = rows[index].trail
+    let .Some(id) = rows[index].columns else { return (lead, trail) }
+    let set = sets[id]
+    let above: i64 = if set.rows.start == index { set.lead } else { 0 }
+    (lead - above, if set.rows.end - 1 == index { set.trail } else { trail })
+}
+
+/// One column, filled.
+@derive(Copy)
+priv struct FilledColumn {
+    rows: RowRange
+    /// How tall its rows are together.
+    extent: i64
+    /// Whether that is taller than the column may be.
+    over: bool = false
+    /// Whether a forced cut of the page ends it.
+    page: bool = false
+    /// The least height above the one it was filled for at which it would
+    /// take more rows.
+    more: Option<i64> = .None
+}
+
+/// The height row `index` takes in the column that starts with row `start`,
+/// under rows that take `used` of it.
+@overflow(wrap)
+priv fn height_in_column(rows: [Row], sets: [Columns], start: u64, index: u64, used: i64) -> i64 {
+    let (lead, trail) = lead_and_trail(rows, sets, index)
+    // The margin above a column's first row is dropped, and a table that
+    // continues in the column starts with its header rows again.
+    let above = if index == start {
+        repeated_height(rows, index)
+    } else {
+        top_margin(rows[index], used)
+    }
+    above + lead + rows[index].height + trail
+}
+
+/// Section 8.5: fills a column of height `room` with rows from `start`, of
+/// those before `limit`, as section 8.2 fills a page.
+@overflow(wrap)
+priv fn fill_column(rows: [Row], sets: [Columns], start: u64, limit: u64, room: i64) -> FilledColumn {
+    let used: i64 = 0
+    // The last permitted cut so far, and how tall the rows before it are.
+    let best: Option<FilledColumn> = .None
+    let next = start
+    loop {
+        let with = used + height_in_column(rows, sets, start, next, used)
+        if with > room { break }
+        used = with
+        next += 1
+        let so_far = FilledColumn { rows: RowRange { start, end: next }, extent: used }
+        if next == limit { return so_far }
+        match rows[next].cut {
+            .Page => return FilledColumn { page: true, ..so_far }
+            .Column => return so_far
+            .Allowed => { best = .Some(so_far) }
+            .Forbidden => {}
+        }
+    }
+    // The rows up to the next cut that is not forbidden: what a taller
+    // column would take, and what this one takes if nothing fits it. A row
+    // with a negative margin can end above the one before it, so a column
+    // has room for them all only if it has room for the lowest.
+    let reach = used
+    let to = next
+    let lowest = used
+    loop {
+        reach += height_in_column(rows, sets, start, to, reach)
+        lowest = std.num.max(lowest, reach)
+        to += 1
+        if to == limit || rows[to].cut != .Forbidden { break }
+    }
+    if best is .Some(column) { return FilledColumn { more: .Some(lowest), ..column } }
+    FilledColumn {
+        rows: RowRange { start, end: to },
+        extent: reach,
+        over: true,
+        page: to < limit && rows[to].cut == .Page,
+        more: .Some(lowest),
+    }
+}
+
+/// Fills up to `count` columns of height `room`, one after the other, with
+/// the rows of `range`.
+priv fn fill_columns(
+    rows: [Row],
+    sets: [Columns],
+    range: RowRange,
+    count: u64,
+    room: i64,
+) -> Vec<FilledColumn> {
+    let filled: Vec<FilledColumn> = []
+    let at = range.start
+    while at < range.end && filled.len() < count {
+        let column = fill_column(rows, sets, at, range.end, room)
+        at = column.rows.end
+        filled.push(column)
+        if column.page { break }
+    }
+    filled
+}
+
+/// Section 8.5: the columns of the least height, of at most `room`, that
+/// take all the rows of `range` with none of them taller than that height.
+@overflow(wrap)
+priv fn balanced_columns(
+    rows: [Row],
+    sets: [Columns],
+    range: RowRange,
+    count: u64,
+    room: i64,
+) -> Option<Vec<FilledColumn>> {
+    // The tallest column is at least as tall as the rows are on average,
+    // less what their negative margins take back.
+    let total: i64 = 0
+    for index in range.start..range.end {
+        total += rows[index].height + std.num.min(rows[index].margin, 0)
+    }
+    let height = std.num.max(total, 0) / count.to_i64()
+    while height <= room {
+        let filled = fill_columns(rows, sets, range, count, height)
+        let all = filled.len() > 0 && filled[filled.len() - 1].rows.end == range.end
+        // Up to the least height at which a column takes more, which is
+        // above this one, nothing changes.
+        let least: Option<i64> = .None
+        for column in filled {
+            if column.over { all = false }
+            if column.more is .Some(more) { least = .Some(std.num.min(least ?? more, more)) }
+        }
+        if all { return .Some(filled) }
+        height = least?
+    }
+    .None
+}
+
+/// Cuts the rows into pages, sections 8.2 and 8.5. Returns the rows of each
+/// page, and where each row is on its page.
+@overflow(wrap)
+priv fn paginate(rows: [Row], sets: [Columns], height: i64) -> (Vec<Sheet>, Vec<Spot>) {
+    let count = rows.len()
+    let spots: Vec<Spot> = Vec.filled(count, Spot { top: 0, content: 0, bottom: 0 })
+    // For each row, where the rows that follow each other in the same
+    // columns, or in none, end.
+    let run_end: Vec<u64> = Vec.filled(count, count)
+    let above_last = count.saturating_sub(1)
+    while above_last > 0 {
+        above_last -= 1
+        run_end[above_last] = if rows[above_last + 1].columns == rows[above_last].columns {
+            run_end[above_last + 1]
+        } else {
+            above_last + 1
+        }
+    }
+
+    let sheets: Vec<Sheet> = []
+    let start: u64 = 0
+    while start < count {
+        let strips: Vec<Strip> = []
+        let used: i64 = 0
+        let overfull = false
+        // The last permitted cut so far at which the content fits.
+        let best: Option<u64> = .None
+        let next = start
+        let end = count
+        loop {
+            if next == count {
+                end = next
+                break
+            }
+            if next > start {
+                let cut = rows[next].cut
+                // What overflows the page ends at the first permitted cut.
+                if cut == .Page || overfull && cut != .Forbidden {
+                    end = next
+                    break
+                }
+                if cut != .Forbidden { best = .Some(next) }
+            }
+            let top = used + top_margin(rows[next], used)
+            let .Some(id) = rows[next].columns else {
+                // A table that continues on this page starts with its header rows again.
+                let repeated: i64 = if next == start { repeated_height(rows, next) } else { 0 }
+                let content = top + repeated + rows[next].lead
+                let bottom = content + rows[next].height + rows[next].trail
+                if bottom > height && !overfull {
+                    if best is .Some(cut) {
+                        end = cut
+                        break
+                    }
+                    overfull = true
+                }
+                spots[next] = Spot { top, content, bottom }
+                let last = strips.len()
+                if last > 0 && strips[last - 1].columns.is_none() && strips[last - 1].rows.end == next {
+                    strips[last - 1].rows.end = next + 1
+                } else {
+                    let row = RowRange { start: next, end: next + 1 }
+                    strips.push(Strip { rows: row, x: 0, columns: .None, floor: 0, bottom: 0 })
+                }
+                used = bottom
+                next += 1
+                continue
+            }
+
+            // Section 8.5: the columns of a block, from here to the end of
+            // the page, or to where the rows that are in them end.
+            let set = sets[id]
+            let limit = run_end[next]
+            let last = set.rows.end - 1
+            let above: i64 = if set.rows.start == next { set.lead } else { 0 }
+            let below: i64 = if rows[last].columns == .Some(id) { rows[last].trail - set.trail } else { 0 }
+            let room = height - top - above - below
+            let filled = fill_columns(rows, sets, RowRange { start: next, end: limit }, set.count, room)
+            let reached = next
+            let over = false
+            let cut = false
+            for column in filled {
+                reached = column.rows.end
+                over = over || column.over
+                cut = column.page
+            }
+            if over && !overfull {
+                if best is .Some(before) {
+                    end = before
+                    break
+                }
+                overfull = true
+            }
+            // The columns before a block that takes all of them are made
+            // equal. So are the block's last ones and those that a forced
+            // cut of the page ends, if the block asks for that.
+            let spanned = reached == limit && limit < set.rows.end
+            if (reached == limit || cut) && !over && (spanned || set.balance) {
+                let taken = RowRange { start: next, end: reached }
+                match move balanced_columns(rows, sets, taken, set.count, room) {
+                    .Some(equal) => { filled = move equal }
+                    .None => {}
+                }
+            }
+            let tallest: Option<i64> = .None
+            for column in filled {
+                tallest = .Some(std.num.max(tallest ?? column.extent, column.extent))
+            }
+            let column_top = top + above
+            let floor = column_top + (tallest ?? 0)
+            let bottom = if reached == set.rows.end { floor + below } else { floor }
+            for number in 0..filled.len() {
+                let column = filled[number]
+                let y = column_top
+                for index in column.rows.start..column.rows.end {
+                    let (lead, trail) = lead_and_trail(rows, sets, index)
+                    let row_top = y
+                    let repeated: i64 = 0
+                    if index == column.rows.start {
+                        repeated = repeated_height(rows, index)
+                    } else {
+                        row_top += top_margin(rows[index], y - column_top)
+                    }
+                    let content = row_top + repeated + lead
+                    y = content + rows[index].height + trail
+                    if index == next { row_top = top }
+                    spots[index] = Spot { top: row_top, content, bottom: y }
+                }
+                let x = number.to_i64() * set.step
+                strips.push(Strip { rows: column.rows, x, columns: .Some(id), floor, bottom })
+            }
+            used = bottom
+            next = reached
+            if reached < limit {
+                // The page ends in the block's columns.
+                end = reached
+                break
+            }
+        }
+        // What was placed after the cut is of the next page.
+        let kept: Vec<Strip> = []
+        for strip in strips {
+            let rows_end = std.num.min(strip.rows.end, end)
+            if strip.rows.start < rows_end {
+                kept.push(Strip { rows: RowRange { start: strip.rows.start, end: rows_end }, ..strip })
+            }
+        }
+        sheets.push(Sheet { rows: RowRange { start, end }, overfull, strips: kept })
+        start = end
+    }
+    (sheets, spots)
+}
