@@ -1,0 +1,178 @@
+namespace pmd.layout
+
+priv fn empty_document() -> pmd.Document {
+    pmd.Document {
+        major: 0
+        minor: 1
+        meta: []
+        body: []
+        definitions: []
+        style: .None
+        assets: []
+        layout: .None
+        form: .None
+        comments: .None
+        signature: .None
+    }
+}
+
+/// The style of a block with nothing around it but these margins.
+priv fn style_with_margins(mut flow: Flow, top: i64, bottom: i64) -> pmd.style.Style {
+    let style = enter_plain(mut flow, "section")
+    flow.cascade.leave()
+    style.margin = pmd.style.Sides { top: .Some(top), bottom: .Some(bottom), start: .Some(0), end: .Some(0) }
+    style
+}
+
+const TEST_AREA: Area = Area { x: 100, width: 1000 }
+
+/// Adds a block that holds one row of 100.
+priv fn add_block(mut flow: Flow, previous_bottom: Option<i64>, style: pmd.style.Style) fails { pmd.Error } {
+    separate_blocks(mut flow, previous_bottom, style)
+    let open = open_box(mut flow, 1, style, TEST_AREA)?
+    emit_row(mut flow, 100, [], .None)
+    close_box(mut flow, style, move open)
+}
+
+test "neighbours are separated by the larger of their margins" {
+    let doc = empty_document()
+    let fonts = Fonts { faces: [] }
+    let sheet = pmd.style.Stylesheet.new(.None)?
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let flow = new_flow(doc, fonts, sheet, new_shaper(), refs)
+    let small = style_with_margins(mut flow, 10, 20)
+    let large = style_with_margins(mut flow, 30, 5)
+    add_block(mut flow, .None, small)?
+    add_block(mut flow, small.margin.bottom, large)?
+    add_block(mut flow, large.margin.bottom, small)?
+    // The first block has no margin above it.
+    assert [row.margin for row in flow.rows] == [0i64, 30, 10]
+}
+
+test "a box and its first child share what is above them" {
+    let doc = empty_document()
+    let fonts = Fonts { faces: [] }
+    let sheet = pmd.style.Stylesheet.new(.None)?
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let flow = new_flow(doc, fonts, sheet, new_shaper(), refs)
+    let outer = style_with_margins(mut flow, 40, 0)
+    outer.padding = pmd.style.Sides { top: 7, bottom: 3, start: 5, end: 5 }
+    outer.background = .Some(pmd.Rgb { r: 1, g: 2, b: 3 })
+    let inner = style_with_margins(mut flow, 10, 0)
+    inner.padding = pmd.style.Sides { top: 2, bottom: 1, start: 0, end: 0 }
+    separate_blocks(mut flow, .Some(15), outer)
+    flow.id = .Some("outer")
+    let open = open_box(mut flow, 1, outer, TEST_AREA)?
+    assert open.inner == Area { x: 105, width: 990 }
+    add_block(mut flow, .None, inner)?
+    add_block(mut flow, .Some(0), inner)?
+    close_box(mut flow, outer, move open)
+
+    assert flow.rows.len() == 2
+    // The child's margin is not above it, and both paddings are.
+    assert flow.rows[0].margin == 40
+    assert flow.rows[0].lead == 9
+    assert flow.rows[0].items == [.Anchor { x: 100, y: -9, id: "outer" }]
+    assert flow.rows[1].margin == 10
+    assert flow.rows[1].trail == 4
+    assert flow.decos.len() == 1
+    assert flow.decos[0].rows == RowRange { start: 0, end: 2 }
+    assert flow.decos[0].lead_before == 0
+    assert flow.decos[0].trail_before == 1
+    assert flow.decos[0].width == 1000
+}
+
+test "an empty box takes its place in the column" {
+    let doc = empty_document()
+    let fonts = Fonts { faces: [] }
+    let sheet = pmd.style.Stylesheet.new(.None)?
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let flow = new_flow(doc, fonts, sheet, new_shaper(), refs)
+    let style = style_with_margins(mut flow, 0, 0)
+    style.break_inside_avoid = true
+    style.width = .Length(600)
+    style.margin.start = .None
+    style.margin.end = .None
+    let open = open_box(mut flow, 1, style, TEST_AREA)?
+    // A box with a width and `auto` on both sides is centred.
+    assert open.inner == Area { x: 300, width: 600 }
+    close_box(mut flow, style, move open)
+    assert flow.rows.len() == 1
+    assert flow.rows[0].height == 0
+    assert flow.avoid.is_empty()
+}
+
+test "rows are kept together where a box asks for it" {
+    let doc = empty_document()
+    let fonts = Fonts { faces: [] }
+    let sheet = pmd.style.Stylesheet.new(.None)?
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let flow = new_flow(doc, fonts, sheet, new_shaper(), refs)
+    let plain = style_with_margins(mut flow, 0, 0)
+    let whole = plain.clone()
+    whole.break_inside_avoid = true
+    let before = plain.clone()
+    before.break_before = .Page
+    let apart = plain.clone()
+    apart.break_before = .Column
+    add_block(mut flow, .None, plain)?
+    let open = open_box(mut flow, 1, whole, TEST_AREA)?
+    add_block(mut flow, .None, plain)?
+    add_block(mut flow, .None, plain)?
+    emit_row(mut flow, 100, [], .Some(true))
+    close_box(mut flow, whole, move open)
+    add_block(mut flow, .None, plain)?
+    emit_row(mut flow, 100, [], .Some(true))
+    emit_row(mut flow, 100, [], .Some(false))
+    add_block(mut flow, .None, before)?
+    // Outside a block with columns, `column` asks for nothing.
+    add_block(mut flow, .None, apart)?
+    let cuts: Vec<Cut> = [row.cut for row in flow.rows]
+    assert cuts == [
+        Cut.Allowed, Cut.Allowed, Cut.Forbidden, Cut.Forbidden, Cut.Allowed, Cut.Allowed, Cut.Forbidden, Cut.Page,
+        Cut.Allowed,
+    ]
+}
+
+test "a block with columns gives its content the width of one" {
+    let doc = empty_document()
+    let fonts = Fonts { faces: [] }
+    let sheet = pmd.style.Stylesheet.new(.None)?
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let flow = new_flow(doc, fonts, sheet, new_shaper(), refs)
+    let columns = style_with_margins(mut flow, 0, 0)
+    columns.column_count = 3
+    columns.column_gap = .Some(50)
+    columns.padding = pmd.style.Sides { top: 8, bottom: 6, start: 0, end: 0 }
+    let padded = style_with_margins(mut flow, 0, 0)
+    padded.padding = pmd.style.Sides { top: 2, bottom: 1, start: 0, end: 0 }
+    let across = padded.clone()
+    across.column_span_all = true
+
+    let open = open_box(mut flow, 1, columns, TEST_AREA)?
+    assert open.inner == Area { x: 100, width: 300 }
+    let span = flow.span.take()
+    assert span == .Some(TEST_AREA)
+    add_block(mut flow, .None, padded)?
+    let set = flow.set
+    assert child_area(mut flow, padded, open.inner, span) == open.inner
+    assert flow.set == .Some(0)
+    assert child_area(mut flow, across, open.inner, span) == TEST_AREA
+    assert flow.set == .None
+    add_block(mut flow, .None, across)?
+    flow.set = set
+    add_block(mut flow, .None, padded)?
+    assert (try open_box(mut flow, 7, columns, TEST_AREA)).err() is .Some(error) && error.code == "nested-columns"
+    close_box(mut flow, columns, move open)
+
+    assert flow.set == .None
+    let set = flow.columns[0]
+    assert set.step == 350
+    assert set.rows == RowRange { start: 0, end: 3 }
+    // The block's own padding is above its columns and under them, and that
+    // of its first and last child is in them.
+    assert set.lead == 8
+    assert set.trail == 1
+    assert flow.rows[2].trail == 7
+    assert [row.columns.is_some() for row in flow.rows] == [true, false, true]
+}

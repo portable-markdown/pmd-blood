@@ -1,0 +1,357 @@
+/// The flow of the body: one continuous column of rows, and the boxes of the
+/// blocks they are in. Sections 4, 8.1 and 8.5 of `LAYOUT.md`.
+///
+/// An error ends layout, so the code returns early without restoring the
+/// cascade or the other state it was in the middle of changing.
+///
+/// Lengths wrap when a style sheet asks for absurd ones, so that no document
+/// can stop the program here.
+namespace pmd.layout
+
+/// The background and borders of one box, which may span several rows and pages.
+priv struct Deco {
+    rows: RowRange
+    x: i64
+    width: i64
+    /// How much of the first row's lead belongs to enclosing boxes.
+    lead_before: i64
+    /// How much of the last row's trail belongs to boxes inside this one.
+    trail_before: i64
+    background: Option<pmd.Rgb>
+    borders: Borders
+    padding_bottom: i64
+    /// The block whose columns the box is in.
+    columns: Option<u64>
+}
+
+/// The first row of a block that has a `page-label`.
+@derive(Copy)
+priv struct LabelStart { row: u64, label: pmd.style.PageLabel }
+
+/// The id a page reference names, and the line of the reference.
+priv struct WantedId { id: str, line: u64 }
+
+/// A comment that is about a block.
+priv struct Note {
+    /// The line the block starts on.
+    block: u64
+    /// Its place among the comments, from zero.
+    comment: u64
+    /// The passage of the block it is about, if it names one.
+    quote: Option<str>
+    /// The line of the comment.
+    line: u64
+}
+
+/// Lays the body out as one continuous column of rows.
+priv struct Flow {
+    doc: view pmd.Document
+    fonts: view Fonts
+    cascade: pmd.style.Cascade
+    shaper: Shaper
+    images: Images
+    rows: Vec<Row>
+    decos: Vec<Deco>
+    /// The blocks that have columns, in the order they start in.
+    columns: Vec<Columns>
+    /// The block whose columns the next row is in.
+    set: Option<u64>
+    /// For the children of a block with columns, about to be laid out: the
+    /// area of a child that takes all the columns.
+    span: Option<Area>
+    warnings: Vec<pmd.Error>
+    /// Collapsed margin waiting for the next row.
+    margin: i64
+    /// Top borders and padding waiting for the next row.
+    lead: i64
+    /// The strongest `break-before` of the blocks that start at the next row.
+    before: pmd.style.Break
+    /// The strongest `break-after` of the blocks that ended at the last row.
+    after: pmd.style.Break
+    /// For each open `break-inside: avoid` box, whether it has a row yet.
+    avoid: Vec<bool>
+    /// The first row of each block that has a `page-label`, in body order.
+    labels: Vec<LabelStart>
+    /// The label each page reference shows, by the id it names.
+    refs: view std.BTreeMap<str, str>
+    /// The id each page reference names, with the line of the reference.
+    wanted: Vec<WantedId>
+    /// The id of the block about to be laid out as a box.
+    id: Option<str>
+    /// The lines that the headings of the body start on, in order.
+    headings: Vec<u64>
+    /// The number of the heading about to be laid out as a box.
+    heading: Option<u64>
+    /// The comments that name a block, in the order of the blocks.
+    notes: Vec<Note>
+    /// The comments about the block about to be laid out as a box.
+    pinned: Vec<u64>
+    /// The quoted passages still to be found in the text being gathered.
+    quotes: Vec<Note>
+    /// The line of the block whose text is being gathered.
+    line: u64
+}
+
+priv fn new_flow(
+    doc: pmd.Document,
+    fonts: Fonts,
+    sheet: pmd.style.Stylesheet,
+    move shaper: Shaper,
+    refs: std.BTreeMap<str, str>,
+) -> Flow from { doc, fonts, sheet, refs } {
+    let notes: Vec<Note> = []
+    let comments = doc.comment_list()
+    for comment in 0..comments.len() {
+        if comments[comment].at_line() is .Some(line) {
+            let quote = comments[comment].quote.clone()
+            notes.push(Note { block: doc.body_line(line), comment, quote, line: comments[comment].line })
+        }
+    }
+    notes.sort_by_key { note => note.block }
+    Flow {
+        doc
+        fonts
+        cascade: pmd.style.Cascade.new(sheet)
+        shaper
+        images: Images { list: [] }
+        rows: []
+        decos: []
+        columns: []
+        set: .None
+        span: .None
+        warnings: []
+        margin: 0
+        lead: 0
+        before: .Auto
+        after: .Auto
+        avoid: []
+        labels: []
+        refs
+        wanted: []
+        id: .None
+        headings: [heading.line for heading in doc.heading_list()]
+        heading: .None
+        notes
+        pinned: []
+        quotes: []
+        line: 0
+    }
+}
+
+/// Enters an element with these attributes, and gives its style.
+priv fn enter_element(mut flow: Flow, name: str, attrs: pmd.Attrs) -> pmd.style.Style {
+    let id: Option<view str> = .None
+    if attrs.id is .Some(own) { id = .Some(own) }
+    flow.cascade.enter(pmd.style.Element { name, id, classes: attrs.classes })
+}
+
+/// Enters an element that has no attributes, and gives its style.
+priv fn enter_plain(mut flow: Flow, name: str) -> pmd.style.Style {
+    flow.cascade.enter(pmd.style.Element { name, id: .None, classes: [] })
+}
+
+/// The error for a problem in what starts on `line`.
+priv fn problem_at(line: u64, move problem: Problem) -> pmd.Error {
+    pmd.Error.new(line, move problem.code, move problem.message)
+}
+
+/// Adds a row and returns its index. `inside` is set for a row that
+/// continues a block (the second and later lines of a text block or rows
+/// of a table), and says whether the block allows a cut above it.
+priv fn emit_row(mut flow: Flow, height: i64, move items: Vec<Item>, inside: Option<bool>) -> u64 {
+    let inside_avoid = false
+    for has_row in flow.avoid { inside_avoid = inside_avoid || has_row }
+    let cut: Cut = match inside {
+        .Some(allowed) => if allowed && !inside_avoid { .Allowed } else { .Forbidden }
+        .None => match std.num.max(flow.before, flow.after) {
+            .Page => .Page
+            .Column => .Column
+            .Avoid => .Forbidden
+            .Auto => if inside_avoid { .Forbidden } else { .Allowed }
+        }
+    }
+    for index in 0..flow.avoid.len() { flow.avoid[index] = true }
+    flow.rows.push(Row {
+        margin: flow.margin
+        lead: flow.lead
+        height
+        trail: 0
+        cut
+        items
+        baseline: .None
+        header: false
+        repeat: .None
+        columns: flow.set
+    })
+    flow.margin = 0
+    flow.lead = 0
+    flow.before = .Auto
+    flow.after = .Auto
+    flow.rows.len() - 1
+}
+
+/// Puts items before those that a row has.
+priv fn put_first(mut row: Row, move items: Vec<Item>) {
+    items.append_move(std.mem.take(mut row.items))
+    row.items = move items
+}
+
+/// Section 8.5: a block that is in no column asks for nothing with
+/// `column`. Called while `flow.set` is what the block itself is in.
+priv fn asked_break(flow: Flow, value: pmd.style.Break) -> pmd.style.Break {
+    if value == .Column && flow.set.is_none() { .Auto } else { value }
+}
+
+/// A box whose content is being laid out.
+priv struct OpenBox {
+    /// The area of its content, or of the first of its columns.
+    inner: Area
+    x: i64
+    /// Its width, with its borders and padding.
+    width: i64
+    id: Option<str>
+    heading: Option<u64>
+    pinned: Vec<u64>
+    /// The first of its rows.
+    first: u64
+    /// The lead that waited for the next row before the box, and with it.
+    lead_before: i64
+    lead: i64
+    /// The block whose columns the box is in, before it starts its own.
+    within: Option<u64>
+    /// Its own columns.
+    own: Option<u64>
+}
+
+/// Starts one box: resolves its width, and gives the area of its content.
+/// `close_box` ends it.
+@overflow(wrap)
+priv fn open_box(mut flow: Flow, line: u64, style: pmd.style.Style, area: Area) -> OpenBox fails { pmd.Error } {
+    if style.direction == .Rtl { fail right_to_left(line) }
+    let id = flow.id.take()
+    let heading = flow.heading.take()
+    let pinned = std.mem.take(mut flow.pinned)
+    flow.before = std.num.max(flow.before, asked_break(flow, style.break_before))
+    if style.page_label is .Some(label) { flow.labels.push(LabelStart { row: flow.rows.len(), label }) }
+
+    let (start_edge, end_edge) = side_edges(style)
+    let width = content_width(style, area)
+    let margins = (style.margin.start ?? 0) + (style.margin.end ?? 0)
+    let free = area.width - start_edge - end_edge - margins - width
+    let centred = if style.margin.end.is_some() { free } else { free.div_floor(2) }
+    let x = area.x + (style.margin.start ?? centred)
+    let inner = Area { x: x + start_edge, width }
+    let within = flow.set
+    let own: Option<u64> = .None
+    // Section 8.5: the content of a block with columns is as wide as one column.
+    if style.column_count > 1 {
+        if within.is_some() {
+            fail pmd.Error.new(line, "nested-columns", "a block with columns may not be in the columns of another")
+        }
+        let count = style.column_count.to_i64()
+        let gap = style.gap()
+        let column = std.num.max((width - (count - 1) * gap).div_floor(count), 0)
+        flow.columns.push(Columns {
+            count: style.column_count.to_u64()
+            step: column + gap
+            balance: style.column_balance
+            rows: RowRange { start: 0, end: 0 }
+            lead: 0
+            trail: 0
+        })
+        flow.span = .Some(inner)
+        inner.width = column
+        own = .Some(flow.columns.len() - 1)
+    }
+
+    if style.break_inside_avoid { flow.avoid.push(false) }
+    let lead_before = flow.lead
+    flow.lead += border_width(style.border.top) + style.padding.top
+    flow.set = if own.is_some() { own } else { within }
+    OpenBox {
+        inner
+        x
+        width: start_edge + width + end_edge
+        id
+        heading
+        pinned
+        first: flow.rows.len()
+        lead_before
+        lead: flow.lead
+        within
+        own
+    }
+}
+
+/// Ends a box: marks where it starts, and records its borders and background.
+@overflow(wrap)
+priv fn close_box(mut flow: Flow, style: pmd.style.Style, move open: OpenBox) {
+    if open.own.is_some() {
+        flow.set = open.within
+        flow.span = .None
+    }
+    let first = open.first
+    if flow.rows.len() == first {
+        // An empty box still takes its place in the column.
+        emit_row(mut flow, 0, [], .None)
+    }
+    // Section 4.1: the top corner of the box, where the box starts.
+    let x = open.x
+    let y = open.lead_before - flow.rows[first].lead
+    let marks: Vec<Item> = []
+    match move open.id {
+        .Some(id) => marks.push(.Anchor { x, y, id })
+        .None => {}
+    }
+    if open.heading is .Some(heading) { marks.push(.Heading { x, y, heading }) }
+    for comment in open.pinned { marks.push(.Comment { x, y, width: 0, height: 0, comment }) }
+    if !marks.is_empty() { put_first(mut flow.rows[first], move marks) }
+    let last = flow.rows.len() - 1
+    let trail_before = flow.rows[last].trail
+    flow.rows[last].trail += style.padding.bottom + border_width(style.border.bottom)
+    let rows = RowRange { start: first, end: last + 1 }
+    if open.own is .Some(own) {
+        // What is above the first column and what is in the last one.
+        flow.columns[own].rows = rows
+        if flow.rows[first].columns == .Some(own) { flow.columns[own].lead = open.lead }
+        if flow.rows[last].columns == .Some(own) { flow.columns[own].trail = trail_before }
+    }
+
+    let borders = borders_of(style)
+    if style.background.is_some() || has_borders(borders) {
+        flow.decos.push(Deco {
+            rows
+            x
+            width: open.width
+            lead_before: open.lead_before
+            trail_before
+            background: style.background
+            borders
+            padding_bottom: style.padding.bottom
+            columns: open.within
+        })
+    }
+    if style.break_inside_avoid { flow.avoid.truncate(flow.avoid.len() - 1) }
+    flow.after = std.num.max(flow.after, asked_break(flow, style.break_after))
+}
+
+priv fn right_to_left(line: u64) -> pmd.Error {
+    pmd.Error.new(line, "not-implemented", "right-to-left blocks are not implemented yet")
+}
+
+/// Section 4: neighbours are separated by the larger of their margins, and
+/// a container's first child has no margin above it.
+priv fn separate_blocks(mut flow: Flow, previous_bottom: Option<i64>, style: pmd.style.Style) {
+    if previous_bottom is .Some(bottom) { flow.margin = std.num.max(bottom, style.margin.top ?? 0) }
+}
+
+/// Section 8.5: a child of a block with columns that takes all of them is
+/// laid out in `span`, the block's whole width, and its rows are in no
+/// column. Gives the child's area. The caller restores `flow.set` after it.
+priv fn child_area(mut flow: Flow, style: pmd.style.Style, area: Area, span: Option<Area>) -> Area {
+    if style.column_span_all && span is .Some(whole) {
+        flow.set = .None
+        return whole
+    }
+    area
+}
