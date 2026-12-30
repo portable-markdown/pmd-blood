@@ -1,0 +1,130 @@
+/// Puts a PMD file together from a Markdown file.
+namespace pmd.compile
+
+/// The file that a path is written in, and so what it is relative to.
+@derive(Copy, Eq, Show)
+pub enum Origin { Markdown, Style }
+
+/// Why a file was not read.
+@derive(Eq, Show)
+pub struct Unread { pub why: str }
+
+/// Reads the files that a Markdown file or its style sheet names.
+pub service Files {
+    /// Reads the file at a path, as the Markdown file or the style sheet
+    /// writes it.
+    fn read(origin: Origin, path: str) -> Vec<u8> fails { Unread };
+}
+
+/// What a file that is embedded has to be.
+@derive(Copy, Eq)
+priv enum FileKind { Image, Font }
+
+/// Why a file that is named was not embedded.
+priv struct NotEmbedded { why: str }
+
+/// An embedded file, as its section holds it.
+priv struct Asset { id: str, media_type: str, data: AssetData }
+
+priv enum AssetData {
+    /// For the `utf8` encoding.
+    Text(str)
+    /// For `base64`.
+    Bytes(Vec<u8>)
+}
+
+/// The embedded files of the file being made.
+priv struct Assets {
+    list: Vec<Asset>
+    ids: Set<str>
+    /// The id of the asset for each path, by the file that names the path.
+    of_markdown: Map<str, str>
+    of_style: Map<str, str>
+}
+
+priv fn no_assets() -> Assets { Assets { list: [], ids: Set.new(), of_markdown: Map.new(), of_style: Map.new() } }
+
+priv fn add_asset(mut assets: Assets, move asset: Asset) {
+    assets.ids.insert(asset.id.clone())
+    assets.list.push(asset)
+}
+
+/// An id that no asset has yet, made from a file name.
+priv fn unused_id(assets: Assets, name: str) -> str {
+    let b: [u8] = name
+    let start = b.len()
+    while start > 0 && b[start - 1] != '/' && b[start - 1] != '\\' { start -= 1 }
+    let end = b.len()
+    for at in start..b.len() {
+        if b[at] == '.' { end = at }
+    }
+    let stem = ""
+    for c in b[start..end] {
+        let c = std.text.ascii_lower(c)
+        if std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-' {
+            stem.push_byte(c)
+        } else if (c & 0xc0) != 0x80 {
+            // One hyphen for a character, of however many bytes it is.
+            stem.push("-")
+        }
+    }
+    let id = std.text.trim_matches(stem, "-._")
+    if id.is_empty() { id = "file" }
+    let unique = id.clone()
+    let count: u64 = 1
+    while assets.ids.contains(unique) {
+        count += 1
+        unique = "$id-$count"
+    }
+    unique
+}
+
+/// The id of the asset that holds the file at `path`, which is read and
+/// added if this is the first time it is named.
+priv fn embed_file(
+    mut assets: Assets,
+    origin: Origin,
+    path: str,
+    kind: FileKind,
+) -> str needs { Files } fails { NotEmbedded } {
+    let known = if origin is .Style { assets.of_style.get_cloned(path) } else { assets.of_markdown.get_cloned(path) }
+    if known is .Some(id) { return id.clone() }
+    let bytes = Files.read(origin, path) catch {
+        Unread { why } => fail NotEmbedded { why: "`$path`: $why" }
+    }
+    let family = if kind is .Image { "image/" } else { "font/" }
+    let media_type = media_type(bytes) ?? ""
+    if !media_type.starts_with(family) {
+        let wanted = if kind is .Image { "a PNG, JPEG or SVG image" } else { "a TrueType or OpenType font" }
+        fail NotEmbedded { why: "`$path` is not $wanted" }
+    }
+    let id = unused_id(assets, path)
+    if origin is .Style { assets.of_style.insert(path.clone(), id.clone()) } else { assets.of_markdown.insert(path.clone(), id.clone()) }
+    let svg: Option<str> = if media_type == "image/svg+xml" { svg_text(bytes) } else { .None }
+    let data: AssetData = match move svg {
+        .Some(text) => .Text(text)
+        .None => .Bytes(bytes)
+    }
+    add_asset(mut assets, Asset { id: id.clone(), media_type, data })
+    id
+}
+
+/// An SVG image as text, unless a line of it starts as a section marker
+/// does, which cannot stand in the file as text.
+priv fn svg_text(bytes: [u8]) -> Option<str> {
+    let text = (try std.bytes.to_str(bytes)).ok()?
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if text.starts_with("%PMD:") || text.contains("\n%PMD:") { return .None }
+    .Some(text[..text.rskip_bytes(text.len(), { c => c == '\n' })].clone())
+}
+
+/// What a file is, by how it starts.
+priv fn media_type(bytes: [u8]) -> Option<str> {
+    if bytes.starts_with(b"\x89PNG") { return .Some("image/png") }
+    if bytes.starts_with(b"\xff\xd8\xff") { return .Some("image/jpeg") }
+    if bytes.starts_with(b"\x00\x01\x00\x00") || bytes.starts_with(b"true") { return .Some("font/ttf") }
+    if bytes.starts_with(b"OTTO") { return .Some("font/otf") }
+    let end = bytes.len()
+    if std.bytes.find(bytes, 0, end, b"<svg") < end && bytes.is_valid_utf8() { return .Some("image/svg+xml") }
+    .None
+}

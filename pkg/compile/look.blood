@@ -1,0 +1,421 @@
+/// The style section of a compiled file, and the fonts it names.
+namespace pmd.compile
+
+/// What a built-in font file is called.
+priv struct BuiltInFont { id: str, family: str }
+
+/// The weight and the style of a face.
+priv struct FaceLook { weight: str, slant: str }
+
+/// The faces that text is set in, by their places in the lists below.
+priv const REGULAR: u64 = 0
+priv const ITALIC: u64 = 1
+priv const BOLD: u64 = 2
+priv const BOLD_ITALIC: u64 = 3
+priv const CODE: u64 = 4
+
+/// The faces of the text and that of code.
+priv const LOOKS: [FaceLook; 5] = [
+    FaceLook { weight: "400", slant: "normal" },
+    FaceLook { weight: "400", slant: "italic" },
+    FaceLook { weight: "700", slant: "normal" },
+    FaceLook { weight: "700", slant: "italic" },
+    // Code is in the one face of its font, whatever is around it.
+    FaceLook { weight: "400", slant: "normal" },
+]
+
+/// The font of each face, cut down to Latin text. A file has those that its
+/// text needs, with all of their characters: it can be edited.
+priv const FACES: [BuiltInFont; 5] = [
+    BuiltInFont { id: "serif-regular", family: "Noto Serif" },
+    BuiltInFont { id: "serif-italic", family: "Noto Serif" },
+    BuiltInFont { id: "serif-bold", family: "Noto Serif" },
+    BuiltInFont { id: "serif-bold-italic", family: "Noto Serif" },
+    BuiltInFont { id: "mono-regular", family: "Noto Sans Mono" },
+]
+
+/// The whole fonts that other characters come from: first that of each face,
+/// and then those for every face. A file has only the characters of them that
+/// it uses.
+priv const RESERVE: [BuiltInFont; 9] = [
+    BuiltInFont { id: "serif-regular-extra", family: "Noto Serif Extra" },
+    BuiltInFont { id: "serif-italic-extra", family: "Noto Serif Extra" },
+    BuiltInFont { id: "serif-bold-extra", family: "Noto Serif Extra" },
+    BuiltInFont { id: "serif-bold-italic-extra", family: "Noto Serif Extra" },
+    BuiltInFont { id: "mono-regular-extra", family: "Noto Sans Mono Extra" },
+    BuiltInFont { id: "math", family: "Noto Sans Math" },
+    BuiltInFont { id: "symbols-2", family: "Noto Sans Symbols 2" },
+    BuiltInFont { id: "symbols", family: "Noto Sans Symbols" },
+    BuiltInFont { id: "emoji", family: "Noto Emoji" },
+]
+priv const MATH: u64 = 5
+priv const SYMBOLS_2: u64 = 6
+priv const SYMBOLS: u64 = 7
+priv const EMOJI: u64 = 8
+
+/// Hands the file of a face to `read`. The fonts are large, so none is
+/// copied unless `read` does it.
+priv fn with_face_file<T>(face: u64, read: [u8] -> T) -> T {
+    match face {
+        0 => read(SERIF_REGULAR)
+        1 => read(SERIF_ITALIC)
+        2 => read(SERIF_BOLD)
+        3 => read(SERIF_BOLD_ITALIC)
+        _ => read(MONO_REGULAR)
+    }
+}
+
+/// Hands a file of the reserve to `read`.
+priv fn with_reserve_file<T>(font: u64, read: [u8] -> T) -> T {
+    match font {
+        0 => read(WHOLE_SERIF_REGULAR)
+        1 => read(WHOLE_SERIF_ITALIC)
+        2 => read(WHOLE_SERIF_BOLD)
+        3 => read(WHOLE_SERIF_BOLD_ITALIC)
+        4 => read(WHOLE_MONO_REGULAR)
+        5 => read(WHOLE_MATH)
+        6 => read(WHOLE_SYMBOLS_2)
+        7 => read(WHOLE_SYMBOLS)
+        _ => read(WHOLE_EMOJI)
+    }
+}
+
+/// Whose font one of the reserve is.
+priv struct FontNotice { font: u64, text: str }
+
+/// Whose font each of the reserve is, if it is not of the project of the
+/// faces.
+priv const NOTICES: [FontNotice; 4] = [
+    FontNotice { font: MATH, text: "Copyright 2022 Google LLC. All Rights Reserved." },
+    FontNotice {
+        font: SYMBOLS_2
+        text: "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/symbols)."
+    },
+    FontNotice {
+        font: SYMBOLS
+        text: "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/symbols)."
+    },
+    FontNotice { font: EMOJI, text: "Copyright 2013-2026 Google LLC." },
+]
+
+priv const PAGE_RULE: str = r#"@page { @bottom-center { content: counter(page) " / " counter(pages); font-size: 9pt; color: #666; } }"#
+
+priv const RULES: str = r#"h2 { border-bottom: 0.5pt solid #999; padding-bottom: 2pt; }
+blockquote { color: #444; border-inline-start: 2pt solid #bbb; padding-inline-start: 10pt; margin-inline-start: 0; }
+note { border-inline-start: 2pt solid #2e6e5a; padding: 6pt 10pt; background-color: #eef5f2; }
+note.warning, note.caution { border-inline-start: 2pt solid #a4372d; background-color: #f8eeec; }
+footnote { font-size: 0.9em; }
+a { color: #1a4f8b; }
+th { border-bottom: 0.75pt solid #333; }
+td { border-bottom: 0.5pt solid #ccc; }"#
+
+/// The character that asks for the one before it as an emoji.
+priv const AS_EMOJI: u32 = 0xfe0f
+
+/// A stretch of characters, from the first to the last.
+@derive(Copy)
+priv struct CharSpan { first: u32, last: u32 }
+
+/// The characters that are shown as emoji unless something else is asked
+/// for: the property `Emoji_Presentation` of Unicode up to U+FFFF, and every
+/// picture after it. So are the characters that join emoji or change them.
+priv const EMOJI_SPANS: [CharSpan; 37] = [
+    CharSpan { first: 0x200d, last: 0x200d },
+    CharSpan { first: 0x20e3, last: 0x20e3 },
+    CharSpan { first: 0x231a, last: 0x231b },
+    CharSpan { first: 0x23e9, last: 0x23ec },
+    CharSpan { first: 0x23f0, last: 0x23f0 },
+    CharSpan { first: 0x23f3, last: 0x23f3 },
+    CharSpan { first: 0x25fd, last: 0x25fe },
+    CharSpan { first: 0x2614, last: 0x2615 },
+    CharSpan { first: 0x2648, last: 0x2653 },
+    CharSpan { first: 0x267f, last: 0x267f },
+    CharSpan { first: 0x2693, last: 0x2693 },
+    CharSpan { first: 0x26a1, last: 0x26a1 },
+    CharSpan { first: 0x26aa, last: 0x26ab },
+    CharSpan { first: 0x26bd, last: 0x26be },
+    CharSpan { first: 0x26c4, last: 0x26c5 },
+    CharSpan { first: 0x26ce, last: 0x26ce },
+    CharSpan { first: 0x26d4, last: 0x26d4 },
+    CharSpan { first: 0x26ea, last: 0x26ea },
+    CharSpan { first: 0x26f2, last: 0x26f3 },
+    CharSpan { first: 0x26f5, last: 0x26f5 },
+    CharSpan { first: 0x26fa, last: 0x26fa },
+    CharSpan { first: 0x26fd, last: 0x26fd },
+    CharSpan { first: 0x2705, last: 0x2705 },
+    CharSpan { first: 0x270a, last: 0x270b },
+    CharSpan { first: 0x2728, last: 0x2728 },
+    CharSpan { first: 0x274c, last: 0x274c },
+    CharSpan { first: 0x274e, last: 0x274e },
+    CharSpan { first: 0x2753, last: 0x2755 },
+    CharSpan { first: 0x2757, last: 0x2757 },
+    CharSpan { first: 0x2795, last: 0x2797 },
+    CharSpan { first: 0x27b0, last: 0x27b0 },
+    CharSpan { first: 0x27bf, last: 0x27bf },
+    CharSpan { first: 0x2b1b, last: 0x2b1c },
+    CharSpan { first: 0x2b50, last: 0x2b50 },
+    CharSpan { first: 0x2b55, last: 0x2b55 },
+    CharSpan { first: AS_EMOJI, last: AS_EMOJI },
+    CharSpan { first: 0x1f000, last: 0x10ffff },
+]
+
+/// The characters that stay without a glyph though a font may have one: they
+/// control something, or turn the direction of the text, or mean what their
+/// user wants them to.
+priv const NO_TEXT_SPANS: [CharSpan; 8] = [
+    CharSpan { first: 0, last: 0x1f },
+    CharSpan { first: 0x7f, last: 0x9f },
+    CharSpan { first: 0x61c, last: 0x61c },
+    CharSpan { first: 0x200e, last: 0x200f },
+    CharSpan { first: 0x202a, last: 0x202e },
+    CharSpan { first: 0x2066, last: 0x2069 },
+    CharSpan { first: 0xe000, last: 0xf8ff },
+    CharSpan { first: 0xf0000, last: 0x10ffff },
+]
+
+priv fn in_spans(ch: u32, spans: [CharSpan]) -> bool {
+    spans.any({ span => span.first <= ch && ch <= span.last })
+}
+
+/// The faces that the text of a document is set in, and those that its lines
+/// are measured by: a line is as high as the face of its block says, though
+/// all of its text is in other faces.
+priv struct Needs {
+    faces: [bool; 5]
+    /// The characters set in each face, but for those of ASCII, which every
+    /// face has.
+    chars: Vec<std.BTreeSet<u32>>
+    /// The characters that are asked for as emoji.
+    emoji: std.BTreeSet<u32>
+}
+
+priv fn Needs.blocks(mut needs: Needs, blocks: [pmd.Block]) {
+    for block in blocks {
+        match block.kind {
+            .Heading { content, .. } => {
+                if !content.is_empty() { needs.faces[BOLD] = true }
+                needs.inlines(content, true, false)
+            }
+            .Paragraph(content) => needs.inlines(content, false, false)
+            .Code { text, .. } => needs.text(CODE, text)
+            .Quote(children) | .Directive { children, .. } => needs.blocks(children)
+            .List { items, .. } => {
+                for item in items { needs.blocks(item) }
+            }
+            .Table { head, rows, .. } => {
+                needs.rows(head, true)
+                needs.rows(rows, false)
+            }
+            .Rule | .Html(_) => {}
+        }
+    }
+}
+
+priv fn Needs.rows(mut needs: Needs, rows: [pmd.TableRow], bold: bool) {
+    for row in rows {
+        for cell in row.cells {
+            if bold && !cell.content.is_empty() { needs.faces[BOLD] = true }
+            needs.inlines(cell.content, bold, false)
+        }
+    }
+}
+
+priv fn Needs.inlines(mut needs: Needs, inlines: [pmd.Inline], bold: bool, italic: bool) {
+    let face = if bold {
+        if italic { BOLD_ITALIC } else { BOLD }
+    } else {
+        if italic { ITALIC } else { REGULAR }
+    }
+    for inline in inlines {
+        match inline {
+            .Text(text) | .Html(text) => needs.text(face, text)
+            .Code(text) => needs.text(CODE, text)
+            .Emph(content) => needs.inlines(content, bold, true)
+            .Strong(content) => needs.inlines(content, true, italic)
+            .Strike(content) | .Link { content, .. } | .Directive { content, .. } => {
+                needs.inlines(content, bold, italic)
+            }
+            .Image { .. } | .SoftBreak | .HardBreak => {}
+        }
+    }
+}
+
+priv fn Needs.text(mut needs: Needs, face: u64, text: str) {
+    needs.faces[face] = true
+    if std.text.is_ascii(text) { return }
+    let at: u64 = 0
+    while char_at(text, at) is .Some(ch) {
+        at += std.text.scalar_len(text.byte(at))
+        if ch < 128 { continue }
+        needs.chars[face].insert(ch)
+        if char_at(text, at) == .Some(AS_EMOJI) { needs.emoji.insert(ch) }
+    }
+}
+
+/// The font of the reserve that a character comes from which the font of
+/// the face lacks, if one has it. The last to be asked is the font of code
+/// for the text, and that of the text for code.
+priv fn Needs.reserve(needs: Needs, face: u64, ch: u32) -> Option<u64> {
+    if in_spans(ch, NO_TEXT_SPANS) { return .None }
+    let first = if in_spans(ch, EMOJI_SPANS) || needs.emoji.contains(ch) { EMOJI } else { face }
+    let last = if face == CODE { REGULAR } else { CODE }
+    let fonts: [u64; 7] = [first, face, MATH, SYMBOLS_2, SYMBOLS, EMOJI, last]
+    for font in fonts {
+        if with_reserve_file(font, { file => has_glyph(file, ch) }) { return .Some(font) }
+    }
+    .None
+}
+
+priv fn has_glyph(file: [u8], ch: u32) -> bool { pmd.font.Sfnt { data: file }.glyph(ch).is_some() }
+
+/// What a document takes from a font of the reserve.
+priv struct Taken {
+    chars: std.BTreeSet<u32>
+    by_text: bool
+    by_code: bool
+}
+
+/// The built-in style for `blocks`, whose fonts are added to `assets`: the
+/// faces that the text of the blocks is set in and no others, and what the
+/// text uses that they lack.
+priv fn built_in_style(blocks: [pmd.Block], mut assets: Assets) -> str {
+    let needs = Needs {
+        faces: [true, false, false, false, false]
+        chars: Vec.from_fn(5, { _ => std.BTreeSet.new() })
+        emoji: std.BTreeSet.new()
+    }
+    needs.blocks(blocks)
+    let taken: Vec<Taken> = Vec.from_fn(9, { _ => Taken { chars: std.BTreeSet.new(), by_text: false, by_code: false } })
+    for face in 0..FACES.len() {
+        for ch in needs.chars[face].to_vec_cloned() {
+            if with_face_file(face, { file => has_glyph(file, ch) }) { continue }
+            if needs.reserve(face, ch) is .Some(font) {
+                taken[font].chars.insert(ch)
+                if face == CODE { taken[font].by_code = true } else { taken[font].by_text = true }
+            }
+        }
+    }
+
+    let style = font_credit(taken)
+    for face in 0..FACES.len() {
+        if needs.faces[face] {
+            let file = with_face_file(face, { file => file.to_vec() })
+            embed_font(mut style, mut assets, FACES[face], file, [face])
+        }
+    }
+    for font in 0..RESERVE.len() {
+        if taken[font].chars.is_empty() { continue }
+        // The first are each for a face. The others are for every face of
+        // the text, in the one weight they have.
+        let looks: Vec<u64> = []
+        for face in 0..CODE {
+            let is_for = if font < CODE { face == font } else { face == REGULAR || (taken[font].by_text && needs.faces[face]) }
+            if is_for { looks.push(face) }
+        }
+        let chars = taken[font].chars.to_vec_cloned()
+        match move with_reserve_file(font, { file => pmd.font.cut(file, chars) }) {
+            .Some(file) => embed_font(mut style, mut assets, RESERVE[font], file, looks)
+            .None => {}
+        }
+    }
+
+    let text = font_families(
+        "Noto Serif",
+        [REGULAR, ITALIC, BOLD, BOLD_ITALIC, MATH, SYMBOLS_2, SYMBOLS, EMOJI, CODE],
+        { font => taken[font].by_text },
+    )
+    style.push("\n\n$PAGE_RULE\n\nbody { font-family: $text; font-size: 10.5pt; line-height: 1.45; }\n$RULES")
+    if needs.faces[CODE] {
+        let code = font_families(
+            "Noto Sans Mono",
+            [CODE, MATH, SYMBOLS_2, SYMBOLS, EMOJI, REGULAR],
+            { font => taken[font].by_code },
+        )
+        style.push(
+            "\npre, code { font-family: $code; font-size: 0.9em; font-weight: 400; font-style: normal; }\npre { background-color: #f3f3f0; padding: 6pt 8pt; line-height: 1.3; }",
+        )
+    }
+    style
+}
+
+/// Adds a font to the assets, and to the style a rule for each of the faces
+/// `looks` that it is for.
+priv fn embed_font(mut style: str, mut assets: Assets, font: BuiltInFont, move file: Vec<u8>, looks: [u64]) {
+    let id = unused_id(assets, font.id)
+    for face in looks {
+        let look = LOOKS[face]
+        style.push(
+            "\n@font-face { font-family: \"${font.family}\"; src: url(asset:$id); font-weight: ${look.weight}; font-style: ${look.slant}; }",
+        )
+    }
+    add_asset(mut assets, Asset { id, media_type: "font/ttf", data: .Bytes(file) })
+}
+
+/// The families in the order that the characters were looked for: `first`,
+/// and those of the fonts of the reserve that the text uses.
+priv fn font_families(first: str, fonts: [u64], used: u64 -> bool) -> str {
+    let families: Vec<str> = [first.clone()]
+    for font in fonts {
+        if used(font) && !families.contains(RESERVE[font].family) { families.push(RESERVE[font].family.clone()) }
+    }
+    "\"${std.text.join(families, "\", \"")}\""
+}
+
+/// The comment that says whose the fonts are.
+priv fn font_credit(taken: [Taken]) -> str {
+    let credit = "/* Fonts: Noto Serif and Noto Sans Mono, subsets for Latin text"
+    if taken.any({ one => !one.chars.is_empty() }) {
+        credit.push(", and subsets\n   with the other characters that the text uses")
+    }
+    credit.push(".\n   Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic).")
+    for notice in NOTICES {
+        if !taken[notice.font].chars.is_empty() { credit.push("\n   ${RESERVE[notice.font].family}: ${notice.text}") }
+    }
+    credit.push("\n   Licensed under the SIL Open Font License, Version 1.1: https://openfontlicense.org */")
+    credit
+}
+
+/// A style sheet as the style section holds it: each file it names with
+/// `url(<path>)` is a font, which is added to `assets`, and is named by
+/// its asset.
+priv fn given_style(sheet: str, mut assets: Assets) -> str needs { Files } fails { NotEmbedded } {
+    let style = sheet.replace("\r\n", "\n").replace("\r", "\n")
+    let end = style.len()
+    let out = std.text.with_capacity(end)
+    let at: u64 = 0
+    // Where the next name of a file is, and the next comment, or the end.
+    let url = std.text.find_sub_in(style, 0, end, "url(") ?? end
+    let comment = std.text.find_sub_in(style, 0, end, "/*") ?? end
+    loop {
+        if url < at { url = std.text.find_sub_in(style, at, end, "url(") ?? end }
+        if comment < at { comment = std.text.find_sub_in(style, at, end, "/*") ?? end }
+        if comment < url {
+            // A comment is kept as it is.
+            let close = end
+            if std.text.find_sub_in(style, comment, end, "*/") is .Some(mark) { close = mark + 2 }
+            out.push(style[at..close])
+            at = close
+            continue
+        }
+        if url == end { break }
+        let start = url + 4
+        let .Some(close) = std.text.find_sub_in(style, start, end, ")") else { break }
+        out.push(style[at..url])
+        let written = trimmed(style[start..close]).to_owned()
+        let path = std.text.trim_matches(written, "\"'")
+        if path.starts_with("asset:") {
+            out.push(style[url..close + 1])
+        } else {
+            out.push("url(asset:${embed_file(mut assets, .Style, path, .Font)?})")
+        }
+        at = close + 1
+    }
+    out.push(style[at..])
+    // A line that starts as a section marker does is moved in by a space,
+    // which says nothing in a style sheet.
+    let lines: Vec<str> = []
+    for line in std.text.trim_matches(out, "\n").split("\n") {
+        lines.push(if line.starts_with("%PMD:") { " $line" } else { line.clone() })
+    }
+    std.text.join(lines, "\n")
+}
