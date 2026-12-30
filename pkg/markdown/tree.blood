@@ -1,0 +1,185 @@
+/// The tree of blocks, and of what is in their lines.
+namespace pmd.markdown
+
+/// What a node of the tree is. Numbers that are called `text`, `link` or
+/// `alignment` are indices into the lists of `Allocations`.
+@derive(Copy, Eq, Show)
+priv enum Body {
+    // These may be something in a line. The second pass finds out.
+
+    MaybeEmphasis { count: u64, can_open: bool, can_close: bool }
+    /// `count` is the number of backticks.
+    MaybeCode { count: u64, preceded_by_backslash: bool }
+    MaybeHtml
+    MaybeLinkOpen
+    /// Whether what is before it can be the label of a link.
+    MaybeLinkClose { could_be_ref: bool }
+    MaybeImage
+
+    // This is what they turn out to be.
+
+    Emphasis
+    Strong
+    Strikethrough
+    Code { text: u64 }
+    Link { link: u64 }
+    Image { link: u64 }
+    FootnoteReference { text: u64 }
+    TaskListMarker { is_checked: bool }
+    InlineHtml
+    /// HTML in a line that is not the same as its source.
+    OwnedInlineHtml { text: u64 }
+    /// Text that is not in the source.
+    SynthesizeText { text: u64 }
+    SynthesizeChar { char: u8 }
+    Html
+    Text
+    SoftBreak
+    HardBreak { is_backslash: bool }
+
+    // These are blocks.
+
+    Paragraph
+    /// A paragraph of a list without blank lines, which has no events.
+    TightParagraph
+    Rule
+    Heading { level: u8 }
+    FencedCodeBlock { text: u64 }
+    IndentCodeBlock
+    HtmlBlock
+    BlockQuote(Option<QuoteKind>)
+    List { is_tight: bool, mark: u8, number: u64 }
+    ListItem { indent: u64 }
+    FootnoteDefinition { text: u64 }
+    Table { alignment: u64 }
+    TableHead
+    TableRow
+    TableCell
+}
+
+/// Whether the second pass has to look at this.
+priv fn is_maybe_inline(body: Body) -> bool {
+    match body {
+        .MaybeEmphasis { .. } | .MaybeCode { .. } | .MaybeHtml => true
+        .MaybeLinkOpen | .MaybeLinkClose(_) | .MaybeImage => true
+        _ => false
+    }
+}
+
+/// Whether this can be in a line.
+priv fn is_inline(body: Body) -> bool {
+    match body {
+        .Emphasis | .Strong | .Strikethrough | .Code(_) | .Link(_) | .Image(_) => true
+        .FootnoteReference(_) | .TaskListMarker(_) | .InlineHtml | .OwnedInlineHtml(_) => true
+        .SynthesizeText(_) | .SynthesizeChar(_) | .Html | .Text | .SoftBreak | .HardBreak(_) => true
+        _ => is_maybe_inline(body)
+    }
+}
+
+/// A piece of the source, with the nodes that are in it and after it.
+priv struct Node {
+    start: u64
+    end: u64
+    body: Body
+    child: Option<u64> = .None
+    next: Option<u64> = .None
+}
+
+/// A tree that is built from the front to the end. Nodes are known by their
+/// index.
+@derive(Default)
+priv struct Tree {
+    nodes: Vec<Node> = []
+    /// The nodes that the current one is in, from the outside to the inside.
+    spine: Vec<u64> = []
+    /// The indices in `spine` that are quotes.
+    quotes: Vec<u64> = []
+    cur: Option<u64> = .None
+}
+
+/// Adds a node after the current one, or as the first in its parent if there
+/// is no current one. Returns its index.
+priv fn append_node(mut tree: Tree, start: u64, end: u64, body: Body) -> u64 {
+    let ix = create_node(mut tree, start, end, body)
+    if tree.cur is .Some(cur) {
+        tree.nodes[cur].next = .Some(ix)
+    } else if peek_up(tree) is .Some(parent) {
+        tree.nodes[parent].child = .Some(ix)
+    }
+    tree.cur = .Some(ix)
+    ix
+}
+
+/// Makes a node that is not in the tree yet.
+priv fn create_node(mut tree: Tree, start: u64, end: u64, body: Body) -> u64 {
+    tree.nodes.push(Node { start, end, body })
+    tree.nodes.len() - 1
+}
+
+/// Goes down one level: what is added next will be in the current node.
+priv fn push_node(mut tree: Tree) {
+    let .Some(cur) = tree.cur else { return }
+    if tree.nodes[cur].body is .BlockQuote(_) { tree.quotes.push(tree.spine.len()) }
+    tree.spine.push(cur)
+    tree.cur = tree.nodes[cur].child
+}
+
+/// Goes back up one level, and returns the node that is the current one then.
+priv fn pop_node(mut tree: Tree) -> Option<u64> {
+    tree.cur = .Some(tree.spine.try_pop()?)
+    if after_quotes(tree) > tree.spine.len() { let _ = tree.quotes.try_pop() }
+    tree.cur
+}
+
+/// Goes back up one level, and removes the last node, which is the only one in
+/// the node that is the current one then.
+priv fn remove_node(mut tree: Tree) {
+    let .Some(ix) = pop_node(mut tree) else { return }
+    let _ = tree.nodes.try_pop()
+    tree.nodes[ix].child = .None
+}
+
+/// The node that the current one is in.
+priv fn peek_up(tree: Tree) -> Option<u64> {
+    if tree.spine.is_empty() { .None } else { .Some(tree.spine[tree.spine.len() - 1]) }
+}
+
+priv fn peek_grandparent(tree: Tree) -> Option<u64> {
+    if tree.spine.len() < 2 { .None } else { .Some(tree.spine[tree.spine.len() - 2]) }
+}
+
+/// The index in `spine` after the innermost quote.
+priv fn after_quotes(tree: Tree) -> u64 {
+    if tree.quotes.is_empty() { 0 } else { tree.quotes[tree.quotes.len() - 1] + 1 }
+}
+
+/// Goes back to the first node.
+priv fn reset_tree(mut tree: Tree) {
+    tree.cur = if tree.nodes.is_empty() { .None } else { .Some(0) }
+    tree.spine.clear()
+    tree.quotes.clear()
+}
+
+/// Adds text from the source. If it follows on the text before it, that gets
+/// longer.
+priv fn append_text(mut tree: Tree, start: u64, end: u64) {
+    if end <= start { return }
+    if tree.cur is .Some(cur) && tree.nodes[cur].body is .Text && tree.nodes[cur].end == start {
+        tree.nodes[cur].end = end
+        return
+    }
+    let _ = append_node(mut tree, start, end, .Text)
+}
+
+/// Whether the current node is in a table. A table itself is not, but its
+/// cells are, so this is true wherever there are lines to be read.
+priv fn is_in_table(tree: Tree) -> bool {
+    let at = tree.spine.len()
+    while at > 0 {
+        at -= 1
+        let body = tree.nodes[tree.spine[at]].body
+        if body is .Table(_) { return true }
+        if !is_inline(body) && !(body is .TableHead | .TableRow | .TableCell) { return false }
+    }
+    false
+}
