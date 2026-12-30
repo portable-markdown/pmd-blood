@@ -1,0 +1,200 @@
+/// The definitions that links and images by reference name: section 3.1 of
+/// `SPEC.md`, which follows CommonMark. A definition is a label, a colon, a
+/// target and a title, at the start of a paragraph.
+namespace pmd
+
+/// A label holds this many characters at most.
+priv const MAX_LABEL: u64 = 999
+
+/// The definitions of a body, in the order they are written, and the target
+/// and the title that each label names.
+priv struct Definitions {
+    list: Vec<Definition>
+    /// Where the first definition of each label is in the list, by the label
+    /// as two spellings of it are compared. Anyone can write the labels, so
+    /// this is a map that no choice of them makes slow.
+    first: std.BTreeMap<str, u64>
+    /// Which of the list a link or an image has named.
+    named: Vec<std.cell.Cell<bool>>
+}
+
+priv fn no_definitions() -> Definitions {
+    Definitions { list: [], first: std.BTreeMap.new(), named: [] }
+}
+
+/// The definition that a label names, with the label as it is written
+/// between its brackets. It is from then on one that a link or an image
+/// names.
+priv fn definition_named(definitions: Definitions, label: str) -> Option<view Definition> from { definitions } {
+    if label.len() > 4 * MAX_LABEL { return .None }
+    let at = definitions.first.get_cloned(normalized_label(label))?
+    definitions.named[at].set(true)
+    .Some(definitions.list[at])
+}
+
+/// The definitions that `text` starts with, where `text` is the lines of a
+/// paragraph and the first of them is line `line`: each is added, and what is
+/// returned is where the text of the paragraph starts. Of two definitions of
+/// one label, the first is the one that counts.
+priv fn leading_definitions(mut definitions: Definitions, text: str, line: u64) -> u64 {
+    let b: [u8] = text
+    let at: u64 = 0
+    let on = line
+    loop {
+        let .Some(found) = definition_at(text, at) else { break }
+        let end = found.end
+        let label = normalized_label(found.name)
+        let index = definitions.list.len()
+        let first: Option<u64> = .None
+        if definitions.first.get_cloned(label) is .Some(earlier) {
+            first = .Some(definitions.list[earlier].line)
+        } else {
+            definitions.first.insert(label, index)
+        }
+        definitions.list.push(Definition {
+            line: on
+            name: found.name
+            target: found.target
+            title: found.title
+            first
+            used: false
+        })
+        definitions.named.push(std.cell.Cell.new(false))
+        on += std.bytes.count_byte(b[at..end], '\n')
+        at = end
+    }
+    at
+}
+
+/// The definitions, each with whether a link or an image named it.
+priv fn definition_list(move definitions: Definitions) -> Vec<Definition> {
+    let Definitions { list, named, .. } = move definitions
+    for at in 0..list.len() { list[at].used = named[at].get() }
+    list
+}
+
+/// A label as two spellings of it are compared: with one space for the
+/// spaces, the tabs and the line ends inside it, and with no difference of
+/// case, as the case folding of Unicode has it. Each letter is made small and
+/// then capital, which gives two letters the same spelling where that folding
+/// does, but for the i without a dot, which it keeps apart from the others.
+priv fn normalized_label(label: str) -> str {
+    let out = std.text.Builder.with_capacity(label.len())
+    let gap = false
+    for c in std.text.chars(label) {
+        let code: u32 = c
+        if code == ' ' || code == '\t' || code == '\n' {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap { out.push_byte(' ') }
+        gap = false
+        match code {
+            'ı' => out.push_char(c)
+            // The only letter whose small form is two characters.
+            'İ' => out.push_str("I\u{307}")
+            _ => push_capital(mut out, std.text.lower_char(c))
+        }
+    }
+    out.finish()
+}
+
+/// Adds the capital form of a small letter, which for some is more than one
+/// character.
+///
+/// Those are from the Unicode Character Database, version 18.0.0, under the
+/// Unicode License v3, <https://www.unicode.org/license.txt>.
+priv fn push_capital(mut out: std.text.Builder, small: std.text.Char) {
+    let code: u32 = small
+    let capital: view str = match code {
+        'ß' => "SS", 'ŉ' => "ʼN", 'ǰ' => "J\u{30c}", 'ΐ' => "Ι\u{308}\u{301}",
+        'ΰ' => "Υ\u{308}\u{301}", 'և' => "ԵՒ", 'ẖ' => "H\u{331}", 'ẗ' => "T\u{308}",
+        'ẘ' => "W\u{30a}", 'ẙ' => "Y\u{30a}", 'ẚ' => "Aʾ", 'ὐ' => "Υ\u{313}",
+        'ὒ' => "Υ\u{313}\u{300}", 'ὔ' => "Υ\u{313}\u{301}", 'ὖ' => "Υ\u{313}\u{342}", 'ᾀ' => "ἈΙ",
+        'ᾁ' => "ἉΙ", 'ᾂ' => "ἊΙ", 'ᾃ' => "ἋΙ", 'ᾄ' => "ἌΙ",
+        'ᾅ' => "ἍΙ", 'ᾆ' => "ἎΙ", 'ᾇ' => "ἏΙ", 'ᾐ' => "ἨΙ",
+        'ᾑ' => "ἩΙ", 'ᾒ' => "ἪΙ", 'ᾓ' => "ἫΙ", 'ᾔ' => "ἬΙ",
+        'ᾕ' => "ἭΙ", 'ᾖ' => "ἮΙ", 'ᾗ' => "ἯΙ", 'ᾠ' => "ὨΙ",
+        'ᾡ' => "ὩΙ", 'ᾢ' => "ὪΙ", 'ᾣ' => "ὫΙ", 'ᾤ' => "ὬΙ",
+        'ᾥ' => "ὭΙ", 'ᾦ' => "ὮΙ", 'ᾧ' => "ὯΙ", 'ᾲ' => "ᾺΙ",
+        'ᾳ' => "ΑΙ", 'ᾴ' => "ΆΙ", 'ᾶ' => "Α\u{342}", 'ᾷ' => "Α\u{342}Ι",
+        'ῂ' => "ῊΙ", 'ῃ' => "ΗΙ", 'ῄ' => "ΉΙ", 'ῆ' => "Η\u{342}",
+        'ῇ' => "Η\u{342}Ι", 'ῒ' => "Ι\u{308}\u{300}", 'ΐ' => "Ι\u{308}\u{301}", 'ῖ' => "Ι\u{342}",
+        'ῗ' => "Ι\u{308}\u{342}", 'ῢ' => "Υ\u{308}\u{300}", 'ΰ' => "Υ\u{308}\u{301}", 'ῤ' => "Ρ\u{313}",
+        'ῦ' => "Υ\u{342}", 'ῧ' => "Υ\u{308}\u{342}", 'ῲ' => "ῺΙ", 'ῳ' => "ΩΙ",
+        'ῴ' => "ΏΙ", 'ῶ' => "Ω\u{342}", 'ῷ' => "Ω\u{342}Ι", 'ﬀ' => "FF",
+        'ﬁ' => "FI", 'ﬂ' => "FL", 'ﬃ' => "FFI", 'ﬄ' => "FFL",
+        'ﬅ' => "ST", 'ﬆ' => "ST", 'ﬓ' => "ՄՆ", 'ﬔ' => "ՄԵ",
+        'ﬕ' => "ՄԻ", 'ﬖ' => "ՎՆ", 'ﬗ' => "ՄԽ", '\u{1df95}' => "SS",
+        _ => {
+            out.push_char(std.text.upper_char(small))
+            return
+        }
+    }
+    out.push_str(capital)
+}
+
+/// Where the label that starts at `at` with its `[` ends, after its `]`. A
+/// label holds no bracket without a backslash before it, and something that
+/// is not a space, a tab or a line end.
+priv fn label_at(src: str, at: u64) -> Option<u64> {
+    let b: [u8] = src
+    if !has_byte(b, at, '[') { return .None }
+    let i = at + 1
+    let chars: u64 = 0
+    let blank = true
+    while i < b.len() && chars <= MAX_LABEL {
+        let c = b[i]
+        if c == ']' { return if blank { .None } else { .Some(i + 1) } }
+        if c == '[' { return .None }
+        if c == '\\' && i + 1 < b.len() && (b[i + 1] == '[' || b[i + 1] == ']' || b[i + 1] == '\\') {
+            i += 2
+            chars += 2
+            blank = false
+        } else {
+            // A byte that goes on with a character is not one more.
+            if c & 0xc0 != 0x80 { chars += 1 }
+            if !is_blank_byte(c) && c != '\n' { blank = false }
+            i += 1
+        }
+    }
+    .None
+}
+
+/// A definition as it is written.
+priv struct DefinitionAt {
+    /// Its label as it is between its brackets.
+    name: str
+    target: str
+    title: str
+    /// Where the line after it starts.
+    end: u64
+}
+
+/// The definition that starts on the line at `at`. The target can be on the
+/// line after the colon, and the title on the line after the target. A title
+/// with something after it on its line is no title: if it has a line of its
+/// own, the definition ends before it.
+priv fn definition_at(text: str, at: u64) -> Option<DefinitionAt> {
+    let start = skip_blanks(text, at)
+    let close = label_at(text, start)?
+    if !has_byte(text, close, ':') { return .None }
+    let from = skip_gap(text, close + 1)
+    let target = target_at(text, from)?
+    // A target that is not between `<` and `>` is not empty.
+    if target.end == from { return .None }
+    let name = text[start + 1..close - 1].clone()
+    let after = skip_gap(text, target.end)
+    if after > target.end && title_at(text, after) is .Some(title) && line_end(text, title.end) is .Some(end) {
+        return .Some(DefinitionAt { name, target: target.text, title: title.text.clone(), end })
+    }
+    let end = line_end(text, target.end)?
+    .Some(DefinitionAt { name, target: target.text, title: "", end })
+}
+
+/// Where the next line starts, if nothing is left of this one at `at`.
+priv fn line_end(text: str, at: u64) -> Option<u64> {
+    let end = skip_blanks(text, at)
+    if end == text.len() { return .Some(end) }
+    if has_byte(text, end, '\n') { .Some(end + 1) } else { .None }
+}

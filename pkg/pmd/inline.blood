@@ -1,0 +1,88 @@
+namespace pmd
+
+/// Targets with parentheses nested deeper than this are not links. The bound
+/// keeps the cost of failed target scans linear in the input.
+priv const MAX_PARENS: u64 = 8
+
+/// A text that is written at some place, with its escapes and references
+/// read, and where the text around it goes on.
+priv struct TextAt { text: str, end: u64 }
+
+/// The length of the escape that `b` has at `at`, or 1 if none is there.
+priv fn escape_len(b: [u8], at: u64) -> u64 {
+    if b[at] == '\\' && at + 1 < b.len() && is_ascii_punctuation(b[at + 1]) { 2 } else { 1 }
+}
+
+/// The target of a link that starts at `at`, written as it is or between
+/// `<` and `>`: the target, and where it ends. Written as it is, it ends
+/// before a space, a line end or a parenthesis that closes none of its own.
+priv fn target_at(src: str, at: u64) -> Option<TextAt> {
+    let b: [u8] = src
+    if has_byte(b, at, '<') {
+        let i = at + 1
+        while i < b.len() {
+            if b[i] == '>' { return .Some(TextAt { text: unescaped(src[at + 1..i]), end: i + 1 }) }
+            if b[i] == '<' || b[i] == '\n' { return .None }
+            i += escape_len(b, i)
+        }
+        return .None
+    }
+    let i = at
+    let parens: u64 = 0
+    // A space and every control character end it.
+    while i < b.len() && b[i] > ' ' && b[i] != 127 {
+        if b[i] == ')' {
+            if parens == 0 { break }
+            parens -= 1
+        } else if b[i] == '(' {
+            if parens == MAX_PARENS { return .None }
+            parens += 1
+        }
+        i += escape_len(b, i)
+    }
+    if parens == 0 { .Some(TextAt { text: unescaped(src[at..i]), end: i }) } else { .None }
+}
+
+/// The title that starts at `at` with its mark, a quote or a parenthesis:
+/// the title, and where the text goes on after the mark that closes it.
+priv fn title_at(src: str, at: u64) -> Option<TextAt> {
+    let b: [u8] = src
+    if at >= b.len() { return .None }
+    let open = b[at]
+    if open != '(' && open != '"' && open != '\'' { return .None }
+    let close: u8 = if open == '(' { ')' } else { open }
+    let i = at + 1
+    while i < b.len() {
+        if b[i] == close { return .Some(TextAt { text: unescaped(src[at + 1..i]), end: i + 1 }) }
+        if b[i] == '(' && close == ')' { return .None }
+        // No line of a title is blank.
+        if b[i] == '\n' && has_byte(b, skip_gap(src, i), '\n') { return .None }
+        i += escape_len(b, i)
+    }
+    .None
+}
+
+/// Whether a run of asterisks or underscores can open emphasis, and whether
+/// it can close it.
+@derive(Copy, Eq, Show)
+pub struct Flanking {
+    pub opens: bool
+    pub closes: bool
+}
+
+/// What a run of `mark` can do between these two characters: section 3.3 of
+/// `SPEC.md`. `mark` is `*` or `_`, `before` is the character before the run
+/// and `after` the one after it. The start and the end of the text are
+/// `None`, and count as whitespace. A run of tildes opens and closes struck
+/// text as a run of asterisks does emphasis.
+pub fn flanking(mark: u32, before: Option<u32>, after: Option<u32>) -> Flanking {
+    let space_before = if before is .Some(c) { is_whitespace(c) } else { true }
+    let space_after = if after is .Some(c) { is_whitespace(c) } else { true }
+    let punct_before = before is .Some(c) && is_punctuation(c)
+    let punct_after = after is .Some(c) && is_punctuation(c)
+    let left = !space_after && (!punct_after || space_before || punct_before)
+    let right = !space_before && (!punct_before || space_after || punct_after)
+    if mark != '_' { return Flanking { opens: left, closes: right } }
+    // An underscore inside a word opens and closes nothing.
+    Flanking { opens: left && (!right || punct_before), closes: right && (!left || punct_after) }
+}

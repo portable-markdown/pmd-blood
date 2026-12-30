@@ -1,0 +1,114 @@
+namespace pmd
+
+@derive(Eq, Show)
+priv struct NamedTarget { label: str, target: str, title: str }
+
+/// The definitions that a text starts with, and what is left of it.
+@derive(Eq, Show)
+priv struct DefinitionsRead { found: Vec<NamedTarget>, rest: str }
+
+priv fn definitions_read(text: str) -> DefinitionsRead {
+    let found: Vec<NamedTarget> = []
+    let at: u64 = 0
+    loop {
+        let .Some(read) = definition_at(text, at) else { break }
+        at = read.end
+        found.push(NamedTarget { label: read.name, target: read.target, title: read.title })
+    }
+    DefinitionsRead { found, rest: text[at..].clone() }
+}
+
+priv fn one_definition(label: str, target: str, title: str, rest: str) -> DefinitionsRead {
+    let found = NamedTarget { label: label.clone(), target: target.clone(), title: title.clone() }
+    DefinitionsRead { found: [found], rest: rest.clone() }
+}
+
+test "a definition is a label, a target and a title" {
+    assert definitions_read("[a]: b:c") == one_definition("a", "b:c", "", "")
+    assert definitions_read("[a]: b:c \"d e\"") == one_definition("a", "b:c", "d e", "")
+    assert definitions_read("[a]: <b c> 'd'") == one_definition("a", "b c", "d", "")
+    assert definitions_read("[a]: <> (d)") == one_definition("a", "", "d", "")
+    assert definitions_read("  [a]:\tb:c  \nmore") == one_definition("a", "b:c", "", "more")
+    // Each part can be on a line of its own, and a title can take lines.
+    assert definitions_read("[a\nb]:\n  c:d\n  'e\nf'\nmore") == one_definition("a\nb", "c:d", "e\nf", "more")
+    assert definitions_read(r"[a\]]: b\*c&amp;") == one_definition(r"a\]", "b*c&", "", "")
+    assert definitions_read(r"[\[a\\]: b") == one_definition(r"\[a\\", "b", "", "")
+    let two = definitions_read("[a]: b\n[c]: d\ntext")
+    assert two.found.len() == 2
+    assert two.rest == "text"
+}
+
+test "what is no definition is text" {
+    for text in [
+        "[a] : b",
+        "[a]:",
+        "[a]: ",
+        "[a]:\n",
+        "[]: b",
+        "[ ]: b",
+        "[a[b]: c",
+        "[a]: b c",
+        "[a]: b \"c\" d",
+        "[a]: <b>\"c\"",
+        "[a]: b(c",
+        "[a]: b)",
+        "[a]: <b\nc>",
+        "a [b]: c",
+        "\\[a]: b",
+    ] {
+        let read = definitions_read(text)
+        assert read.found.is_empty()
+        assert read.rest == text
+    }
+    // A title that is not one, on a line of its own, is text after the
+    // definition.
+    assert definitions_read("[a]: b\n\"c\" d") == one_definition("a", "b", "", "\"c\" d")
+    assert definitions_read("[a]: b\n'c") == one_definition("a", "b", "", "'c")
+    // A label holds 999 characters at most.
+    assert definitions_read("[${"é".repeat(999)}]: b").found.len() == 1
+    assert definitions_read("[${"é".repeat(1000)}]: b").found.is_empty()
+    assert definitions_read("[${r"\]".repeat(499)}a]: b").found.len() == 1
+    assert definitions_read("[${r"\]".repeat(500)}]: b").found.is_empty()
+}
+
+priv fn target_named(definitions: Definitions, label: str) -> Option<str> {
+    if definition_named(definitions, label) is .Some(found) { .Some(found.target.clone()) } else { .None }
+}
+
+test "a label is found whatever its case and its spaces" {
+    let definitions = no_definitions()
+    let text = "[Ab  c]: one\n[AB C]: two\n[ẞ]: three\n"
+    assert leading_definitions(mut definitions, text, 1) == text.len()
+    assert target_named(definitions, "ab c") == .Some("one")
+    assert target_named(definitions, " aB\n\tC ") == .Some("one")
+    assert target_named(definitions, "SS") == .Some("three")
+    assert target_named(definitions, "ss") == .Some("three")
+    assert target_named(definitions, "ß") == .Some("three")
+    // The ligature of a long s and an s is the same as the two letters.
+    assert target_named(definitions, "\u{1df95}") == .Some("three")
+    assert target_named(definitions, "abc") == .None
+    assert target_named(definitions, r"ab\ c") == .None
+    // A name of as many characters as there may be, of four bytes each.
+    let long = "😀".repeat(999)
+    assert leading_definitions(mut definitions, "[$long]: far", 4) == long.len() + 7
+    assert target_named(definitions, long) == .Some("far")
+    // The i without a dot is a letter of its own.
+    let dotless = no_definitions()
+    let _ = leading_definitions(mut dotless, "[ı]: one\n[I]: two", 1)
+    assert target_named(dotless, "ı") == .Some("one")
+    assert target_named(dotless, "i") == .Some("two")
+}
+
+test "each definition has its line, its first and whether it is named" {
+    let definitions = no_definitions()
+    let text = "[a]: one\n[b]:\n  two\n  'title'\n[A]: three\n[c]: four\ntext"
+    assert leading_definitions(mut definitions, text, 7) == text.len() - 4
+    assert definition_named(definitions, "B").is_some()
+    assert definition_named(definitions, "d").is_none()
+    assert definition_list(move definitions) == [
+        Definition { line: 7, name: "a", target: "one", title: "", first: .None, used: false },
+        Definition { line: 8, name: "b", target: "two", title: "title", first: .None, used: true },
+        Definition { line: 11, name: "A", target: "three", title: "", first: .Some(7), used: false },
+        Definition { line: 12, name: "c", target: "four", title: "", first: .None, used: false },
+    ]
+}
