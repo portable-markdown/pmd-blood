@@ -1,0 +1,957 @@
+/// Reads an SVG image as shapes that a PDF file can draw.
+///
+/// Only part of SVG is read: the shapes `rect`, `circle`, `ellipse`, `line`,
+/// `polyline`, `polygon` and `path`, in groups, with plain colours, strokes,
+/// opacities and transforms. Anything else that would change what is seen is
+/// refused, and never left out without a word.
+namespace pmd.layout
+
+/// Why an image was not read.
+@derive(Eq, Show)
+priv enum Refusal {
+    /// The image is not well formed.
+    Bad(str)
+    /// The image uses a part of SVG that is not read.
+    Unsupported(str)
+}
+
+/// The shapes of an SVG image.
+@derive(Eq, Show)
+priv struct Drawing {
+    /// The size of the box the shapes are in, in the image's own units.
+    width: f64
+    height: f64
+    /// Whether the box takes the shape of the place it is given. If not, it
+    /// keeps its own shape and sits in the middle.
+    stretch: bool
+    /// What draws the shapes, as PDF writes it, in a box whose corner at the
+    /// bottom left is the origin.
+    content: str
+    /// The opacities in use. The content names them `G0`, `G1` and so on.
+    opacities: Vec<Opacity>
+}
+
+/// The opacity of what fills a shape and of its stroke, as PDF writes them.
+@derive(Eq, Show)
+priv struct Opacity { fill: str, stroke: str }
+
+/// Writes a number as PDF reads it, with at most `places` decimals.
+priv fn number_text(value: f64, places: u8) -> str {
+    let text = ""
+    std.text.push_f64_ties_even(mut text, value, places)
+    if std.bytes.find_byte_opt(text, '.').is_some() {
+        let end = text.len()
+        while text.byte(end - 1) == '0' { end -= 1 }
+        if text.byte(end - 1) == '.' { end -= 1 }
+        text = text[..end].clone()
+    }
+    if text == "-0" { return "0" }
+    text
+}
+
+/// Writes a number and a space after it.
+priv fn push_number(mut out: std.text.Builder, value: f64, places: u8) {
+    out.push_str(number_text(value, places))
+    out.push_byte(' ')
+}
+
+/// The offset of the first character from `from` on that is no white space.
+priv fn after_space(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let next = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(next.c) { break }
+        at += next.len
+    }
+    at
+}
+
+/// `s` without the white space that it ends with.
+priv fn without_space_after(s: str) -> view str {
+    let end = s.len()
+    while end > 0 {
+        let last = std.text.char_start_before(s, end)
+        if !std.text.is_whitespace(std.text.decode_char(s, last).c) { break }
+        end = last
+    }
+    s[..end]
+}
+
+/// `s` without the white space around it.
+priv fn without_space(s: str) -> view str { without_space_after(s[after_space(s, 0)..]) }
+
+/// An attribute as it is written, without the white space around it.
+priv struct ShapeAttr { key: str, value: str }
+
+/// An element with its attributes as they are written.
+priv struct ShapeElement {
+    name: str
+    attrs: Vec<ShapeAttr>
+    children: Vec<ShapeElement>
+}
+
+priv fn ShapeElement.attr(element: ShapeElement, name: str) -> Option<view str> {
+    for attr in element.attrs {
+        if attr.key == name { return .Some(attr.value) }
+    }
+    .None
+}
+
+/// A part of an XML document that is passed over, by how it starts and ends.
+priv struct PassedOver { start: str, end: str }
+
+priv const PASSED_OVER: [PassedOver; 3] = [
+    PassedOver { start: "<!--", end: "-->" },
+    PassedOver { start: "<![CDATA[", end: "]]>" },
+    PassedOver { start: "<?", end: "?>" },
+]
+
+/// Reads the elements of an XML document. Text, comments and instructions are
+/// passed over.
+priv fn element_tree(text: str) -> Option<ShapeElement> {
+    let b: [u8] = text
+    let len = b.len()
+    let open: Vec<ShapeElement> = []
+    let root: Option<ShapeElement> = .None
+    let at: u64 = 0
+    loop {
+        at = b.find_byte(at, len, '<')
+        if at == len { break }
+        let rest: view str = text[at..]
+        if PASSED_OVER.find_index({ part => rest.starts_with(part.start) }) is .Some(n) {
+            let end = b.find(at + PASSED_OVER[n].start.len(), len, PASSED_OVER[n].end)
+            if end == len { return .None }
+            at = end + PASSED_OVER[n].end.len()
+            continue
+        }
+        if rest.starts_with("<!") {
+            // A declaration with definitions of its own is not read.
+            let end = b.find_byte(at, len, '>')
+            if end == len || b.find_byte(at, end, '[') < end { return .None }
+            at = end + 1
+            continue
+        }
+        let done: Option<ShapeElement> = .None
+        if rest.starts_with("</") {
+            let end = b.find_byte(at, len, '>')
+            if end == len { return .None }
+            let element = open.try_pop()?
+            if element.name != without_space_after(text[at + 2..end]) { return .None }
+            done = .Some(element)
+            at = end + 1
+        } else {
+            let from = at + 1
+            at = tag_name_end(text, from)
+            let name = text[from..at].clone()
+            let attrs: Vec<ShapeAttr> = []
+            let empty = false
+            loop {
+                at = after_space(text, at)
+                if at == len { return .None }
+                if b[at] == '>' { break }
+                if b[at] == '/' && at + 1 < len && b[at + 1] == '>' {
+                    empty = true
+                    at += 1
+                    break
+                }
+                attrs.push(read_shape_attr(text, mut at)?)
+            }
+            at += 1
+            if name.is_empty() || open.len() >= 64 { return .None }
+            if open.is_empty() && root.is_some() { return .None }
+            let element = ShapeElement { name, attrs, children: [] }
+            if empty { done = .Some(element) } else { open.push(element) }
+        }
+        let .Some(element) = move done else { continue }
+        if open.is_empty() {
+            root = .Some(element)
+        } else {
+            open[open.len() - 1].children.push(element)
+        }
+    }
+    if open.is_empty() { root } else { .None }
+}
+
+/// The offset after the name of a tag that starts at `from`.
+priv fn tag_name_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if next.c == '/' || next.c == '>' || std.text.is_whitespace(next.c) { break }
+        at += next.len
+    }
+    at
+}
+
+/// Reads the attribute that starts at `at`, and leaves `at` after it.
+priv fn read_shape_attr(text: str, mut at: u64) -> Option<ShapeAttr> {
+    let b: [u8] = text
+    let len = b.len()
+    let equals = b.find_byte(at, len, '=')
+    if equals == len { return .None }
+    let key = without_space_after(text[at..equals])
+    if key.is_empty() || tag_name_end(key, 0) < key.len() || key.contains("<") || key.contains("\"")
+        || key.contains("'") {
+        return .None
+    }
+    let from = after_space(text, equals + 1)
+    if from == len || (b[from] != '"' && b[from] != '\'') { return .None }
+    let end = b.find_byte(from + 1, len, b[from])
+    if end == len { return .None }
+    at = end + 1
+    .Some(ShapeAttr { key: key.to_owned(), value: without_space(text[from + 1..end]).to_owned() })
+}
+
+/// Reads the numbers of an attribute, one after another.
+@derive(Copy)
+priv struct ShapeNumbers { text: view str, at: u64 = 0 }
+
+/// What is not read yet.
+priv fn ShapeNumbers.rest(n: ShapeNumbers) -> view str { n.text[n.at..] }
+
+/// Whether the next byte is there and is one of `these`.
+priv fn ShapeNumbers.next_in(n: ShapeNumbers, these: str) -> bool {
+    n.at < n.text.len() && std.bytes.find_byte_opt(these, n.text.byte(n.at)).is_some()
+}
+
+/// Passes over white space and commas. Says whether anything is left.
+priv fn ShapeNumbers.more(mut n: ShapeNumbers) -> bool {
+    while n.next_in(" \t\n\r\u{c},") { n.at += 1 }
+    n.at < n.text.len()
+}
+
+/// The offset after the digits from `from` on.
+priv fn after_digits(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+    at
+}
+
+priv fn ShapeNumbers.number(mut n: ShapeNumbers) -> Option<f64> {
+    let _ = n.more()
+    let b: [u8] = n.text
+    let start = if n.next_in("+-") { n.at + 1 } else { n.at }
+    let end = after_digits(b, start)
+    let whole = end - start
+    if end < b.len() && b[end] == '.' {
+        end = after_digits(b, end + 1)
+        if whole == 0 && end == start + 1 { return .None }
+    } else if whole == 0 {
+        return .None
+    }
+    if end < b.len() && (b[end] == 'e' || b[end] == 'E') {
+        let from = end + 1
+        if from < b.len() && (b[from] == '+' || b[from] == '-') { from += 1 }
+        let exponent = after_digits(b, from)
+        // Not an exponent: the unit `em`, for one.
+        if exponent > from { end = exponent }
+    }
+    let value = (try std.num.parse_f64_bytes(b[n.at..end])).ok()?
+    n.at = end
+    if value.abs() <= 1e9 { .Some(value) } else { .None }
+}
+
+/// One of the two flags of an arc, which may be written with no space after it.
+priv fn ShapeNumbers.flag(mut n: ShapeNumbers) -> Option<bool> {
+    if !n.more() || !n.next_in("01") { return .None }
+    n.at += 1
+    .Some(n.text.byte(n.at - 1) == '1')
+}
+
+priv fn ShapeNumbers.letter(mut n: ShapeNumbers) -> Option<u8> {
+    if n.at == n.text.len() || !std.text.is_ascii_alpha(n.text.byte(n.at)) { return .None }
+    n.at += 1
+    .Some(n.text.byte(n.at - 1))
+}
+
+/// All the numbers of an attribute. `None` if something else is there.
+priv fn all_numbers(text: str) -> Option<Vec<f64>> {
+    let numbers = ShapeNumbers { text }
+    let all: Vec<f64> = []
+    while numbers.more() { all.push(numbers.number()?) }
+    .Some(all)
+}
+
+/// A length in the image's units. `whole` is what a percentage is of.
+priv fn shape_length(text: str, whole: Option<f64>) -> f64 fails { Refusal } {
+    let numbers = ShapeNumbers { text }
+    let .Some(value) = numbers.number() else { fail .Bad("`$text` is not a length") }
+    let scale: Option<f64> = match numbers.rest() {
+        "" | "px" => .Some(1.0)
+        "pt" => .Some(4.0 / 3.0)
+        "in" => .Some(96.0)
+        "mm" => .Some(96.0 / 25.4)
+        "cm" => .Some(96.0 / 2.54)
+        "%" => whole.map { move whole => whole / 100.0 },
+        _ => .None
+    }
+    let .Some(scale) = scale else { fail .Unsupported("the length `$text`") }
+    value * scale
+}
+
+priv const NAMED_COLORS: [(str, u32); 20] = [
+    ("black", 0x000000), ("white", 0xffffff), ("red", 0xff0000), ("green", 0x008000),
+    ("blue", 0x0000ff), ("yellow", 0xffff00), ("cyan", 0x00ffff), ("aqua", 0x00ffff),
+    ("magenta", 0xff00ff), ("fuchsia", 0xff00ff), ("gray", 0x808080), ("grey", 0x808080),
+    ("silver", 0xc0c0c0), ("maroon", 0x800000), ("olive", 0x808000), ("lime", 0x00ff00),
+    ("navy", 0x000080), ("purple", 0x800080), ("teal", 0x008080), ("orange", 0xffa500),
+]
+
+priv fn rgb_of(code: u32) -> pmd.Rgb {
+    pmd.Rgb { r: (code >> 16).to_u8(), g: (code >> 8).to_u8(), b: code.to_u8() }
+}
+
+priv fn shape_color(text: str) -> pmd.Rgb fails { Refusal } {
+    let .Some(color) = read_shape_color(text) else { fail .Unsupported("the colour `$text`") }
+    color
+}
+
+priv fn read_shape_color(text: str) -> Option<pmd.Rgb> {
+    if text.starts_with("#") {
+        let digits = text[1..]
+        if digits.len() != 3 && digits.len() != 6 { return .None }
+        let code: u32 = 0
+        for i in 0..digits.len() {
+            let digit = std.enc.hex_nibble(digits.byte(i))?.to_u32()
+            code = code << 4 | digit
+            // A digit alone stands for two.
+            if digits.len() == 3 { code = code << 4 | digit }
+        }
+        return .Some(rgb_of(code))
+    }
+    if text.starts_with("rgb(") && text.ends_with(")") {
+        let parts = ShapeNumbers { text: text[4..text.len() - 1] }
+        let code: u32 = 0
+        for _ in 0..3u64 {
+            let value = parts.number()?
+            if parts.next_in("%") {
+                parts.at += 1
+                value = value * 2.55
+            }
+            code = code << 8 | value.round().clamp(0.0, 255.0).to_u32()
+        }
+        return if parts.more() { .None } else { .Some(rgb_of(code)) }
+    }
+    let lower = std.text.ascii_lower_str(text)
+    for (name, code) in NAMED_COLORS {
+        if name == lower { return .Some(rgb_of(code)) }
+    }
+    .None
+}
+
+/// A number from nought to one, which may be written as a percentage.
+priv fn shape_share(text: str) -> f64 fails { Refusal } {
+    let numbers = ShapeNumbers { text }
+    let value = numbers.number()
+    let value: Option<f64> = match numbers.rest() {
+        "" => value
+        "%" => value.map { move value => value / 100.0 },
+        _ => .None
+    }
+    let .Some(value) = value else { fail .Bad("`$text` is not an opacity") }
+    value.clamp(0.0, 1.0)
+}
+
+/// How shapes are painted. An element passes all of it on to its children.
+priv struct ShapePaint {
+    fill: Option<pmd.Rgb> = .Some(rgb_of(0))
+    stroke: Option<pmd.Rgb> = .None
+    /// What `currentColor` stands for.
+    color: pmd.Rgb = rgb_of(0)
+    stroke_width: f64 = 1.0
+    fill_opacity: f64 = 1.0
+    stroke_opacity: f64 = 1.0
+    even_odd: bool = false
+    cap: u64 = 0
+    join: u64 = 0
+    miter: f64 = 4.0
+    dashes: Vec<f64> = []
+    dash_offset: f64 = 0.0
+    hidden: bool = false
+}
+
+priv fn ShapePaint.paint(paint: ShapePaint, value: str) -> Option<pmd.Rgb> fails { Refusal } {
+    match value {
+        "none" | "transparent" => .None
+        "currentColor" | "currentcolor" => .Some(paint.color)
+        _ if value.starts_with("url(") => fail .Unsupported("a gradient or a pattern")
+        _ => .Some(shape_color(value)?)
+    }
+}
+
+/// The place of the value of a property among the words it may be.
+priv fn shape_keyword(name: str, value: str, options: [str]) -> u64 fails { Refusal } {
+    for i in 0..options.len() {
+        if options[i] == value { return i }
+    }
+    fail .Unsupported("`$name: $value`")
+}
+
+/// Sets a property. Names that say nothing about painting are passed over.
+priv fn ShapePaint.set(mut paint: ShapePaint, name: str, value: str) fails { Refusal } {
+    if value == "inherit" { return }
+    match name {
+        "fill" => paint.fill = paint.paint(value)?
+        "stroke" => paint.stroke = paint.paint(value)?
+        "color" => paint.color = shape_color(value)?
+        "stroke-width" => paint.stroke_width = shape_length(value, .None)?
+        "fill-opacity" => paint.fill_opacity = shape_share(value)?
+        "stroke-opacity" => paint.stroke_opacity = shape_share(value)?
+        "fill-rule" => paint.even_odd = shape_keyword(name, value, ["nonzero", "evenodd"])? == 1
+        "stroke-linecap" => paint.cap = shape_keyword(name, value, ["butt", "round", "square"])?
+        "stroke-linejoin" => paint.join = shape_keyword(name, value, ["miter", "round", "bevel"])?
+        "stroke-miterlimit" => paint.miter = shape_length(value, .None)?
+        "stroke-dashoffset" => paint.dash_offset = shape_length(value, .None)?
+        "stroke-dasharray" => {
+            let read = all_numbers(if value == "none" { "" } else { value })
+            let read = read.filter { dashes => dashes.all { dash => dash >= 0.0 } }
+            let .Some(dashes) = move read else { fail .Bad("`$value` is not a list of dashes") }
+            paint.dashes = dashes
+        }
+        "visibility" => {
+            paint.hidden = shape_keyword(name, value, ["visible", "hidden", "collapse"])? != 0
+        }
+        // These change what is seen and are not read.
+        "clip-path" | "mask" | "filter" | "marker" | "marker-start" | "marker-mid" | "marker-end"
+        | "paint-order" | "vector-effect" | "mix-blend-mode" | "isolation" | "transform-origin"
+        | "transform-box" => {
+            if value != "none" && value != "normal" { fail .Unsupported("`$name`") }
+        }
+        _ => {}
+    }
+}
+
+/// Passes over the spaces and commas from `from` on.
+priv fn after_separators(text: str, from: u64) -> u64 {
+    let numbers = ShapeNumbers { text, at: from }
+    while numbers.next_in(" ,\t\n\r") { numbers.at += 1 }
+    numbers.at
+}
+
+priv const RADIANS: f64 = std.f64.PI / 180.0
+
+/// The matrices that a `transform` attribute stands for, in its order.
+priv fn shape_transforms(text: str) -> Vec<[f64; 6]> fails { Refusal } {
+    let matrices: Vec<[f64; 6]> = []
+    let at = after_separators(text, 0)
+    while at < text.len() {
+        let .Some(matrix) = read_transform(text, mut at) else {
+            fail .Bad("`$text` is not a transform")
+        }
+        matrices.push(matrix)
+        at = after_separators(text, at)
+    }
+    matrices
+}
+
+/// Reads the transform that starts at `at`, and leaves `at` after it.
+priv fn read_transform(text: str, mut at: u64) -> Option<[f64; 6]> {
+    let len = text.len()
+    let open = std.bytes.find_byte(text, at, len, '(')
+    if open == len { return .None }
+    let close = std.bytes.find_byte(text, open, len, ')')
+    if close == len { return .None }
+    let name = without_space(text[at..open])
+    let n = all_numbers(text[open + 1..close])?
+    at = close + 1
+    match name {
+        "matrix" if n.len() == 6 => .Some([n[0], n[1], n[2], n[3], n[4], n[5]])
+        "translate" if n.len() == 1 => .Some([1.0, 0.0, 0.0, 1.0, n[0], 0.0])
+        "translate" if n.len() == 2 => .Some([1.0, 0.0, 0.0, 1.0, n[0], n[1]])
+        "scale" if n.len() == 1 => .Some([n[0], 0.0, 0.0, n[0], 0.0, 0.0])
+        "scale" if n.len() == 2 => .Some([n[0], 0.0, 0.0, n[1], 0.0, 0.0])
+        "rotate" if n.len() == 1 => {
+            let (sin, cos) = (n[0] * RADIANS).sin_cos()
+            .Some([cos, sin, -sin, cos, 0.0, 0.0])
+        }
+        "rotate" if n.len() == 3 => {
+            let (sin, cos) = (n[0] * RADIANS).sin_cos()
+            let (x, y) = (n[1], n[2])
+            .Some([cos, sin, -sin, cos, x - cos * x + sin * y, y - sin * x - cos * y])
+        }
+        "skewX" if n.len() == 1 => .Some([1.0, 0.0, (n[0] * RADIANS).tan(), 1.0, 0.0, 0.0])
+        "skewY" if n.len() == 1 => .Some([1.0, (n[0] * RADIANS).tan(), 0.0, 1.0, 0.0, 0.0])
+        _ => .None
+    }
+}
+
+/// How far the handles of a curve are from its ends, for a quarter of a circle
+/// of radius one.
+priv const QUARTER: f64 = 0.552_284_749_830_793_6
+
+@derive(Copy)
+priv struct ShapePoint { x: f64 = 0.0, y: f64 = 0.0 }
+
+/// The outline of a shape, as PDF writes it.
+priv struct ShapeOutline {
+    ops: std.text.Builder = std.text.Builder.new()
+    start: ShapePoint = ShapePoint {}
+    at: ShapePoint = ShapePoint {}
+    open: bool = false
+}
+
+priv fn ShapeOutline.put(mut o: ShapeOutline, numbers: [f64], op: str) {
+    for value in numbers { push_number(mut o.ops, value, 4) }
+    o.ops.push_str(op)
+    o.ops.push_byte('\n')
+}
+
+priv fn ShapeOutline.move_to(mut o: ShapeOutline, x: f64, y: f64) {
+    o.put([x, y], "m")
+    o.start = ShapePoint { x, y }
+    o.at = o.start
+    o.open = true
+}
+
+/// A part drawn after a closed one starts where that one started.
+priv fn ShapeOutline.begin(mut o: ShapeOutline) {
+    if !o.open { o.move_to(o.start.x, o.start.y) }
+}
+
+priv fn ShapeOutline.line_to(mut o: ShapeOutline, x: f64, y: f64) {
+    o.begin()
+    o.put([x, y], "l")
+    o.at = ShapePoint { x, y }
+}
+
+priv fn ShapeOutline.curve_to(mut o: ShapeOutline, a: ShapePoint, b: ShapePoint, to: ShapePoint) {
+    o.begin()
+    o.put([a.x, a.y, b.x, b.y, to.x, to.y], "c")
+    o.at = to
+}
+
+priv fn ShapeOutline.close(mut o: ShapeOutline) {
+    if o.open { o.ops.push_str("h\n") }
+    o.at = o.start
+    o.open = false
+}
+
+/// An ellipse, turned by an angle.
+@derive(Copy)
+priv struct TurnedEllipse { centre: ShapePoint, rx: f64, ry: f64, sin: f64, cos: f64 }
+
+/// The place on the ellipse at an angle of it, and where the outline goes from
+/// there.
+priv fn TurnedEllipse.point(e: TurnedEllipse, angle: f64) -> (ShapePoint, ShapePoint) {
+    let (s, c) = angle.sin_cos()
+    let place = ShapePoint {
+        x: e.centre.x + e.rx * e.cos * c - e.ry * e.sin * s
+        y: e.centre.y + e.rx * e.sin * c + e.ry * e.cos * s
+    }
+    let going = ShapePoint {
+        x: -e.rx * e.cos * s - e.ry * e.sin * c
+        y: -e.rx * e.sin * s + e.ry * e.cos * c
+    }
+    (place, going)
+}
+
+priv fn angle_between(u: ShapePoint, v: ShapePoint) -> f64 {
+    (u.x * v.y - u.y * v.x).atan2(u.x * v.x + u.y * v.y)
+}
+
+/// An arc of an ellipse from where the outline is to `to`, as SVG describes
+/// arcs: by its radii, its turn, and which of four arcs it is.
+priv fn ShapeOutline.arc_to(
+    mut o: ShapeOutline, radii: ShapePoint, turn: f64, large: bool, sweep: bool, to: ShapePoint,
+) {
+    let from = o.at
+    let (rx, ry) = (radii.x.abs(), radii.y.abs())
+    if from.x == to.x && from.y == to.y { return }
+    if rx == 0.0 || ry == 0.0 {
+        o.line_to(to.x, to.y)
+        return
+    }
+    let (sin, cos) = (turn * RADIANS).sin_cos()
+    let (dx, dy) = ((from.x - to.x) / 2.0, (from.y - to.y) / 2.0)
+    let (x1, y1) = (cos * dx + sin * dy, -sin * dx + cos * dy)
+    // Radii that are too small to reach are made greater.
+    let reach = (x1 / rx) * (x1 / rx) + (y1 / ry) * (y1 / ry)
+    if reach > 1.0 {
+        rx = rx * reach.sqrt()
+        ry = ry * reach.sqrt()
+    }
+    let below = (rx * y1) * (rx * y1) + (ry * x1) * (ry * x1)
+    let root = (((rx * ry) * (rx * ry) - below) / below).max(0.0).sqrt()
+    if large == sweep { root = -root }
+    let (cx1, cy1) = (root * rx * y1 / ry, -root * ry * x1 / rx)
+    let centre = ShapePoint {
+        x: cos * cx1 - sin * cy1 + (from.x + to.x) / 2.0
+        y: sin * cx1 + cos * cy1 + (from.y + to.y) / 2.0
+    }
+    let first = ShapePoint { x: (x1 - cx1) / rx, y: (y1 - cy1) / ry }
+    let last = ShapePoint { x: (-x1 - cx1) / rx, y: (-y1 - cy1) / ry }
+    let start = angle_between(ShapePoint { x: 1.0 }, first)
+    let around = angle_between(first, last)
+    if !sweep && around > 0.0 {
+        around -= 2.0 * std.f64.PI
+    } else if sweep && around < 0.0 {
+        around += 2.0 * std.f64.PI
+    }
+    // No part of the arc is more than a quarter of the way around.
+    let parts = (around.abs() / (std.f64.PI / 2.0) - 1e-9).ceil().max(1.0)
+    let step = around / parts
+    let handle = 4.0 / 3.0 * (step / 4.0).tan()
+    let ellipse = TurnedEllipse { centre, rx, ry, sin, cos }
+    for part in 0..parts.to_u64() {
+        let (p1, d1) = ellipse.point(start + step * part.to_f64())
+        let (p2, d2) = ellipse.point(start + step * (part + 1).to_f64())
+        o.curve_to(
+            ShapePoint { x: p1.x + handle * d1.x, y: p1.y + handle * d1.y },
+            ShapePoint { x: p2.x - handle * d2.x, y: p2.y - handle * d2.y },
+            if part + 1 == parts.to_u64() { to } else { p2 },
+        )
+    }
+}
+
+priv fn ShapeOutline.ellipse(mut o: ShapeOutline, cx: f64, cy: f64, rx: f64, ry: f64) {
+    let (kx, ky) = (rx * QUARTER, ry * QUARTER)
+    o.move_to(cx + rx, cy)
+    o.curve(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+    o.curve(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+    o.curve(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+    o.curve(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    o.close()
+}
+
+priv fn ShapeOutline.rect(
+    mut o: ShapeOutline, x: f64, y: f64, width: f64, height: f64, rx: f64, ry: f64,
+) {
+    if rx <= 0.0 || ry <= 0.0 {
+        o.put([x, y, width, height], "re")
+        return
+    }
+    let (right, bottom) = (x + width, y + height)
+    let (kx, ky) = (rx * (1.0 - QUARTER), ry * (1.0 - QUARTER))
+    o.move_to(x + rx, y)
+    o.line_to(right - rx, y)
+    o.curve(right - kx, y, right, y + ky, right, y + ry)
+    o.line_to(right, bottom - ry)
+    o.curve(right, bottom - ky, right - kx, bottom, right - rx, bottom)
+    o.line_to(x + rx, bottom)
+    o.curve(x + kx, bottom, x, bottom - ky, x, bottom - ry)
+    o.line_to(x, y + ry)
+    o.curve(x, y + ky, x + kx, y, x + rx, y)
+    o.close()
+}
+
+/// A curve by the numbers of its handles and its end.
+priv fn ShapeOutline.curve(
+    mut o: ShapeOutline, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64,
+) {
+    o.curve_to(ShapePoint { x: ax, y: ay }, ShapePoint { x: bx, y: by }, ShapePoint { x, y })
+}
+
+/// The point that two numbers give. A point may be relative to `from`.
+priv fn ShapeNumbers.point(mut n: ShapeNumbers, from: ShapePoint) -> Option<ShapePoint> {
+    let x = from.x + n.number()?
+    let y = from.y + n.number()?
+    .Some(ShapePoint { x, y })
+}
+
+/// The handle that mirrors the one before the point `at`, if there was one.
+priv fn mirrored(at: ShapePoint, before: Option<ShapePoint>) -> ShapePoint {
+    let .Some(handle) = before else { return at }
+    ShapePoint { x: 2.0 * at.x - handle.x, y: 2.0 * at.y - handle.y }
+}
+
+/// The handle at the end `end` of a curve that is the same as the one with the
+/// single handle `handle`.
+priv fn toward(end: ShapePoint, handle: ShapePoint) -> ShapePoint {
+    ShapePoint {
+        x: end.x + 2.0 / 3.0 * (handle.x - end.x)
+        y: end.y + 2.0 / 3.0 * (handle.y - end.y)
+    }
+}
+
+/// The `d` attribute of a `path`.
+priv fn ShapeOutline.path(mut o: ShapeOutline, data: str) -> Option<()> {
+    let numbers = ShapeNumbers { text: data }
+    // The handle before the point the outline is at, for the commands that
+    // mirror it: of a curve with two handles, and with one.
+    let cubic: Option<ShapePoint> = .None
+    let quadratic: Option<ShapePoint> = .None
+    let first = true
+    while numbers.more() {
+        let letter = numbers.letter()?
+        let command = std.text.ascii_upper(letter)
+        let relative = command != letter
+        if first && command != 'M' { return .None }
+        first = false
+        if command == 'Z' {
+            o.close()
+            cubic = .None
+            quadratic = .None
+            continue
+        }
+        let again = false
+        loop {
+            let from = if relative { o.at } else { ShapePoint {} }
+            let next_cubic: Option<ShapePoint> = .None
+            let next_quadratic: Option<ShapePoint> = .None
+            match command {
+                'M' if !again => {
+                    let to = numbers.point(from)?
+                    o.move_to(to.x, to.y)
+                }
+                'M' | 'L' => {
+                    let to = numbers.point(from)?
+                    o.line_to(to.x, to.y)
+                }
+                'H' => o.line_to(from.x + numbers.number()?, o.at.y)
+                'V' => o.line_to(o.at.x, from.y + numbers.number()?)
+                'C' | 'S' => {
+                    let mirror = mirrored(o.at, cubic)
+                    let a = if command == 'C' { numbers.point(from)? } else { mirror }
+                    let b = numbers.point(from)?
+                    o.curve_to(a, b, numbers.point(from)?)
+                    next_cubic = .Some(b)
+                }
+                'Q' | 'T' => {
+                    let mirror = mirrored(o.at, quadratic)
+                    let handle = if command == 'Q' { numbers.point(from)? } else { mirror }
+                    let to = numbers.point(from)?
+                    // The same curve with two handles.
+                    o.curve_to(toward(o.at, handle), toward(to, handle), to)
+                    next_quadratic = .Some(handle)
+                }
+                'A' => {
+                    let radii = numbers.point(ShapePoint {})?
+                    let turn = numbers.number()?
+                    let large = numbers.flag()?
+                    let sweep = numbers.flag()?
+                    let to = numbers.point(from)?
+                    o.begin()
+                    o.arc_to(radii, turn, large, sweep, to)
+                }
+                _ => return .None
+            }
+            cubic = next_cubic
+            quadratic = next_quadratic
+            again = true
+            if !numbers.more() || !numbers.next_in("0123456789+-.") { break }
+        }
+    }
+    .Some(())
+}
+
+/// Writes the shapes of the elements as they are read.
+priv struct ShapeWriter {
+    content: std.text.Builder
+    opacities: Vec<Opacity>
+    /// The size of the box, which percentages are of.
+    width: f64
+    height: f64
+}
+
+/// Reads an attribute that is a length. One that is not there is nought.
+priv fn ShapeElement.length(
+    element: ShapeElement, key: str, whole: Option<f64>,
+) -> f64 fails { Refusal } {
+    let .Some(value) = element.attr(key) else { return 0.0 }
+    shape_length(value, whole)?
+}
+
+/// Starts to write shapes that are moved by some matrices.
+priv fn ShapeWriter.place(mut w: ShapeWriter, matrices: [[f64; 6]]) {
+    w.content.push_str("q\n")
+    for matrix in matrices {
+        for value in matrix { push_number(mut w.content, value, 6) }
+        w.content.push_str("cm\n")
+    }
+}
+
+priv fn ShapeWriter.color(mut w: ShapeWriter, color: pmd.Rgb, op: str) {
+    for part in [color.r, color.g, color.b] {
+        push_number(mut w.content, part.to_f64() / 255.0, 4)
+    }
+    w.content.push_str(op)
+    w.content.push_byte('\n')
+}
+
+priv fn ShapeWriter.number(mut w: ShapeWriter, value: f64, op: str) {
+    push_number(mut w.content, value, 4)
+    w.content.push_str(op)
+    w.content.push_byte('\n')
+}
+
+/// The outline of an element that is a shape.
+priv fn ShapeWriter.outline(
+    w: ShapeWriter, element: ShapeElement,
+) -> ShapeOutline fails { Refusal } {
+    let (width, height): (Option<f64>, Option<f64>) = (.Some(w.width), .Some(w.height))
+    let outline = ShapeOutline {}
+    match element.name {
+        "rect" => {
+            let (x, y) = (element.length("x", width)?, element.length("y", height)?)
+            let (wide, high) = (element.length("width", width)?, element.length("height", height)?)
+            let (rx, ry) = (element.length("rx", width)?, element.length("ry", height)?)
+            let has_rx = element.attr("rx") is .Some(value) && value != "auto"
+            let has_ry = element.attr("ry") is .Some(value) && value != "auto"
+            if has_rx && !has_ry { ry = rx }
+            if has_ry && !has_rx { rx = ry }
+            if wide > 0.0 && high > 0.0 {
+                outline.rect(x, y, wide, high, rx.min(wide / 2.0), ry.min(high / 2.0))
+            }
+        }
+        "circle" => {
+            let (cx, cy) = (element.length("cx", width)?, element.length("cy", height)?)
+            let r = element.length("r", .None)?
+            if r > 0.0 { outline.ellipse(cx, cy, r, r) }
+        }
+        "ellipse" => {
+            let (cx, cy) = (element.length("cx", width)?, element.length("cy", height)?)
+            let (rx, ry) = (element.length("rx", width)?, element.length("ry", height)?)
+            if rx > 0.0 && ry > 0.0 { outline.ellipse(cx, cy, rx, ry) }
+        }
+        "line" => {
+            outline.move_to(element.length("x1", width)?, element.length("y1", height)?)
+            outline.line_to(element.length("x2", width)?, element.length("y2", height)?)
+        }
+        "polyline" | "polygon" => {
+            let points = all_numbers(element.attr("points") ?? "")
+            let points = points.filter { points => points.len() % 2 == 0 }
+            let .Some(points) = move points else { fail .Bad("a list of points cannot be read") }
+            for i in 0..points.len() / 2 {
+                let (x, y) = (points[i * 2], points[i * 2 + 1])
+                if i == 0 { outline.move_to(x, y) } else { outline.line_to(x, y) }
+            }
+            if element.name == "polygon" { outline.close() }
+        }
+        "path" => {
+            if outline.path(element.attr("d") ?? "").is_none() {
+                fail .Bad("the outline of a path cannot be read")
+            }
+        }
+        _ => fail .Unsupported("the element `${element.name}`")
+    }
+    outline
+}
+
+/// What an element says about itself alone, and about how it is painted.
+priv struct ShapeLook { paint: ShapePaint, opacity: f64 = 1.0, shown: bool = true }
+
+priv fn ShapeLook.set(mut look: ShapeLook, name: str, value: str) fails { Refusal } {
+    match name {
+        "opacity" => look.opacity = shape_share(value)?
+        "display" => look.shown = value != "none"
+        _ => look.paint.set(name, value)?
+    }
+}
+
+/// Sets the properties of a `style` attribute.
+priv fn ShapeLook.declare(mut look: ShapeLook, style: str) fails { Refusal } {
+    for declared in style.split(";") {
+        let colon = std.bytes.find_byte(declared, 0, declared.len(), ':')
+        if colon == declared.len() { continue }
+        look.set(without_space(declared[..colon]), without_space(declared[colon + 1..]))?
+    }
+}
+
+priv fn ShapeWriter.element(
+    mut w: ShapeWriter, element: ShapeElement, inherited: ShapePaint, root: bool,
+) fails { Refusal } {
+    if element.name is "title" | "desc" | "metadata" | "defs" { return }
+    let look = ShapeLook { paint: inherited.clone() }
+    for attr in element.attrs { look.set(attr.key, attr.value)? }
+    // What the `style` attribute says comes last, so it wins.
+    look.declare(element.attr("style") ?? "")?
+    if !look.shown { return }
+    let (paint, opacity) = (move look.paint, look.opacity)
+    let matrices = shape_transforms(element.attr("transform") ?? "")?
+
+    if element.name == "g" || (element.name == "svg" && root) {
+        if opacity != 1.0 { fail .Unsupported("the opacity of a group") }
+        w.place(matrices)
+        for child in element.children { w.element(child, paint, false)? }
+        w.content.push_str("Q\n")
+        return
+    }
+
+    let outline = w.outline(element)?
+    if element.name == "line" { paint.fill = .None }
+    let filled = paint.fill.is_some() && paint.fill_opacity * opacity > 0.0
+    let stroked = paint.stroke.is_some() && paint.stroke_width > 0.0
+        && paint.stroke_opacity * opacity > 0.0
+    if outline.ops.is_empty() || paint.hidden || (!filled && !stroked) { return }
+    if opacity != 1.0 && filled && stroked {
+        fail .Unsupported("the opacity of a shape with a fill and a stroke")
+    }
+    w.place(matrices)
+    // What is not painted has no opacity to speak of.
+    let opacities = Opacity {
+        fill: if filled { number_text(paint.fill_opacity * opacity, 4) } else { "1" }
+        stroke: if stroked { number_text(paint.stroke_opacity * opacity, 4) } else { "1" }
+    }
+    if opacities.fill != "1" || opacities.stroke != "1" {
+        let index = w.opacities.find_index { known => known == opacities } ?? w.opacities.len()
+        if index == w.opacities.len() { w.opacities.push(opacities) }
+        w.content.push_str("/G$index gs\n")
+    }
+    if filled && paint.fill is .Some(color) { w.color(color, "rg") }
+    if stroked && paint.stroke is .Some(color) {
+        w.color(color, "RG")
+        w.number(paint.stroke_width, "w")
+        if paint.cap != 0 { w.content.push_str("${paint.cap} J\n") }
+        // A PDF file starts with a limit of ten, and SVG with four.
+        if paint.join == 0 {
+            w.number(paint.miter.max(1.0), "M")
+        } else {
+            w.content.push_str("${paint.join} j\n")
+        }
+        if paint.dashes.any({ dash => dash > 0.0 }) {
+            // An odd number of dashes is gone through twice.
+            let count = paint.dashes.len()
+            let dashes: Vec<str> = []
+            for i in 0..count + count * (count % 2) {
+                dashes.push(number_text(paint.dashes[i % count], 4))
+            }
+            w.content.push_str("[${std.text.join(dashes, " ")}] ")
+            w.number(paint.dash_offset, "d")
+        }
+    }
+    w.content.push_str(outline.ops.finish())
+    w.content.push_str(match (filled, stroked, paint.even_odd) {
+        (true, false, false) => "f\n"
+        (true, false, true) => "f*\n"
+        (true, true, false) => "B\n"
+        (true, true, true) => "B*\n"
+        _ => "S\n"
+    })
+    w.content.push_str("Q\n")
+}
+
+/// Reads an SVG image.
+priv fn read_svg(text: str) -> Drawing fails { Refusal } {
+    let .Some(root) = element_tree(text) else { fail .Bad("it is not well-formed XML") }
+    if root.name != "svg" { fail .Bad("its root is not `svg`") }
+    // The box: what `viewBox` says, or else the size of the image.
+    let view: Vec<f64> = []
+    if root.attr("viewBox") is .Some(value) {
+        view = all_numbers(value) ?? []
+        if view.len() != 4 || view[2] <= 0.0 || view[3] <= 0.0 {
+            fail .Bad("its `viewBox` cannot be read")
+        }
+    } else {
+        view = [0.0, 0.0, root.side("width")?, root.side("height")?]
+    }
+    let (left, top, width, height) = (view[0], view[1], view[2], view[3])
+    if width <= 0.0 || height <= 0.0 { fail .Bad("it has no size") }
+    let stretch = match root.attr("preserveAspectRatio") ?? "xMidYMid" {
+        "xMidYMid" | "xMidYMid meet" => false
+        "none" => true
+        other => fail .Unsupported("`preserveAspectRatio=\"$other\"`")
+    }
+    let content = std.text.Builder.new()
+    // In a PDF file the second number of a place grows upward.
+    content.push_str("1 0 0 -1 ${number_text(-left, 4)} ${number_text(top + height, 4)} cm\n")
+    let writer = ShapeWriter { content, opacities: [], width, height }
+    writer.element(root, ShapePaint {}, true)?
+    let ShapeWriter { content, opacities, .. } = move writer
+    Drawing { width, height, stretch, content: content.finish(), opacities }
+}
+
+/// The length of a side of the image.
+priv fn ShapeElement.side(root: ShapeElement, key: str) -> f64 fails { Refusal } {
+    let .Some(value) = root.attr(key) else { fail .Bad("it has no size") }
+    shape_length(value, .None)?.max(0.0)
+}

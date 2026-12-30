@@ -1,0 +1,141 @@
+namespace pmd.layout
+
+priv fn drawing_with(inside: str) -> Drawing fails { Refusal } {
+    read_svg("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\">$inside</svg>")?
+}
+
+/// What draws the shapes, without the lines that every drawing has.
+priv fn drawn_shapes(inside: str) -> str fails { Refusal } {
+    let content = drawing_with(inside)?.content
+    let start = "1 0 0 -1 0 50 cm\nq\n"
+    assert content.starts_with(start) && content.ends_with("Q\n")
+    content[start.len()..content.len() - 2].clone()
+}
+
+priv fn is_bad(read: Result<Drawing, Refusal>) -> bool { read is .Err(.Bad(_)) }
+
+priv fn is_unsupported(read: Result<Drawing, Refusal>) -> bool { read is .Err(.Unsupported(_)) }
+
+test "numbers are written short" {
+    assert number_text(1.0, 4) == "1"
+    assert number_text(-0.00001, 4) == "0"
+    assert number_text(0.5, 4) == "0.5"
+    assert number_text(100.0, 4) == "100"
+    assert number_text(-12.34567, 4) == "-12.3457"
+    assert number_text(1.0 / 3.0, 6) == "0.333333"
+}
+
+test "the box comes from the view box or the size" {
+    let drawing = read_svg("<?xml version=\"1.0\"?>\n<!-- a chart -->\n<svg viewBox='10 20 130 60' width=\"2in\"/>")?
+    assert drawing.width == 130.0
+    assert drawing.height == 60.0
+    assert !drawing.stretch
+    assert drawing.content == "1 0 0 -1 -10 80 cm\nq\nQ\n"
+    let drawing = read_svg("<svg width=\"1in\" height=\"48\" preserveAspectRatio=\"none\"></svg>")?
+    assert drawing.width == 96.0
+    assert drawing.height == 48.0
+    assert drawing.stretch
+    let wrong: Vec<str> = [
+        "<svg width=\"10\"/>",
+        "<svg viewBox=\"0 0 10\"/>",
+        "<svg viewBox=\"0 0 0 10\"/>",
+        "<html/>",
+        "<svg viewBox=\"0 0 1 1\">",
+        "<svg viewBox=\"0 0 1 1\"><g></svg>",
+        "<svg viewBox=\"0 0 1 1\"/><svg/>",
+        "<svg viewBox=0/>",
+        "",
+    ]
+    for text in wrong { assert is_bad(try read_svg(text)) }
+    let other = try read_svg("<svg viewBox=\"0 0 1 1\" preserveAspectRatio=\"xMinYMin slice\"/>")
+    assert is_unsupported(other)
+}
+
+test "shapes are drawn with their fill and stroke" {
+    // With nothing said, a shape is filled with black.
+    assert drawn_shapes("<rect x=\"10\" y=\"12\" width=\"30\" height=\"48\"/>")?
+        == "q\n0 0 0 rg\n10 12 30 48 re\nf\nQ\n"
+    assert drawn_shapes("<rect width=\"50%\" height=\"100%\" fill=\"#2e6e5a\" stroke=\"red\" stroke-width=\"2\"/>")?
+        == "q\n0.1804 0.4314 0.3529 rg\n1 0 0 RG\n2 w\n4 M\n0 0 50 50 re\nB\nQ\n"
+    assert drawn_shapes("<line x1=\"1\" y1=\"2\" x2=\"3\" y2=\"4\" stroke=\"rgb(0, 128, 255)\" stroke-linecap=\"round\" stroke-linejoin=\"bevel\" stroke-dasharray=\"3\" stroke-dashoffset=\"1\"/>")?
+        == "q\n0 0.502 1 RG\n1 w\n1 J\n2 j\n[3 3] 1 d\n1 2 m\n3 4 l\nS\nQ\n"
+    assert drawn_shapes("<polygon points=\"0,0 10,0 5,8\" fill=\"none\" stroke=\"#000\"/><polyline points=\"0 0 1 1\" fill-rule=\"evenodd\"/>")?
+        == "q\n0 0 0 RG\n1 w\n4 M\n0 0 m\n10 0 l\n5 8 l\nh\nS\nQ\nq\n0 0 0 rg\n0 0 m\n1 1 l\nf*\nQ\n"
+    // A quarter of a circle is one curve.
+    let circle = drawn_shapes("<circle cx=\"10\" cy=\"10\" r=\"10\"/>")?
+    assert circle.starts_with("q\n0 0 0 rg\n20 10 m\n20 15.5228 15.5228 20 10 20 c\n")
+    assert circle.split(" c\n").len() == 5
+    let round = drawn_shapes("<rect width=\"20\" height=\"10\" rx=\"50\"/>")?
+    assert round.contains("10 0 m\n10 0 l\n15.5228 0 20 2.2386 20 5 c\n")
+    // Shapes with no size and shapes that nothing paints are left out.
+    assert drawn_shapes("<rect width=\"0\" height=\"5\"/><circle r=\"3\" fill=\"none\"/><path d=\"M0 0h5\" visibility=\"hidden\"/><rect width=\"1\" height=\"1\" display=\"none\"/>")? == ""
+}
+
+test "a group passes on how its shapes are painted" {
+    let group = drawn_shapes("<g fill=\"blue\" transform=\"translate(10 5) scale(2)\"><title>Bars</title><rect width=\"1\" height=\"1\"/><rect width=\"2\" height=\"2\" style=\"fill: lime; unknown: 1\"/></g>")?
+    assert group == "q\n1 0 0 1 10 5 cm\n2 0 0 2 0 0 cm\nq\n0 0 1 rg\n0 0 1 1 re\nf\nQ\nq\n0 1 0 rg\n0 0 2 2 re\nf\nQ\nQ\n"
+    let turned = drawn_shapes("<rect width=\"1\" height=\"1\" transform=\"rotate(90)\"/>")?
+    assert turned.starts_with("q\n0 1 -1 0 0 0 cm\n")
+    let turned = drawn_shapes("<rect width=\"1\" height=\"1\" transform=\"rotate(90, 10, 10) matrix(1 2 3 4 5 6),skewX(45)\"/>")?
+    assert turned.starts_with("q\n0 1 -1 0 20 0 cm\n1 2 3 4 5 6 cm\n1 0 1 1 0 0 cm\n")
+    let color = drawn_shapes("<g color=\"#f00\"><rect width=\"1\" height=\"1\" fill=\"currentColor\"/></g>")?
+    assert color.contains("1 0 0 rg")
+}
+
+test "opacities are named once" {
+    let drawing = drawing_with("<rect width=\"1\" height=\"1\" fill-opacity=\"0.5\"/><rect width=\"1\" height=\"1\" opacity=\"50%\"/><rect width=\"1\" height=\"1\" stroke=\"red\" stroke-opacity=\".25\"/>")?
+    assert drawing.opacities == [Opacity { fill: "0.5", stroke: "1" }, Opacity { fill: "1", stroke: "0.25" }]
+    assert drawing.content.split("/G0 gs").len() == 3
+    assert drawing.content.split("/G1 gs").len() == 2
+}
+
+/// The operators that draw a path, on one line.
+priv fn drawn_path(data: str) -> str fails { Refusal } {
+    let drawn = drawn_shapes("<path d=\"$data\"/>")?
+    let start = "q\n0 0 0 rg\n"
+    assert drawn.starts_with(start) && drawn.ends_with("f\nQ\n")
+    std.text.join(drawn[start.len()..drawn.len() - 4].lines(), " ")
+}
+
+test "a path is drawn command by command" {
+    assert drawn_path("M10 20 30 40L5,6l1-1H0V0h2v3z")?
+        == "10 20 m 30 40 l 5 6 l 6 5 l 0 5 l 0 0 l 2 0 l 2 3 l h"
+    // After a part is closed, the next one starts where that one did.
+    assert drawn_path("m1 1 2 0zl0 2")? == "1 1 m 3 1 l h 1 1 m 1 3 l"
+    assert drawn_path("M0 0C1 2 3 4 5 6S9 8 10 10s1 1 2 2")?
+        == "0 0 m 1 2 3 4 5 6 c 7 8 9 8 10 10 c 11 12 11 11 12 12 c"
+    assert drawn_path("M0 0Q3 3 6 0T12 0")? == "0 0 m 2 2 4 2 6 0 c 8 -2 10 -2 12 0 c"
+    assert drawn_path("M1.5.5-1-2e1")? == "1.5 0.5 m -1 -20 l"
+    // Half a circle, clockwise and the other way, with its flags run together.
+    assert drawn_path("M0 0A5 5 0 0110 0")?
+        == "0 0 m 0 -2.7614 2.2386 -5 5 -5 c 7.7614 -5 10 -2.7614 10 0 c"
+    assert drawn_path("M0 0a5 5 0 0 0 10 0")?
+        == "0 0 m 0 2.7614 2.2386 5 5 5 c 7.7614 5 10 2.7614 10 0 c"
+    // Radii that cannot reach are made greater, and no radius is a line.
+    assert drawn_path("M0 0A1 1 0 0 1 10 0")? == drawn_path("M0 0A5 5 0 0 1 10 0")?
+    assert drawn_path("M0 0A0 5 0 0 1 10 0")? == "0 0 m 10 0 l"
+    let wrong: Vec<str> = ["L1 1", "M1", "M0 0L1", "M0 0X1 1", "M0 0A1 1 0 2 1 5 5", "M0 0 1 1 !"]
+    for data in wrong { assert is_bad(try drawing_with("<path d=\"$data\"/>")) }
+}
+
+test "what is not read is refused" {
+    let refused: Vec<str> = [
+        "<text x=\"1\" y=\"1\">Label</text>",
+        "<image href=\"a.png\"/>",
+        "<use href=\"#a\"/>",
+        "<style>rect { fill: red }</style>",
+        "<rect width=\"1\" height=\"1\" fill=\"url(#gradient)\"/>",
+        "<rect width=\"1\" height=\"1\" fill=\"rebeccapurple\"/>",
+        "<rect width=\"1\" height=\"1\" clip-path=\"url(#clip)\"/>",
+        "<rect width=\"1\" height=\"1\" style=\"filter: blur(2px)\"/>",
+        "<g opacity=\"0.5\"><rect width=\"1\" height=\"1\"/></g>",
+        "<rect width=\"1\" height=\"1\" stroke=\"red\" opacity=\"0.5\"/>",
+        "<rect width=\"1em\" height=\"1\"/>",
+        "<svg viewBox=\"0 0 1 1\"/>",
+    ]
+    for inside in refused { assert is_unsupported(try drawing_with(inside)) }
+    // What is only defined, and never used, is passed over.
+    assert drawn_shapes("<defs><linearGradient id=\"a\"/></defs><desc>None</desc>")? == ""
+    assert is_bad(try drawing_with("<rect width=\"x\"/>"))
+    assert is_bad(try drawing_with("<rect transform=\"spin(1)\"/>"))
+}
