@@ -1,0 +1,344 @@
+/// The commands of the program.
+namespace pmd.cli
+
+priv const USAGE: str = """
+    usage: pmd <command> <file> [<output>] [<name>=<value>...]
+           pmd pdf|svg --as-recorded <file> <output>
+           pmd compile <markdown> <output> [<style>]
+
+    commands:
+      check   report whether the file is valid PMD. If it has a layout section,
+              also whether that is the layout of the document
+      json    print the document's structure as JSON
+      layout  print the layout section that the document's layout gives
+      record  write the file to <output> with its layout in the layout section
+      pdf     write the pages as the PDF file <output>
+      svg     write each page as an SVG file into the directory <output>
+      recalc  write the file to <output> with every cell that a formula is about
+              holding what the formula gives
+      fill    write the file to <output> with each form field <name> holding
+              <value>. `<name>=` empties a field
+      compile write the Markdown file as the PMD file <output>, with its images
+              embedded. <style> is a style sheet to use in place of the built-in
+              one, and the fonts it names with `url(<path>)` are embedded
+
+    pdf and svg paint from the layout section if the file has one, and write
+    nothing unless it is the layout of the document. With --as-recorded they
+    paint the section as it is, and do not check it. recalc and fill record
+    the layout again if the file has a layout section.
+    """
+
+/// Why a command ends early: the exit status, and what to say.
+priv struct Stop { status: u8, said: str }
+
+/// The exit status for a problem in a file that was given.
+priv const PROBLEM: u8 = 1
+/// The exit status if there is no such command, or a file cannot be read or
+/// written.
+priv const NOT_DONE: u8 = 2
+
+/// Runs the command that `args` name, and gives its exit status.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match try obey(args) {
+        .Ok(_) => 0
+        .Err(stop) => {
+            std.sys.Stdio.eprintln(stop.said)
+            stop.status
+        }
+    }
+}
+
+priv fn obey(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let usage = Stop { status: NOT_DONE, said: USAGE.clone() }
+    if args.is_empty() { fail usage }
+    let command = args[0]
+    // The one option there is comes right after its command.
+    let paints = command == "pdf" || command == "svg"
+    let as_recorded = paints && args.len() > 1 && args[1] == "--as-recorded"
+    let given = args[if as_recorded { 2 } else { 1 }..]
+    match (command, given.len()) {
+        ("check", 1) => check(given[0])?
+        ("json", 1) => json(given[0])?
+        ("layout", 1) => layout(given[0])?
+        ("record", 2) => record(given[0], given[1])?
+        ("pdf", 2) => pdf(given[0], given[1], as_recorded)?
+        ("svg", 2) => svg(given[0], given[1], as_recorded)?
+        ("recalc", 2) => recalc(given[0], given[1])?
+        ("compile", 2) => compile(given[0], given[1], .None)?
+        ("compile", 3) => compile(given[0], given[1], .Some(given[2]))?
+        ("fill", count) if count > 2 => fill(given[0], given[1], given[2..])?
+        _ => fail usage
+    }
+}
+
+/// Says a line of the answer.
+priv fn say(line: str) needs { std.sys.Stdio } fails { Stop } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        e => fail Stop { status: NOT_DONE, said: "standard output: ${why(e.kind)}" }
+    }
+}
+
+priv fn read_given(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    read_file(path) catch { FileError { why } => fail Stop { status: NOT_DONE, said: "$path: $why" } }
+}
+
+priv fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    write_file(path, bytes) catch { FileError { why } => fail Stop { status: NOT_DONE, said: "$path: $why" } }
+}
+
+/// The stop for something that is wrong with the file at `path`.
+priv fn problem(path: str, e: pmd.Error) -> Stop {
+    Stop { status: PROBLEM, said: "$path:$e" }
+}
+
+/// The document that a text is, which has to be valid PMD.
+priv fn valid(path: str, text: str) -> pmd.Document fails { Stop } {
+    let doc = pmd.parse(text) catch { e => fail problem(path, e) }
+    let problems = ["$path:$e" for e in pmd.check(doc)]
+    if !problems.is_empty() { fail Stop { status: PROBLEM, said: std.text.join(problems, "\n") } }
+    doc
+}
+
+priv fn warn(path: str, layout: pmd.layout.Layout) needs { std.sys.Stdio } {
+    for warning in layout.warnings { std.sys.Stdio.eprintln("$path:$warning (warning)") }
+}
+
+/// Lays a document out, and says what the author may want to mend.
+priv fn laid_out(path: str, doc: pmd.Document) -> pmd.layout.Layout needs { std.sys.Stdio } fails { Stop } {
+    let layout = pmd.layout.layout(doc) catch { e => fail problem(path, e) }
+    warn(path, layout)
+    layout
+}
+
+priv fn check(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let doc = valid(path, read_given(path)?)?
+    let .Some(section) = doc.layout else {
+        say("$path: ok")?
+        return
+    }
+    let layout = laid_out(path, doc)?
+    layout.confirm(section) catch { e => fail problem(path, e) }
+    say("$path: ok, and its layout section is the layout of the document")?
+}
+
+priv fn json(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    say(pmd.to_json(valid(path, read_given(path)?)?))?
+}
+
+priv fn layout(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    say(laid_out(path, valid(path, read_given(path)?)?)?.record())?
+}
+
+/// A text with the layout of its document in the layout section.
+priv fn recorded(path: str, text: str, layout: pmd.layout.Layout) -> str fails { Stop } {
+    pmd.with_layout(text, .Some(layout.record())) catch { e => fail problem(path, e) }
+}
+
+priv fn record(path: str, output: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let text = read_given(path)?
+    let layout = laid_out(path, valid(path, text)?)?
+    let recorded = recorded(path, text, layout)?
+    write_output(output, recorded)?
+    say("$output: ${layout.pages.len()} pages recorded, ${recorded.len()} bytes from ${text.len()}")?
+}
+
+/// A document that is about to be painted, and its pages.
+priv struct Painting {
+    doc: pmd.Document
+    pages: pmd.layout.Layout
+    /// The pages are those of the layout section.
+    as_recorded: bool
+}
+
+/// The pages that `command` paints. A viewer paints what the layout section
+/// says. Everything else lays the document out.
+priv fn painting(
+    command: str,
+    path: str,
+    unchecked: bool,
+) -> Painting needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let doc = valid(path, read_given(path)?)?
+    let .Some(section) = doc.layout else {
+        let pages = laid_out(path, doc)?
+        return Painting { doc, pages, as_recorded: false }
+    }
+    if unchecked {
+        std.sys.Stdio.eprintln("$path: the layout section is not checked against the document (warning)")
+    } else {
+        // The pages are for someone else to read, so the section is painted
+        // only if it is the layout of the document, or if that is what was
+        // asked for.
+        try { pmd.layout.layout(doc)?.confirm(section)? } catch {
+            e => fail Stop {
+                status: PROBLEM
+                said: "${problem(path, e).said}\n$path: nothing is written. `pmd record` records the layout again, and `pmd $command --as-recorded` paints the section as it is"
+            }
+        }
+    }
+    let pages = pmd.layout.paint(doc) catch { e => fail problem(path, e) }
+    warn(path, pages)
+    Painting { doc, pages, as_recorded: true }
+}
+
+priv fn pdf(
+    path: str,
+    output: str,
+    unchecked: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let painting = painting("pdf", path, unchecked)?
+    let pdf = painting.pages.pdf(painting.doc) catch { e => fail problem(path, e) }
+    write_output(output, pdf)?
+    say("$output: ${painting.pages.pages.len()} pages, ${pdf.len()} bytes")?
+}
+
+priv fn svg(path: str, output: str, unchecked: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let painting = painting("svg", path, unchecked)?
+    std.sys.Fs.make_dir_all(output) catch { e => fail Stop { status: NOT_DONE, said: "$output: ${why(e.kind)}" } }
+    let count = painting.pages.pages.len()
+    // Pages of a run before can be made again, so they are written over.
+    for index in 0..count {
+        let file = "$output/page-${three_digits(index + 1)}.svg"
+        write_in_place(file, painting.pages.page_svg(index)) catch {
+            FileError { why } => fail Stop { status: NOT_DONE, said: "$file: $why" }
+        }
+    }
+    let source = if painting.as_recorded { " from the layout section" } else { "" }
+    say("$path: $count pages written to $output$source")?
+}
+
+/// A number with zeros before it, to a length of three digits.
+priv fn three_digits(n: u64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}
+
+priv fn recalc(path: str, output: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let text = read_given(path)?
+    let changed = pmd.recalculated(text) catch { e => fail problem(path, e) }
+    let said = match lines_changed(text, changed) {
+        0 => "nothing to change"
+        1 => "1 line worked out again"
+        lines => "$lines lines worked out again"
+    }
+    write_changed(Change { path, output, text: changed, said })?
+}
+
+/// `values` are written as `<name>=<value>`.
+priv fn fill(
+    path: str,
+    output: str,
+    values: [str],
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let text = read_given(path)?
+    let changed = text.clone()
+    for value in values {
+        if !value.contains("=") { fail Stop { status: NOT_DONE, said: USAGE.clone() } }
+    }
+    for value in values {
+        let at = value.find("=") ?? value.len()
+        changed = pmd.with_field(changed, value[..at], .Some(value[at + 1..])) catch { e => fail problem(path, e) }
+    }
+    let said = match (lines_changed(text, changed), values.len()) {
+        (0, _) => "nothing to change"
+        (_, 1) => "1 field filled in"
+        (_, fields) => "$fields fields filled in"
+    }
+    write_changed(Change { path, output, text: changed, said })?
+}
+
+/// How many lines of a text a change of it left different.
+priv fn lines_changed(before: str, after: str) -> u64 {
+    let old = std.text.lines(before)
+    let new = std.text.lines(after)
+    let least = std.num.min(old.len(), new.len())
+    let same: u64 = 0
+    for i in 0..least {
+        if old[i] == new[i] { same += 1 }
+    }
+    std.num.max(old.len(), new.len()) - same
+}
+
+/// The text of a file after a command changed it.
+priv struct Change {
+    path: view str
+    output: view str
+    text: str
+    /// What to say about the change.
+    said: str
+}
+
+/// Writes a changed text. It is checked as any other file is, and its layout
+/// is recorded again if it has a layout section.
+priv fn write_changed(change: Change) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let doc = valid(change.path, change.text)?
+    // With no layout section, the changed text is the whole of the answer.
+    if doc.layout is .None {
+        write_output(change.output, change.text)?
+        say("${change.output}: ${change.said}")?
+        return
+    }
+    let layout = laid_out(change.path, doc)?
+    write_output(change.output, recorded(change.path, change.text, layout)?)?
+    say("${change.output}: ${change.said}, ${layout.pages.len()} pages recorded again")?
+}
+
+/// The files that a Markdown file and its style sheet name. A path is
+/// relative to the file that names it.
+layer FilesBeside(move markdown: str, move style: str): pmd.compile.Files needs { std.sys.Fs } {
+    fn read(origin: pmd.compile.Origin, path: str) -> Vec<u8> fails { pmd.compile.Unread } {
+        let file = beside(match origin { .Markdown => markdown, .Style => style }, path)
+        // The document chose this path. Reading a pipe or a device that it
+        // names may never end.
+        if found_at(file) is .Some(kind) && kind != .File {
+            fail pmd.compile.Unread { why: "it is not a file" }
+        }
+        std.sys.Fs.read(file) catch { e => fail pmd.compile.Unread { why: why(e.kind) } }
+    }
+}
+
+/// The path that `path` is when the file `file` names it.
+priv fn beside(file: str, path: str) -> str {
+    std.path.join(std.path.parent_view(file) ?? "", path)
+}
+
+/// Compiles the Markdown file to the PMD file `output`. Nothing is written
+/// if the file would not be valid, or could not be laid out.
+priv fn compile(
+    markdown: str,
+    output: str,
+    style: Option<view str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let source = read_given(markdown)?
+    let style_path = (style ?? "").to_owned()
+    let sheet = if style.is_some() { read_given(style_path)? } else { "" }
+    let look: Option<view str> = if style.is_some() { .Some(sheet) } else { .None }
+    let compiled = provide { FilesBeside(markdown.clone(), move style_path) } {
+        pmd.compile.compile(source, look) catch {
+            e => fail Stop { status: PROBLEM, said: "$markdown:$e" }
+        }
+    }
+    for note in compiled.notes {
+        std.sys.Stdio.eprintln("$markdown:${note.line}: ${note.text} (note)")
+    }
+    // The file is valid. Whether its fonts have every character of its text
+    // is for the layout to say.
+    let layout = try { pmd.layout.layout(pmd.parse(compiled.text)?)? } catch {
+        e => {
+            // The built-in fonts have no Chinese and no Japanese, for example.
+            let hint = if e.code == "missing-glyph" && style is .None {
+                ". The built-in fonts do not have it: give a style sheet with a font that does"
+            } else {
+                ""
+            }
+            fail Stop {
+                status: PROBLEM
+                said: match compiled.markdown_line(e.line) {
+                    .Some(line) => "$markdown:$line: ${e.message} [${e.code}]$hint"
+                    .None => "$markdown: the PMD file cannot be laid out: at its line $e$hint"
+                }
+            }
+        }
+    }
+    warn(output, layout)
+    write_output(output, compiled.text)?
+    say("$output: ${layout.pages.len()} pages, ${compiled.text.len()} bytes")?
+}

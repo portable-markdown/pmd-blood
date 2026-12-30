@@ -1,0 +1,297 @@
+/// The commands, given their arguments as a reader writes them.
+namespace pmd.cli
+
+/// The exit status of a command, and what it said.
+@derive(Eq, Show)
+priv struct Ran { status: u8, said: str }
+
+priv fn ran(args: [view str]) -> Ran needs { std.sys.Fs, std.sys.Process } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let status = run([arg.to_owned() for arg in args])
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        said.push(std.sys.Stdio.Capture.stderr_text()?)
+        Ran { status, said }
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+priv fn sample(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    pmd.testing.read_text("spec/samples/$name")?
+}
+
+test "recalc writes what the formulas give" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let changed = dir.join("changed.pmd")?
+        let out = dir.join("out.pmd")?
+        let text = sample("invoice.pmd")?
+        assert text.contains("|   20 |      61.90 |")
+        put(changed, text.replace("|   20 |      61.90 |", "|   21 |      61.90 |"))?
+
+        let check = ran(["check", changed])?
+        assert check.status == 1
+        assert check.said.contains("wrong-value")
+
+        let recalc = ran(["recalc", changed, out])?
+        assert recalc.status == 0
+        assert recalc.said.contains("4 lines worked out again")
+        assert ran(["check", out])?.status == 0
+        let total = [line.clone() for line in std.sys.Fs.read_text(out)?.split("\n") if line.starts_with("| Total due")]
+        assert total.len() == 1
+        assert total[0].contains("8203.16")
+
+        assert ran(["recalc", out, out])?.said.contains("nothing to change")
+    }
+}
+
+test "fill writes the values to the form section" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let form = dir.join("form.pmd")?
+        let out = dir.join("out.pmd")?
+        put(form, sample("form.pmd")?)?
+
+        let fill = ran(["fill", form, out, "organisation=Analytical Engines", "day-2=yes", "email="])?
+        assert fill.status == 0
+        assert fill.said.contains("3 fields filled in")
+        let text = std.sys.Fs.read_text(out)?
+        let section = text[text.find("%PMD:form")?..]
+        assert section.contains("\norganisation: Analytical Engines\n")
+        assert section.contains("\nday-2: yes\n")
+        assert !section.contains("email")
+        assert ran(["check", out])?.status == 0
+    }
+}
+
+test "fill refuses what the form cannot hold" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let form = dir.join("form.pmd")?
+        let out = dir.join("out.pmd")?
+        put(form, sample("form.pmd")?)?
+
+        for (value, problem) in [
+            ("colour=blue", "the body has no field named `colour`"),
+            ("day-1=maybe", "`day-1` is a check"),
+            ("lunch=fish", "no choice named `lunch` has the value `fish`"),
+        ] {
+            let fill = ran(["fill", form, out, value])?
+            assert fill.status == 1
+            assert fill.said.contains(problem)
+            assert !std.sys.Fs.exists(out)?
+        }
+        assert ran(["fill", form, out, "organisation"])?.status == 2
+    }
+}
+
+test "a recorded layout is recorded again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let form = dir.join("form.pmd")?
+        let recorded = dir.join("recorded.pmd")?
+        let out = dir.join("out.pmd")?
+        put(form, sample("form.pmd")?)?
+        assert ran(["record", form, recorded])?.status == 0
+
+        let fill = ran(["fill", recorded, out, "organisation=Analytical Engines"])?
+        assert fill.status == 0
+        assert fill.said.contains("pages recorded again")
+        assert ran(["check", out])?.said.contains("its layout section is the layout")
+        assert std.sys.Fs.read_text(recorded)? != std.sys.Fs.read_text(out)?
+    }
+}
+
+test "a layout that is not the document's is not painted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let form = dir.join("form.pmd")?
+        let recorded = dir.join("recorded.pmd")?
+        let filled = dir.join("filled.pmd")?
+        let stale = dir.join("stale.pmd")?
+        let outputs = [("pdf", dir.join("out.pdf")?), ("svg", dir.join("pages")?)]
+        put(form, sample("form.pmd")?)?
+        assert ran(["record", form, recorded])?.status == 0
+        assert ran(["fill", recorded, filled, "full-name=Cedarstone"])?.status == 0
+
+        // The pages of a layout that is the document's are written.
+        for (command, output) in outputs {
+            let painted = ran([command, filled, output])?
+            assert painted.status == 0
+            assert !painted.said.contains("warning")
+            std.sys.Fs.remove_tree(output)?
+        }
+
+        // The answer is taken out of the form section by hand. The layout
+        // section still has it, so the pages would show a name that the
+        // document no longer holds.
+        let text = std.sys.Fs.read_text(filled)?
+        assert text.contains("\nfull-name: Cedarstone\n")
+        put(stale, text.replace("\nfull-name: Cedarstone\n", "\n"))?
+        for (command, output) in outputs {
+            let refused = ran([command, stale, output])?
+            assert refused.status == 1
+            assert refused.said.contains("[stale-layout]")
+            assert refused.said.contains("--as-recorded")
+            assert !std.sys.Fs.exists(output)?
+        }
+
+        // Asked for, the section is painted as it is, and the command says
+        // that nothing was checked.
+        for (command, output) in outputs {
+            let painted = ran([command, "--as-recorded", stale, output])?
+            assert painted.status == 0
+            assert painted.said.contains("is not checked against the document (warning)")
+        }
+        assert std.text.from_utf8_slice(std.sys.Fs.read(dir.join("out.pdf")?)?[..5])? == "%PDF-"
+        assert std.sys.Fs.exists(dir.join("pages/page-001.svg")?)?
+
+        // The option belongs to the two commands that paint.
+        assert ran(["check", "--as-recorded", stale])?.status == 2
+    }
+}
+
+test "compile writes a Markdown file as a PMD file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("img")?)?
+        let chart = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>\n"
+        put(dir.join("img/chart.svg")?, chart)?
+        let markdown = "---\ndate: 2026-12-12\n---\nNotes\n=====\n\nSome _text_ and a [link](other.md).\n\n![A chart](img/chart.svg)\n"
+        let notes = dir.join("notes.md")?
+        let out = dir.join("notes.pmd")?
+        put(notes, markdown)?
+
+        let compile = ran(["compile", notes, out])?
+        assert compile.status == 0
+        assert compile.said.contains("notes.pmd: 1 pages, ")
+        assert compile.said.contains("notes.md:7: the link to `other.md` is left as its text")
+        assert std.sys.Fs.read_text(out)?.starts_with("%PMD-0.1\n%PMD:meta\ntitle: Notes\ndate: 2026-12-12\n%PMD:body\n# Notes\n\nSome *text* and a link.\n\n![A chart](asset:chart)\n%PMD:style\n")
+        assert ran(["check", out])?.status == 0
+
+        // A style sheet takes the place of the built-in one, with its fonts.
+        std.sys.Fs.make_dir_all(dir.join("look")?)?
+        std.sys.Fs.write_atomic(dir.join("look/body.ttf")?, pmd.testing.read("pkg/compile/fonts/serif-regular.ttf")?)?
+        let style = "@font-face { font-family: \"Body\"; src: url(body.ttf); font-weight: 400; font-style: normal; }\nbody, h1, em { font-family: \"Body\"; font-weight: 400; font-style: normal; }\n"
+        let plain = dir.join("look/plain.css")?
+        put(plain, style)?
+        let styled = dir.join("styled.pmd")?
+        assert ran(["compile", notes, styled, plain])?.status == 0
+        let written = std.sys.Fs.read_text(styled)?
+        assert written.contains("src: url(asset:body);")
+        assert written.contains("\n%PMD:asset body font/ttf base64\n")
+
+        // What cannot be compiled, or laid out, is said at its line of the
+        // Markdown, and nothing is written.
+        let hanzi = dir.join("hanzi.md")?
+        let none = dir.join("none.pmd")?
+        put(hanzi, "Arrow → text.\n\nThe word 漢字.\n")?
+        let refused = ran(["compile", hanzi, none])?
+        assert refused.status == 1
+        assert refused.said.contains("hanzi.md:3: no embedded font has a glyph for `漢` (U+6F22) [missing-glyph]. The built-in fonts do not have it")
+        let gone = dir.join("gone.md")?
+        put(gone, "![x](gone.png)\n")?
+        let refused = ran(["compile", gone, none])?
+        assert refused.status == 1
+        assert refused.said.contains("gone.md:1: image `gone.png`: ")
+        assert !std.sys.Fs.exists(none)?
+    }
+}
+
+/// A disk with room for a few kilobytes more: a write that needs more fails
+/// partway.
+priv layer ShortOfRoom: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() <= 4096 { return std.sys.Fs.write_all(fd, bytes)? }
+        std.sys.Fs.write_all(fd, bytes[..4096])?
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+test "a write that fails leaves the file that was there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let form = dir.join("form.pmd")?
+        let notes = dir.join("notes.md")?
+        let kept = sample("form.pmd")?
+        put(form, kept)?
+        put(notes, "# Notes\n")?
+
+        let commands: Vec<Vec<view str>> = [
+            ["fill", form, form, "organisation=Analytical Engines"],
+            ["record", form, form],
+            ["compile", notes, form],
+        ]
+        for args in commands {
+            let failed = provide { ShortOfRoom } { ran(args)? }
+            assert failed.status == 2
+            assert failed.said.contains(". The file is as it was")
+            assert std.sys.Fs.read_text(form)? == kept
+            // Nothing else is left beside it either.
+            assert std.sys.Fs.list(dir.path())?.len() == 2
+        }
+    }
+}
+
+@target(os = "macos", os = "linux")
+test "a file that is replaced keeps its permissions and the links to it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let form = dir.join("form.pmd")?
+        let link = dir.join("link.pmd")?
+        let owner_and_group: u32 = 0o640
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(form), .CreateNew, owner_and_group)?
+        defer std.sys.close_quiet(move file)
+        std.sys.Fs.write_all(file, sample("form.pmd")?)?
+        std.sys.Fs.symlink("form.pmd", link)?
+
+        assert ran(["fill", link, link, "organisation=Analytical Engines"])?.status == 0
+        assert std.sys.Fs.stat(link)?.kind is .Symlink
+        assert std.sys.Fs.read_text(form)?.contains("\norganisation: Analytical Engines\n")
+        assert std.sys.Fs.stat(form)?.mode.to_u32() % 0o1000 == owner_and_group
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+@target(os = "macos", os = "linux")
+@timeout(ms: 60000)
+test "a path in a document that leads to no file is not read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let made = std.sys.command("mkfifo")
+        made.args.push(dir.join("pipe")?)
+        let _ = std.sys.Process.run(made)?
+        put(dir.join("pipe.css")?, "@font-face { font-family: \"Body\"; src: url(pipe); }\n")?
+        let notes = dir.join("notes.md")?
+        let out = dir.join("notes.pmd")?
+
+        // Nobody writes to the pipe, so a program that reads it waits for ever.
+        for (text, style, problem) in [
+            ("![x](pipe)\n", "", "image `pipe`: it is not a file"),
+            ("![x](/dev/null)\n", "", "image `/dev/null`: it is not a file"),
+            ("Text.\n", "pipe.css", "`pipe`: it is not a file"),
+        ] {
+            put(notes, text)?
+            let refused = if style == "" {
+                ran(["compile", notes, out])?
+            } else {
+                ran(["compile", notes, out, dir.join(style)?])?
+            }
+            assert refused.status == 1
+            assert refused.said.contains(problem)
+            assert !std.sys.Fs.exists(out)?
+        }
+    }
+}

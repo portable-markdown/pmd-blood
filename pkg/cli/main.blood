@@ -1,0 +1,16 @@
+namespace pmd.cli.main
+
+/// How much stack a command has. Compiling Markdown takes more of it the
+/// deeper quotes and lists are nested, and not every system lets the stack of
+/// the main thread grow.
+priv const STACK: u64 = 64 << 20
+
+/// Runs the command that the arguments name, and gives its exit status.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let deep = std.sys.Thread.Options { stack_bytes: .Some(STACK) }
+    match move std.sys.Thread.spawn(std.os.args(), deep, { move args => pmd.cli.run(args) }) {
+        .Ok(thread) => std.sys.Thread.join(move thread)
+        // With no thread to be had, the command makes do with the stack there is.
+        .Err(_) => pmd.cli.run(std.os.args())
+    }
+}
