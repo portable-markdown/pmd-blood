@@ -1,0 +1,163 @@
+namespace pmd.shape
+
+/// A table with parts after it. In `header` the offsets of the parts are written
+/// as `@0`, `@1` and so on, or as `@0:4` with four bytes.
+priv fn with_parts(header: str, parts: [str]) -> str {
+    let places: Vec<u64> = []
+    let at = 2 * words_of(header.replace("@", "")).len()
+    let bodies = ""
+    for part in parts {
+        places.push(at)
+        at += 2 * words_of(part).len()
+        bodies.push(" | $part")
+    }
+    let out = ""
+    for word in header.split(" ") {
+        if out != "" { out.push(" ") }
+        let halves = (word.strip_prefix("@") ?? "").split(":")
+        if halves[0] == "" {
+            out.push(word)
+            continue
+        }
+        out.push("${places[std.num.parse_u64(halves[0]) ?? 0]}")
+        if halves.len() == 2 { out.push(":${halves[1]}") }
+    }
+    "$out$bodies"
+}
+
+/// A table `GDEF` of version 1.2 with these three tables in it, which may be
+/// empty: the classes of the glyphs, those of the marks, and the sets of marks.
+priv fn made_definitions(classes: [u32], mark_classes: [u32], sets: [u32]) -> Vec<u8> {
+    let at: u32 = 14
+    let words: Vec<u32> = [1, 2, 0, 0, 0, 0, 0]
+    let parts: [[u32]; 3] = [classes, mark_classes, sets]
+    let slots: [u64; 3] = [2, 5, 6]
+    for i in 0..3 {
+        if parts[i].len() == 0 { continue }
+        words[slots[i]] = at
+        at += 2 * parts[i].len().to_u32()
+        for n in parts[i] { words.push(n) }
+    }
+    table_words(words)
+}
+
+priv fn font_with_definitions(move bytes: Vec<u8>) -> Font fails { std.NotFound } {
+    let tables: Vec<MadeTable> = [MadeTable { name: "GDEF", bytes }]
+    Font.read(made_font(tables)).get()?
+}
+
+/// The glyphs from 0 to `end` that are in the set.
+priv fn marks_in_set(font: Font, set: u64, end: u32) -> Vec<u32> {
+    [glyph for glyph in 0..end if is_in_mark_set(font, set, glyph)]
+}
+
+test "glyphs are letters, ligatures or marks" {
+    // Of the glyphs from 3 on, the third and the fourth are marks.
+    let classes: [u32; 9] = [1, 3, 6, 1, 2, 3, 3, 4, 9]
+    let font = font_with_definitions(made_definitions(classes, [2, 1, 6, 20, 7], []))?
+    assert has_glyph_classes(font)
+    assert font.shaping.definitions.props.len() == 9
+    assert glyph_props(font, 2) == GlyphProps.default()
+    assert glyph_props(font, 3) == GlyphProps { flags: GLYPH_BASE }
+    assert glyph_props(font, 4) == GlyphProps { flags: GLYPH_LIGATURE }
+    assert glyph_props(font, 5) == GlyphProps { flags: GLYPH_MARK }
+    assert glyph_props(font, 6) == GlyphProps { flags: GLYPH_MARK, mark_class: 7 }
+    // Parts of ligatures and unknown classes are nothing.
+    assert glyph_props(font, 7) == GlyphProps.default()
+    assert glyph_props(font, 8) == GlyphProps.default()
+    assert glyph_props(font, 0x1_0005) == GlyphProps.default()
+}
+
+test "glyphs with a number of three bytes can have a class" {
+    // Of a class only the two lower bytes count.
+    let classes = words_of("3 65534:3 5:3 1:3 65538:3 3:3 65539:3 4:3")
+    let mark_classes = words_of("4 1:3 65537:3 65540:3 7")
+    let font = font_with_definitions(made_definitions(classes, mark_classes, []))?
+    assert font.shaping.definitions.props.len() == 0x1_0000
+    assert glyph_props(font, 65534) == GlyphProps { flags: GLYPH_BASE }
+    assert glyph_props(font, 65535) == GlyphProps { flags: GLYPH_LIGATURE }
+    assert glyph_props(font, 65536) == GlyphProps { flags: GLYPH_MARK }
+    assert glyph_props(font, 65537) == GlyphProps { flags: GLYPH_MARK, mark_class: 7 }
+    assert glyph_props(font, 65538) == GlyphProps.default()
+    // A set of marks can have such glyphs too.
+    let sets = words_of("1 1 8:4 | 4 2:3 65535:3 65537:3 0:3 65600:3 65600:3 3:3")
+    font = font_with_definitions(made_definitions([], [], sets))?
+    assert marks_in_set(font, 0, 70000) == [65535, 65536, 65537, 65600]
+}
+
+test "a large table has longer offsets to its classes and sets" {
+    // After the offsets of two bytes come one that is not used, and those of
+    // four bytes in the same order.
+    let parts = ["1 3 2 3 1", "1 3 1 7", "1 1 8:4 | 1 2 3 90"]
+    let offsets = "@0 0 0 0 0 0:4 0:4 0:4 0:4 @1:4 @2:4"
+    let font = font_with_definitions(table_words(words_of(with_parts("1 4 $offsets", parts))))?
+    assert glyph_props(font, 3) == GlyphProps { flags: GLYPH_MARK, mark_class: 7 }
+    assert glyph_props(font, 4) == GlyphProps { flags: GLYPH_BASE }
+    assert marks_in_set(font, 0, 100) == [3, 90]
+    font = font_with_definitions(table_words(words_of(with_parts("1 3 $offsets", parts))))?
+    assert glyph_props(font, 3) == GlyphProps { flags: GLYPH_MARK }
+    assert marks_in_set(font, 0, 100) == []
+}
+
+test "a font without classes says so" {
+    assert !has_glyph_classes(font_with_definitions(made_definitions([], [], []))?)
+    assert !has_glyph_classes(font_with_definitions(table_words([1, 0, 0, 0, 0]))?)
+    let none: Vec<MadeTable> = []
+    let font = Font.read(made_font(none)).get()?
+    assert !has_glyph_classes(font) && glyph_props(font, 3) == GlyphProps.default()
+    // A list that ends too soon still says that the classes are there.
+    font = font_with_definitions(made_definitions([1, 3, 9, 1], [], []))?
+    assert has_glyph_classes(font) && glyph_props(font, 3) == GlyphProps.default()
+}
+
+test "sets of marks are near each other or far apart" {
+    // The offsets count from the start of the list, each in two numbers.
+    let sets: [u32; 23] = [
+        1, 4, 0, 20, 0, 28, 0, 0, 0, 36,
+        1, 2, 3, 90, 1, 2, 3, 600, 2, 1, 5, 7, 0,
+    ]
+    let font = font_with_definitions(made_definitions([], [], sets))?
+    assert marks_in_set(font, 0, 700) == [3, 90]
+    assert marks_in_set(font, 1, 700) == [3, 600]
+    assert marks_in_set(font, 2, 700) == []
+    assert marks_in_set(font, 3, 700) == [5, 6, 7]
+    assert marks_in_set(font, 4, 700) == []
+    let bits = [set.has_bits for set in font.shaping.definitions.mark_sets]
+    assert bits == [true, false, false, true]
+}
+
+test "sets of marks that are too much work are left out" {
+    let sets: [u32; 9] = [1, 2, 0, 12, 0, 12, 1, 1, 42]
+    let bytes = made_definitions([], [], sets)
+    let work: u64 = 2
+    assert mark_sets_at(bytes, 14, mut work).len() == 0
+    work = 3
+    let found = mark_sets_at(bytes, 14, mut work)
+    assert found.len() == 2 && found[0].has_bits && found[1].first == 42
+    assert work == 1
+}
+
+test "definitions that are known to be wrong are not used" {
+    let classes: [u32; 4] = [1, 3, 1, 3]
+    let bytes = made_definitions(classes, [], [])
+    while bytes.len() < 490 { bytes.push(0) }
+    let gsub: Vec<u8> = Vec.filled(3046, 0)
+    let gpos: Vec<u8> = Vec.filled(41638, 0)
+    let tables: Vec<MadeTable> = [
+        MadeTable { name: "GDEF", bytes: bytes.clone() }
+        MadeTable { name: "GSUB", bytes: gsub }
+        MadeTable { name: "GPOS", bytes: gpos.clone() }
+    ]
+    assert !has_glyph_classes(Font.read(made_font(tables)).get()?)
+    tables = [MadeTable { name: "GDEF", bytes }, MadeTable { name: "GPOS", bytes: gpos }]
+    assert has_glyph_classes(Font.read(made_font(tables)).get()?)
+}
+
+test "the glyphs of a real font are known" {
+    provide { std.sys.SystemFs } {
+        let font = Font.read(pmd.testing.read("pkg/compile/fonts/whole/NotoSerif-Regular.ttf")?).get()?
+        assert has_glyph_classes(font)
+        assert glyph_props(font, font.glyph('A').get()?).flags == GLYPH_BASE
+        assert glyph_props(font, font.glyph(0x301).get()?).flags == GLYPH_MARK
+    }
+}

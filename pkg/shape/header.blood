@@ -1,0 +1,40 @@
+/// The headers of the tables `GDEF`, `GSUB` and `GPOS`. Later versions of these
+/// tables have longer headers, which name more parts and have room for longer
+/// offsets.
+namespace pmd.shape
+
+/// How many bytes `GSUB` and `GPOS` have at least, and how many `GDEF` has.
+priv const LAYOUT_HEADER_LEN: u64 = 10
+priv const DEFINITIONS_HEADER_LEN: u64 = 12
+
+/// How long a table is, or 0 if it does not even have its header.
+priv fn usable_table_len(font: Font, tag: [u8], header_len: u64) -> u64 {
+    let .Some(range) = table_range(font, tag) else { return 0 }
+    let len = range.end - range.start
+    if len < header_len { 0 } else { len }
+}
+
+/// Whether a table has version 1 and at least the minor version `minor`.
+priv fn has_version(table: [u8], minor: u16) -> bool {
+    std.bytes.load_u16_be(table, 0) == 1 && std.bytes.load_u16_be(table, 2) >= minor
+}
+
+/// A part of a table that the header names.
+@derive(Copy, Eq, Show)
+priv struct HeaderPart {
+    at: u64
+    /// Whether the longer offset leads there.
+    is_far: bool
+}
+
+/// The part that the offset at `at` leads to. The header of a large table has
+/// a longer offset at `far_at` too, which counts instead if it is not 0.
+priv fn part_in_header(table: [u8], at: u64, far_at: u64, is_large: bool) -> Option<HeaderPart> {
+    if is_large {
+        if far_at + 4 > table.len() { return .None }
+        if std.bytes.load_u32_be(table, far_at) != 0 {
+            return .Some(HeaderPart { at: place_by_offset(table, 0, far_at, 4)?, is_far: true })
+        }
+    }
+    .Some(HeaderPart { at: place_at(table, 0, at)?, is_far: false })
+}

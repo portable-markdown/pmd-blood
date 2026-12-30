@@ -10,6 +10,7 @@ priv struct ShapingData {
     /// that come before them.
     selectors: SelectorMap = SelectorMap {}
     other_selectors: SelectorMap = SelectorMap {}
+    definitions: GlyphDefinitions = GlyphDefinitions {}
 }
 
 priv fn shaping_data(font: Font) -> ShapingData {
@@ -20,5 +21,16 @@ priv fn shaping_data(font: Font) -> ShapingData {
     if table_range(font, b"DMAP") is .Some(range) {
         shaping.other_selectors = selector_map(font.data, range)
     }
+    let work = work_to_prepare(font)
+    shaping.definitions = glyph_definitions(font, mut work)
     shaping
+}
+
+/// How much may be done to prepare the tables of a font. The parts of a table
+/// may overlap, so a small font could ask for years of it.
+priv fn work_to_prepare(font: Font) -> u64 {
+    let len = usable_table_len(font, b"GSUB", LAYOUT_HEADER_LEN)
+        + usable_table_len(font, b"GPOS", LAYOUT_HEADER_LEN)
+        + usable_table_len(font, b"GDEF", DEFINITIONS_HEADER_LEN)
+    std.num.min(std.num.max(len * 256, 0x40_0000), 0x800_0000)
 }
