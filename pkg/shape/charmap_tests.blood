@@ -1,0 +1,80 @@
+namespace pmd.shape
+
+test "a byte gives the glyph of each of the first characters" {
+    let subtable: Vec<u32> = [0, 262, 0]
+    for i in 0u32..128 { subtable.push(if i == 32 { 0x0509 } else { 0 }) }
+    let font = font_with_map(1, 0, subtable)?
+    assert glyphs_of(font, ['?', '@', 'A', 'B']) == [0, 5, 9, 0]
+}
+
+test "a row of glyphs starts at some character" {
+    let font = font_with_map(3, 1, [6, 16, 0, 0x41, 3, 7, 0, 9])?
+    assert glyphs_of(font, ['@', 'A', 'B', 'C', 'D']) == [0, 7, 0, 9, 0]
+    let font = font_with_map(3, 10, [10, 0, 0, 24, 0, 0, 1, 0xf600, 0, 2, 7, 9])?
+    assert glyphs_of(font, [0x1f5ff, 0x1f600, 0x1f601, 0x1f602]) == [0, 7, 9, 0]
+}
+
+test "segments give glyphs by a sum or by a list" {
+    // The characters from A to C are glyphs 5 to 7. For those from a to c the
+    // list at the end holds 1, 0 and 3, and 10 is added to them.
+    let subtable: Vec<u32> = [4, 0, 0, 6, 0, 0, 0]
+    for n in [0x43u32, 0x63, 0xffff, 0, 0x41, 0x61, 0xffff] { subtable.push(n) }
+    for n in [0x1_0000u32 - 0x3c, 10, 1, 0, 4, 0, 1, 0, 3] { subtable.push(n) }
+    let font = font_with_map(3, 1, subtable)?
+    assert glyphs_of(font, ['@', 'A', 'B', 'C', 'D']) == [0, 5, 6, 7, 0]
+    assert glyphs_of(font, ['a', 'b', 'c', 'd']) == [11, 0, 13, 0]
+    assert glyphs_of(font, [0xffff, 0x10041]) == [0, 0]
+}
+
+test "groups give glyphs in a row or the same one" {
+    let groups: Vec<u32> = [0, 0, 0, 0, 0, 0, 2, 0, 0x41, 0, 0x43, 0, 5, 1, 0xf600, 1, 0xf601, 0, 9]
+    let subtable: Vec<u32> = [12]
+    for n in groups { subtable.push(n) }
+    let font = font_with_map(3, 10, subtable)?
+    assert glyphs_of(font, ['@', 'A', 'C', 'D', 0x1f600, 0x1f601, 0x1f602]) == [0, 5, 7, 0, 9, 10, 0]
+    subtable[0] = 13
+    let font = font_with_map(3, 10, subtable)?
+    assert glyphs_of(font, ['@', 'A', 'C', 'D', 0x1f600, 0x1f601, 0x1f602]) == [0, 5, 5, 0, 9, 9, 0]
+}
+
+test "a font of symbols has the first characters at another place too" {
+    let font = font_with_map(3, 0, [6, 16, 0, 0xf041, 3, 7, 0, 9])?
+    assert glyphs_of(font, ['A', 'B', 'C', 0xf041, 0xf043, 0x141]) == [7, 0, 9, 7, 9, 0]
+}
+
+test "a map for mac roman is looked up in its codes" {
+    // The codes 138 and 219 are for ä and €.
+    let subtable: Vec<u32> = [6, 0, 0, 0x7f, 93]
+    for i in 0u32..93 { subtable.push(i + 1) }
+    let font = font_with_map(1, 0, subtable)?
+    assert glyphs_of(font, [0x7f, 0xe4, 0x20ac, 0x8a, 0xdb]) == [1, 12, 93, 0, 0]
+}
+
+test "the map with the most characters is chosen" {
+    // Each subtable gives another glyph for A. The one for the first plane
+    // comes first, and the one with an unknown format is passed over.
+    let words: Vec<u32> = [0, 3, 3, 1, 0, 28, 3, 10, 0, 40, 0, 4, 0, 42]
+    for n in [6u32, 12, 0, 0x41, 1, 7, 99, 10, 0, 0, 0, 0, 0, 0, 0x41, 0, 1, 8] { words.push(n) }
+    let bytes = table_words(words)
+    let font = Font.read(made_font([MadeTable { name: "cmap", bytes: bytes.clone() }])).get()?
+    assert font.glyph('A') == .Some(8)
+    // Without that one the first plane is left.
+    let short = bytes[..42].to_vec()
+    let font = Font.read(made_font([MadeTable { name: "cmap", bytes: short }])).get()?
+    assert font.glyph('A') == .Some(7)
+}
+
+test "a map whose lists are cut off has no glyphs" {
+    assert font_with_map(3, 1, [6, 16, 0, 0x41, 3, 7, 8])?.glyph('A') == .None
+    assert font_with_map(3, 1, [4, 0, 0, 2, 0, 0, 0, 0x41, 0, 0x41, 1])?.glyph('A') == .None
+    assert font_with_map(3, 10, [12, 0, 0, 0, 0, 0, 0xffff, 0xffff, 0, 0x41])?.glyph('A') == .None
+}
+
+test "the table of changed characters comes before the other one" {
+    let tables: Vec<MadeTable> = [
+        MadeTable { name: "DMAP", bytes: made_char_map(3, 1, [6, 14, 0, 0x41, 2, 20, 0]) },
+        MadeTable { name: "cmap", bytes: made_char_map(3, 1, [6, 16, 0, 0x41, 3, 7, 8, 9]) },
+    ]
+    let font = Font.read(made_font(tables)).get()?
+    assert glyphs_of(font, ['A', 'B', 'C', 'D']) == [20, 8, 9, 0]
+}

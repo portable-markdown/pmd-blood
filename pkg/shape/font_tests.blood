@@ -34,6 +34,25 @@ priv fn push_directory(mut out: std.bytes.Bytes, tables: [MadeTable]) {
     for table in tables { out.push_bytes(table.bytes) }
 }
 
+/// A table with one subtable for characters.
+priv fn made_char_map(platform: u32, encoding: u32, subtable: [u32]) -> Vec<u8> {
+    let words: Vec<u32> = [0, 1, platform, encoding, 0, 12]
+    for n in subtable { words.push(n) }
+    table_words(words)
+}
+
+/// A font in which the characters have glyphs by this subtable.
+priv fn font_with_map(platform: u32, encoding: u32, subtable: [u32]) -> Font fails { std.NotFound } {
+    let bytes = made_char_map(platform, encoding, subtable)
+    let tables: Vec<MadeTable> = [MadeTable { name: "cmap", bytes }]
+    Font.read(made_font(tables)).get()?
+}
+
+/// The glyphs of these characters, 0 for those that have none.
+priv fn glyphs_of(font: Font, chars: [u32]) -> Vec<u32> {
+    [font.glyph(ch) ?? 0 for ch in chars]
+}
+
 test "a font has its numbers" {
     provide { std.sys.SystemFs } {
         let font = Font.read(pmd.testing.read("pkg/compile/fonts/serif-regular.ttf")?).get()?
@@ -42,6 +61,16 @@ test "a font has its numbers" {
         assert font.line_extent() == .Some(LineExtent { ascender: 1069, descender: -293 })
         assert font.underline() == .Some(Rule { position: -100, thickness: 50 })
         assert font.strike_through() == .Some(Rule { position: 322, thickness: 50 })
+    }
+}
+
+test "a font has glyphs for its characters" {
+    provide { std.sys.SystemFs } {
+        let font = Font.read(pmd.testing.read("pkg/compile/fonts/serif-regular.ttf")?).get()?
+        assert glyphs_of(font, [' ', 'A', 'a', 0xe9, 0x2014, 0x20ac]) == [1, 34, 66, 169, 199, 210]
+        assert font.glyph(0) == .None
+        assert font.glyph(0xfb01) == .None
+        assert font.glyph(0x1f600) == .None
     }
 }
 
@@ -79,6 +108,7 @@ test "a font without tables has the usual numbers" {
     assert font.line_extent() == .None
     assert font.underline() == .None
     assert font.strike_through() == .None
+    assert font.glyph('A') == .None
 }
 
 test "a directory that the file cuts off lists no tables" {

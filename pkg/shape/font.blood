@@ -10,14 +10,27 @@ pub struct Font {
     /// The tables, by the four letters of their names as one number.
     priv tables: std.BTreeMap<u32, TableRange>
     priv metrics: FontMetrics
+    /// The glyphs that `DMAP` gives to characters, in place of those of
+    /// `cmap`. Few fonts have that table.
+    priv other_glyphs: CharMap
+    /// The glyphs that `cmap` gives to characters.
+    priv glyphs: CharMap
 }
 
 /// Reads the font file `data`, or gives `None` if it is not one.
 pub fn Font.read(move data: Vec<u8>) -> Option<Font> {
     let directory = font_directory(data)?
     let tables = table_ranges(data, directory)
-    let font = Font { data, tables, metrics: FontMetrics.default() }
+    let font = Font {
+        data,
+        tables,
+        metrics: FontMetrics.default(),
+        other_glyphs: CharMap.default(),
+        glyphs: CharMap.default(),
+    }
     font.metrics = metrics_of_tables(font)
+    if table_range(font, b"DMAP") is .Some(range) { font.other_glyphs = char_map(font.data, range) }
+    if table_range(font, b"cmap") is .Some(range) { font.glyphs = char_map(font.data, range) }
     .Some(font)
 }
 
@@ -28,8 +41,7 @@ pub fn Font.units_per_em(font: Font) -> i64 { font.metrics.units_per_em }
 
 /// The table with this name of four letters, such as `b"GSUB"`.
 pub fn Font.table(font: Font, tag: [u8]) -> Option<[u8]> from { font } {
-    let range = font.tables.get_cloned(std.bytes.load_u32_be(tag, 0))?
-    if range.end > font.data.len() { return .None }
+    let range = table_range(font, tag)?
     .Some(font.data[range.start..range.end])
 }
 
@@ -57,9 +69,22 @@ pub fn Font.underline(font: Font) -> Option<Rule> { font.metrics.underline }
 
 pub fn Font.strike_through(font: Font) -> Option<Rule> { font.metrics.strike_through }
 
-/// From where to where a table goes in the file. It may end after the file.
+/// The glyph of a character, if the font has one.
+pub fn Font.glyph(font: Font, ch: u32) -> Option<u32> {
+    let glyph = mapped_glyph(font.data, font.other_glyphs, ch)
+    if glyph == 0 { glyph = mapped_glyph(font.data, font.glyphs, ch) }
+    if glyph == 0 { .None } else { .Some(glyph) }
+}
+
+/// From where to where a table goes in the file.
 @derive(Copy)
 priv struct TableRange { start: u64, end: u64 }
+
+/// Where the table with this name is, or `None` if it is not in the file.
+priv fn table_range(font: Font, tag: [u8]) -> Option<TableRange> {
+    let range = font.tables.get_cloned(std.bytes.load_u32_be(tag, 0))?
+    if range.end > font.data.len() { .None } else { .Some(range) }
+}
 
 /// How many bytes come before the list of tables in a directory.
 priv const DIRECTORY_START: u64 = 12

@@ -1,0 +1,210 @@
+/// The map from characters to glyphs, which a font has in its table `cmap`.
+///
+/// The table has a list of subtables, each with its own encoding and format.
+/// One of them is chosen when the font is read. The places in the file that
+/// looking up a character needs are worked out then too, and all of them are
+/// in the table.
+namespace pmd.shape
+
+/// The subtable of a table `cmap` that gives the glyphs of characters.
+@derive(Copy, Default)
+priv struct CharMap {
+    format: CharMapFormat = .Nothing
+    encoding: CharMapEncoding = .Unicode
+}
+
+/// How the glyphs are stored. `at` is a place in the file.
+@derive(Copy)
+priv enum CharMapFormat {
+    /// The font has no subtable for characters.
+    Nothing
+    /// A byte for each of the first 256 codes.
+    Bytes { at: u64 }
+    /// Two bytes for each of the `count` codes from `first` on.
+    Row { at: u64, first: u32, count: u64 }
+    /// `count` segments of codes. At `at` are the last codes of all of them,
+    /// two bytes each, then two unused bytes, the first codes, the numbers to
+    /// add to the codes, and the ways to the glyphs. The glyphs themselves
+    /// follow, up to `end`.
+    Segments { at: u64, count: u64, end: u64 }
+    /// `count` groups of codes, each with its first and last code and the
+    /// glyph of the first one: `same` if that is the glyph of all of them.
+    Groups { at: u64, count: u64, same: bool }
+}
+
+/// What the codes of a subtable are.
+@derive(Copy, Eq)
+priv enum CharMapEncoding {
+    Unicode
+    /// The codes of a font of symbols. Those below 256 may be at U+F000 to
+    /// U+F0FF.
+    Symbol
+    MacRoman
+}
+
+/// The subtables that map characters, the best first: symbols, then all of
+/// Unicode, then its first plane only, then Mac Roman. The first two bytes are
+/// the platform, the others its encoding.
+priv const CHAR_MAPS: [u32; 10] = [
+    0x0003_0000, 0x0003_000a, 0x0000_0006, 0x0000_0004, 0x0003_0001, 0x0000_0003, 0x0000_0002,
+    0x0000_0001, 0x0000_0000, 0x0001_0000,
+]
+
+/// The characters above U+007F that Mac Roman has, in the order of their
+/// codes, which start at 128.
+priv const MAC_ROMAN: [u16; 128] = [
+    0x00c4, 0x00c5, 0x00c7, 0x00c9, 0x00d1, 0x00d6, 0x00dc, 0x00e1, 0x00e0, 0x00e2, 0x00e4, 0x00e3,
+    0x00e5, 0x00e7, 0x00e9, 0x00e8, 0x00ea, 0x00eb, 0x00ed, 0x00ec, 0x00ee, 0x00ef, 0x00f1, 0x00f3,
+    0x00f2, 0x00f4, 0x00f6, 0x00f5, 0x00fa, 0x00f9, 0x00fb, 0x00fc, 0x2020, 0x00b0, 0x00a2, 0x00a3,
+    0x00a7, 0x2022, 0x00b6, 0x00df, 0x00ae, 0x00a9, 0x2122, 0x00b4, 0x00a8, 0x2260, 0x00c6, 0x00d8,
+    0x221e, 0x00b1, 0x2264, 0x2265, 0x00a5, 0x00b5, 0x2202, 0x2211, 0x220f, 0x03c0, 0x222b, 0x00aa,
+    0x00ba, 0x03a9, 0x00e6, 0x00f8, 0x00bf, 0x00a1, 0x00ac, 0x221a, 0x0192, 0x2248, 0x2206, 0x00ab,
+    0x00bb, 0x2026, 0x00a0, 0x00c0, 0x00c3, 0x00d5, 0x0152, 0x0153, 0x2013, 0x2014, 0x201c, 0x201d,
+    0x2018, 0x2019, 0x00f7, 0x25ca, 0x00ff, 0x0178, 0x2044, 0x20ac, 0x2039, 0x203a, 0xfb01, 0xfb02,
+    0x2021, 0x00b7, 0x201a, 0x201e, 0x2030, 0x00c2, 0x00ca, 0x00c1, 0x00cb, 0x00c8, 0x00cd, 0x00ce,
+    0x00cf, 0x00cc, 0x00d3, 0x00d4, 0xf8ff, 0x00d2, 0x00da, 0x00db, 0x00d9, 0x0131, 0x02c6, 0x02dc,
+    0x00af, 0x02d8, 0x02d9, 0x02da, 0x00b8, 0x02dd, 0x02db, 0x02c7,
+]
+
+/// The best map of characters in the table `cmap` at `table`.
+priv fn char_map(data: [u8], table: TableRange) -> CharMap {
+    let len = table.end - table.start
+    if len < 4 { return CharMap.default() }
+    let count = std.bytes.load_u16_be(data, table.start + 2).to_u64()
+    if len - 4 < 8 * count { return CharMap.default() }
+    for wanted in CHAR_MAPS {
+        for i in 0..count {
+            let record = table.start + 4 + 8 * i
+            if std.bytes.load_u32_be(data, record) != wanted { continue }
+            let offset = std.bytes.load_u32_be(data, record + 4).to_u64()
+            if offset == 0 || offset > len { continue }
+            let .Some(format) = char_map_format(data, table.start + offset, table.end) else { continue }
+            let encoding: CharMapEncoding = match wanted {
+                0x0003_0000 => .Symbol
+                0x0001_0000 => .MacRoman
+                _ => .Unicode
+            }
+            return CharMap { format, encoding }
+        }
+    }
+    CharMap.default()
+}
+
+/// The subtable at `at`, or `None` if it has a format that does not map
+/// characters, or ends before its counts do. One that ends later than that,
+/// but before its lists do, is chosen nevertheless and has no glyphs.
+priv fn char_map_format(data: [u8], at: u64, end: u64) -> Option<CharMapFormat> {
+    let len = end - at
+    if len < 2 { return .None }
+    let format = std.bytes.load_u16_be(data, at)
+    match format {
+        0 if len >= 262 => .Some(.Bytes { at: at + 6 })
+        4 if len >= 16 => {
+            let count = std.bytes.load_u16_be(data, at + 6).to_u64() / 2
+            .Some(if len - 16 < 8 * count { .Nothing } else { .Segments { at: at + 14, count, end } })
+        }
+        6 if len >= 10 => {
+            let first = std.bytes.load_u16_be(data, at + 6).to_u32()
+            let count = std.bytes.load_u16_be(data, at + 8).to_u64()
+            .Some(if len - 10 < 2 * count { .Nothing } else { .Row { at: at + 10, first, count } })
+        }
+        10 if len >= 20 => {
+            let first = std.bytes.load_u32_be(data, at + 12)
+            let count = std.bytes.load_u32_be(data, at + 16).to_u64()
+            .Some(if len - 20 < 2 * count { .Nothing } else { .Row { at: at + 20, first, count } })
+        }
+        12 | 13 if len >= 16 => {
+            let count = std.bytes.load_u32_be(data, at + 12).to_u64()
+            .Some(if len - 16 < 12 * count {
+                .Nothing
+            } else {
+                .Groups { at: at + 16, count, same: format == 13 }
+            })
+        }
+        _ => .None
+    }
+}
+
+/// The glyph of a character, or 0: the glyph for all characters that a font
+/// does not have.
+priv fn mapped_glyph(data: [u8], map: CharMap, ch: u32) -> u32 {
+    let code = ch
+    if map.encoding == .MacRoman && ch > 0x7f {
+        let .Some(i) = mac_roman_index(ch) else { return 0 }
+        code = 128 + i
+    }
+    let glyph = glyph_of_code(data, map.format, code)
+    if glyph == 0 && map.encoding == .Symbol && code <= 0xff {
+        return glyph_of_code(data, map.format, 0xf000 + code)
+    }
+    glyph
+}
+
+priv fn mac_roman_index(ch: u32) -> Option<u32> {
+    for i in 0u32..128 {
+        if MAC_ROMAN[i.to_u64()] == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn glyph_of_code(data: [u8], format: CharMapFormat, code: u32) -> u32 {
+    match format {
+        .Nothing => 0
+        .Bytes { at } => if code < 256 { data[at + code.to_u64()].to_u32() } else { 0 }
+        .Row { at, first, count } => {
+            if code < first || code - first >= count { return 0 }
+            std.bytes.load_u16_be(data, at + 2 * (code - first).to_u64()).to_u32()
+        }
+        .Segments { at, count, end } => glyph_in_segments(data, at, count, end, code)
+        .Groups { at, count, same } => glyph_in_groups(data, at, count, same, code)
+    }
+}
+
+priv fn glyph_in_segments(data: [u8], at: u64, count: u64, end: u64, code: u32) -> u32 {
+    if code > 0xffff { return 0 }
+    let firsts = at + 2 * count + 2
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let i = (low + high) / 2
+        let first = std.bytes.load_u16_be(data, firsts + 2 * i).to_u32()
+        if code < first {
+            high = i
+            continue
+        }
+        if code > std.bytes.load_u16_be(data, at + 2 * i) {
+            low = i + 1
+            continue
+        }
+        let add = std.bytes.load_u16_be(data, firsts + 2 * (count + i)).to_u32()
+        let way = std.bytes.load_u16_be(data, firsts + 2 * (2 * count + i)).to_u64()
+        if way == 0 { return (code + add) & 0xffff }
+        // The way to the glyph of the first code starts at its own place, and
+        // all glyphs come after the last way.
+        let glyphs = firsts + 6 * count
+        let place = firsts + 2 * (2 * count + i) + 2 * (way / 2 + (code - first).to_u64())
+        if place < glyphs || place + 2 > end { return 0 }
+        let glyph = std.bytes.load_u16_be(data, place).to_u32()
+        return if glyph == 0 { 0 } else { (glyph + add) & 0xffff }
+    }
+    0
+}
+
+priv fn glyph_in_groups(data: [u8], at: u64, count: u64, same: bool, code: u32) -> u32 {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let i = (low + high) / 2
+        let group = at + 12 * i
+        let first = std.bytes.load_u32_be(data, group)
+        if code < first {
+            high = i
+        } else if code > std.bytes.load_u32_be(data, group + 4) {
+            low = i + 1
+        } else {
+            let glyph = std.bytes.load_u32_be(data, group + 8)
+            return if same { glyph } else { glyph.wrapping_add(code - first) }
+        }
+    }
+    0
+}
