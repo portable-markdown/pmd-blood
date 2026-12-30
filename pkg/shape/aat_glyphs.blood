@@ -1,0 +1,156 @@
+/// What the tables of Apple Advanced Typography do with the glyphs of a text:
+/// they run machines over them, and change them one by one.
+///
+/// A glyph that is deleted stays in the text as `DELETED_GLYPH` until all
+/// tables are done with it, since they can ask for it.
+namespace pmd.shape
+
+/// The glyphs that a text has, and those that it had since the first table
+/// changed it. A subtable that is about none of them can be left out.
+priv struct SeenGlyphs {
+    /// Whether they are kept. For a few glyphs it is faster to look at the
+    /// text, and then only the glyphs that it has now count.
+    is_kept: bool
+    glyphs: NumberSet
+}
+
+priv fn seen_glyphs(b: ShapeBuffer) -> SeenGlyphs {
+    let seen = SeenGlyphs { is_kept: b.info.len() >= 4, glyphs: NumberSet.default() }
+    for info in b.info { see_glyph(mut seen, info.glyph) }
+    seen
+}
+
+priv fn see_glyph(mut seen: SeenGlyphs, glyph: u32) {
+    if seen.is_kept && glyph < END_OF_NUMBERS { add_number(mut seen.glyphs, glyph) }
+}
+
+/// Whether the text has a glyph of `set`.
+priv fn has_glyph_of(b: ShapeBuffer, seen: SeenGlyphs, set: NumberSet) -> bool {
+    if seen.is_kept { return do_sets_meet(seen.glyphs, set) }
+    for info in b.info {
+        if has_number(set, info.glyph) { return true }
+    }
+    false
+}
+
+/// Notes that the glyph is deleted. What its character was does not matter any
+/// more, except for whether it shows nothing.
+priv fn deleted_info(info: GlyphInfo) -> GlyphInfo {
+    GlyphInfo { kind: .Other, detail: 0, char_flags: info.char_flags | CHAR_DELETED | CHAR_HIDDEN, ..info }
+}
+
+/// Gives the glyph the classes that the font has for `glyph`, if it has any
+/// classes.
+priv fn classed_info(font: Font, info: GlyphInfo, glyph: u32) -> GlyphInfo {
+    if !has_glyph_classes(font) { return info }
+    let props = glyph_props(font, glyph)
+    GlyphInfo { glyph_flags: props.flags, mark_class: props.mark_class, ..info }
+}
+
+/// Puts another glyph in place of the one at `i`, in a step without an output.
+priv fn set_apple_glyph(mut b: ShapeBuffer, mut seen: SeenGlyphs, font: Font, i: u64, glyph: u32) {
+    see_glyph(mut seen, glyph)
+    let info = GlyphInfo { glyph, ..b.info[i] }
+    if glyph == DELETED_GLYPH { info = deleted_info(info) }
+    b.info[i] = classed_info(font, info, glyph)
+}
+
+/// Puts another glyph out in place of the current one.
+priv fn replace_apple_glyph(mut b: ShapeBuffer, mut seen: SeenGlyphs, font: Font, glyph: u32) {
+    see_glyph(mut seen, glyph)
+    let info = b.info[b.idx]
+    if glyph == DELETED_GLYPH { info = deleted_info(info) }
+    b.info[b.idx] = classed_info(font, info, glyph)
+    replace_glyph(mut b, glyph)
+}
+
+/// Puts out one more glyph. At the end of the text it is like the last one that
+/// was put out, and else like the current one, which gets its classes too.
+priv fn add_apple_glyph(mut b: ShapeBuffer, mut seen: SeenGlyphs, font: Font, glyph: u32) {
+    see_glyph(mut seen, glyph)
+    if b.idx < b.info.len() {
+        b.info[b.idx] = added_info(font, b.info[b.idx], glyph)
+        output_glyph(mut b, glyph)
+        return
+    }
+    let at = b.out_len
+    output_glyph(mut b, glyph)
+    if b.out_len > at {
+        let info = added_info(font, output_at(b, at), glyph)
+        set_output(mut b, at, info)
+    }
+}
+
+priv fn added_info(font: Font, info: GlyphInfo, glyph: u32) -> GlyphInfo {
+    if glyph == DELETED_GLYPH { deleted_info(info) } else { classed_info(font, info, glyph) }
+}
+
+/// Deletes the current glyph. It keeps its classes.
+priv fn delete_apple_glyph(mut b: ShapeBuffer, mut seen: SeenGlyphs) {
+    see_glyph(mut seen, DELETED_GLYPH)
+    b.info[b.idx] = deleted_info(b.info[b.idx])
+    replace_glyph(mut b, DELETED_GLYPH)
+}
+
+/// Runs a machine over the text. `step` does what an entry asks for, with the
+/// current glyph and those that were noted before. After the last glyph the
+/// machine sees the end of the text, where `b.idx` is behind all glyphs.
+priv fn run_machine(
+    mut b: ShapeBuffer,
+    table: [u8],
+    machine: AppleMachine,
+    step: (mut ShapeBuffer, MachineEntry) -> (),
+) {
+    let is_kerning = machine.task is .Kern || machine.task is .Attach
+    // Machines that change how many glyphs there are write a new text.
+    let has_output = machine.task is .Ligate || machine.task is .Insert
+    if has_output { start_output(mut b) }
+    let is_idle_at_end = can_end_in(table, machine, 0)
+    let state: i64 = 0
+    b.idx = 0
+    loop {
+        let class = class_at_place(b, table, machine)
+        let .Some(entry) = machine_entry(table, machine, state, class) else { break }
+        let is_idle = state == 0 && entry.state == 0 && is_idle_at_end && !entry.acts && does_advance(entry)
+        if is_idle {
+            // Most glyphs of a text are of no interest to a machine.
+            let goes_on = true
+            while goes_on {
+                step(mut b, entry)
+                if is_run_over(b, !is_kerning) { break }
+                next_glyph(mut b)
+                goes_on = class_at_place(b, table, machine) == class
+            }
+            if is_run_over(b, !is_kerning) { break }
+            continue
+        }
+        let before = glyphs_before(b)
+        if before > 0 && b.idx < b.info.len() && !could_start_here(table, machine, state, class, entry) {
+            count_joined_to_output(mut b, before - 1, b.idx + 1)
+        }
+        step(mut b, entry)
+        state = entry.state
+        if is_run_over(b, !(is_kerning && machine.is_old)) { break }
+        if !move_machine(mut b, does_advance(entry)) { break }
+    }
+    if has_output { end_output(mut b) }
+}
+
+/// Whether a machine is behind the last glyph, or has to stop because a limit
+/// was reached.
+priv fn is_run_over(b: ShapeBuffer, stops_at_limit: bool) -> bool {
+    b.idx >= b.info.len() || stops_at_limit && !b.ok
+}
+
+/// The class of the current glyph.
+priv fn class_at_place(b: ShapeBuffer, table: [u8], machine: AppleMachine) -> u32 {
+    if b.idx < b.info.len() { class_in_machine(table, machine, b.info[b.idx].glyph) } else { END_CLASS }
+}
+
+/// Goes on to the next glyph, or stays at the current one, which counts as
+/// work. Gives whether the machine can go on.
+priv fn move_machine(mut b: ShapeBuffer, advances: bool) -> bool {
+    if !advances { return count_work(mut b, 1) }
+    next_glyph(mut b)
+    b.ok
+}

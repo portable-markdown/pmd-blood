@@ -1,0 +1,138 @@
+namespace pmd.shape
+
+/// A text of these glyphs, each of them a cluster of its own.
+priv fn apple_text(glyphs: [u32]) -> ShapeBuffer {
+    let b = shape_buffer("")
+    for i in 0..glyphs.len() {
+        b.info.push(GlyphInfo { ch: 'a', glyph: glyphs[i], cluster: i.to_u32(), glyph_flags: GLYPH_BASE })
+    }
+    b
+}
+
+priv fn glyphs_of_info(info: [GlyphInfo]) -> Vec<u32> { [one.glyph for one in info] }
+
+/// A font in which glyph 2 is a ligature and glyph 3 a mark of class 7.
+priv fn font_with_marks() -> Font fails { std.NotFound } {
+    font_with_definitions(made_definitions([1, 1, 3, 1, 2, 3], [1, 3, 1, 7], []))?
+}
+
+test "a machine can do its last work without going on" {
+    let b = apple_text([5, 6])
+    b.work_left = 1
+    assert move_machine(mut b, false) && b.idx == 0 && b.work_left == 0
+    assert move_machine(mut b, true) && b.idx == 1 && b.work_left == 0
+    assert !move_machine(mut b, false) && !b.ok
+}
+
+test "a subtable is left out if no glyph of it was seen" {
+    let font = font_with_marks()?
+    let set = NumberSet.default()
+    add_number(mut set, 2)
+    for len in [1u64, 3, 4, 8] {
+        let glyphs: Vec<u32> = Vec.filled(len, 1)
+        let b = apple_text(glyphs)
+        let seen = seen_glyphs(b)
+        assert !has_glyph_of(b, seen, set)
+        set_apple_glyph(mut b, mut seen, font, len - 1, 2)
+        assert has_glyph_of(b, seen, set)
+        assert !has_glyph_of(b, seen, NumberSet.default())
+        // In a longer text, a glyph that was there once still counts.
+        set_apple_glyph(mut b, mut seen, font, len - 1, 1)
+        assert has_glyph_of(b, seen, set) == (len >= 4)
+    }
+}
+
+test "a glyph after the last one of all sets is not kept" {
+    let b = apple_text([1, 2, 0xff_fffe, std.u32.MAX])
+    let seen = seen_glyphs(b)
+    let set = NumberSet.default()
+    add_number(mut set, 0)
+    assert !has_glyph_of(b, seen, set)
+    // This is the last glyph that a font can have.
+    add_number(mut set, 0xff_fffe)
+    assert has_glyph_of(b, seen, set)
+}
+
+test "a glyph in place of another has the classes of the font" {
+    let font = font_with_marks()?
+    let b = apple_text([1, 1, 1])
+    let seen = seen_glyphs(b)
+    set_apple_glyph(mut b, mut seen, font, 0, 3)
+    assert b.info[0].glyph == 3 && b.info[0].glyph_flags == GLYPH_MARK && b.info[0].mark_class == 7
+    set_apple_glyph(mut b, mut seen, font, 1, DELETED_GLYPH)
+    assert b.info[1].char_flags == CHAR_DELETED | CHAR_HIDDEN && b.info[1].glyph_flags == 0
+    // Without classes in the font it keeps those that it has.
+    let plain = font_with_definitions(made_definitions([], [], []))?
+    set_apple_glyph(mut b, mut seen, plain, 2, 3)
+    assert b.info[2].glyph == 3 && b.info[2].glyph_flags == GLYPH_BASE
+}
+
+test "glyphs are replaced, added and deleted while a text is written" {
+    let font = font_with_marks()?
+    let b = apple_text([1, 1, 1])
+    let seen = seen_glyphs(b)
+    start_output(mut b)
+    replace_apple_glyph(mut b, mut seen, font, 3)
+    // The current glyph gets the classes of the one before it.
+    add_apple_glyph(mut b, mut seen, font, 2)
+    next_glyph(mut b)
+    delete_apple_glyph(mut b, mut seen)
+    end_output(mut b)
+    assert glyphs_of_info(b.info) == [3, 2, 1, DELETED_GLYPH]
+    let flags = [info.glyph_flags for info in b.info]
+    assert flags == [GLYPH_MARK, GLYPH_LIGATURE, GLYPH_LIGATURE, GLYPH_BASE]
+    let deleted = [info.char_flags & CHAR_DELETED != 0 for info in b.info]
+    assert deleted == [false, false, false, true]
+}
+
+test "a deleted glyph that is added at the end of the text is marked" {
+    let font = font_with_marks()?
+    let b = apple_text(['A'])
+    let seen = seen_glyphs(b)
+    start_output(mut b)
+    next_glyph(mut b)
+    add_apple_glyph(mut b, mut seen, font, DELETED_GLYPH)
+    assert b.out_len == 2 && output_at(b, 1).glyph == DELETED_GLYPH
+    assert output_at(b, 1).char_flags & CHAR_DELETED != 0
+    assert output_at(b, 0).char_flags & CHAR_DELETED == 0
+}
+
+test "nothing is added to a text without glyphs" {
+    let font = font_with_marks()?
+    let b = apple_text([])
+    let seen = seen_glyphs(b)
+    start_output(mut b)
+    add_apple_glyph(mut b, mut seen, font, DELETED_GLYPH)
+    assert b.out_len == 0
+}
+
+/// The places at which a machine does its steps, and the work that is left.
+/// Glyph 1 leads the machine from the first state to the next one, with these
+/// flags. From there every glyph leads back.
+priv fn places_of_steps(glyphs: [u32], flags: u32, work: i64) -> (Vec<u64>, i64) fails { std.NotFound } {
+    let table = two_state_machine(1, flags)
+    let machine = apple_machine(table, .Rearrange).get()?
+    let b = apple_text(glyphs)
+    b.work_left = work
+    let places: Vec<u64> = []
+    run_machine(mut b, table, machine, { mut b, _ => places.push(b.idx) })
+    (places, b.work_left)
+}
+
+test "a machine sees each glyph" {
+    assert places_of_steps([7, 7, 1, 7, 7], 0, 9)? == ([0, 1, 2, 3, 4], 9)
+    assert places_of_steps([], 0, 9)? == ([0], 9)
+}
+
+test "a machine sees the end of the text if it is not idle" {
+    assert places_of_steps([7, 7, 1], 0, 9)? == ([0, 1, 2, 3], 9)
+    // The last glyph would lead elsewhere if the text started with it. To note
+    // that for two glyphs is work.
+    assert places_of_steps([1, 7, 1, 1], 0, 9)? == ([0, 1, 2, 3, 4], 7)
+}
+
+test "a machine that stays at a glyph works more" {
+    assert places_of_steps([1, 7], ENTRY_STAYS, 9)? == ([0, 0, 1], 8)
+    assert places_of_steps([1, 1], ENTRY_STAYS, 9)? == ([0, 0, 1, 1, 2], 5)
+    assert places_of_steps([1, 1], ENTRY_STAYS, 0)? == ([0], -1)
+}
