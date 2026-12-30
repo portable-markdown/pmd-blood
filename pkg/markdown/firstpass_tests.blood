@@ -1,0 +1,243 @@
+namespace pmd.markdown
+
+priv const ALL_OPTIONS: Options = Options {
+    tables: true
+    footnotes: true
+    strikethrough: true
+    tasklists: true
+    gfm: true
+}
+
+/// The events of a text in the way of HTML.
+priv fn events_in_short(text: str, options: Options) -> str {
+    std.text.join([event_in_short(spanned.event) for spanned in parse(text, options).events], "")
+}
+
+priv fn event_in_short(event: Event) -> str {
+    match event {
+        .Start(tag) => match tag {
+            .Paragraph => "<p>"
+            .Heading(level) => "<h$level>"
+            .BlockQuote(.None) => "<quote>"
+            .BlockQuote(.Some(kind)) => "<quote ${short_name("$kind")}>"
+            .CodeBlock(.Indented) => "<code>"
+            .CodeBlock(.Fenced(info)) => "<code '$info'>"
+            .HtmlBlock => "<html>"
+            .List(.None) => "<ul>"
+            .List(.Some(number)) => "<ol $number>"
+            .Item => "<li>"
+            .FootnoteDefinition(label) => "<note $label>"
+            .Table(alignments) => "<table ${std.text.join([short_name("$a") for a in alignments], " ")}>"
+            .TableHead => "<head>"
+            .TableRow => "<row>"
+            .TableCell => "<cell>"
+            .Emphasis => "<em>"
+            .Strong => "<strong>"
+            .Strikethrough => "<del>"
+            .Link { kind, target, title, .. } => "<a ${short_name("$kind")} '$target' '$title'>"
+            .Image { kind, target, title, .. } => "<img ${short_name("$kind")} '$target' '$title'>"
+        }
+        .End(tag) => match tag {
+            .Paragraph => "</p>"
+            .Heading(level) => "</h$level>"
+            .BlockQuote(_) => "</quote>"
+            .CodeBlock => "</code>"
+            .HtmlBlock => "</html>"
+            .List(is_ordered) => if is_ordered { "</ol>" } else { "</ul>" }
+            .Item => "</li>"
+            .FootnoteDefinition => "</note>"
+            .Table => "</table>"
+            .TableHead => "</head>"
+            .TableRow => "</row>"
+            .TableCell => "</cell>"
+            .Emphasis => "</em>"
+            .Strong => "</strong>"
+            .Strikethrough => "</del>"
+            .Link => "</a>"
+            .Image => "</img>"
+        }
+        .Text(text) => text.clone()
+        .Code(text) => "<tt>$text</tt>"
+        .Html(text) | .InlineHtml(text) => "{$text}"
+        .FootnoteReference(label) => "<sup $label>"
+        .SoftBreak => "|"
+        .HardBreak => "<br>"
+        .Rule => "<hr>"
+        .TaskListMarker(done) => if done { "<x>" } else { "<o>" }
+    }
+}
+
+/// The name of a case without that of its enum.
+priv fn short_name(shown: str) -> str {
+    let start = 0
+    for i in 0..shown.len() { if shown.byte(i) == '.' { start = i + 1 } }
+    shown[start..].clone()
+}
+
+/// Reads the first text of each pair, which must give the second in short.
+priv fn check_events(pairs: [(str, str)]) needs { std.test.Asserts } {
+    for pair in pairs { std.test.assert_eq(pair.0, events_in_short(pair.0, ALL_OPTIONS), pair.1) }
+}
+
+test "an empty line makes a list loose" {
+    check_events([
+        ("- a\n- b\n", "<ul><li>a</li><li>b</li></ul>")
+        ("- a\n\n- b", "<ul><li><p>a</p></li><li><p>b</p></li></ul>")
+        ("- a\n\n  b\n- c", "<ul><li><p>a</p><p>b</p></li><li><p>c</p></li></ul>")
+        ("- a\n  - b\n\n    c\n- d", "<ul><li>a<ul><li><p>b</p><p>c</p></li></ul></li><li>d</li></ul>")
+        ("- a\n+ b\n2) c", "<ul><li>a</li></ul><ul><li>b</li></ul><ol 2><li>c</li></ol>")
+    ])
+}
+
+test "an item can start with one empty line" {
+    check_events([
+        ("-\n  a", "<ul><li>a</li></ul>")
+        ("-\n\n  a", "<ul><li></li></ul><p>a</p>")
+        ("-\n- a", "<ul><li></li><li>a</li></ul>")
+        ("a\n-", "<h2>a</h2>")
+    ])
+}
+
+test "a paragraph goes on without the marks of its containers" {
+    check_events([
+        ("> a\nb", "<quote><p>a|b</p></quote>")
+        ("> - a\nb\n\nc", "<quote><ul><li>a|b</li></ul></quote><p>c</p>")
+        ("> a\n===", "<quote><p>a|===</p></quote>")
+        ("- a\n---", "<ul><li>a</li></ul><hr>")
+        ("> ```\n> a\nb", "<quote><code ''>a\n</code></quote><p>b</p>")
+    ])
+}
+
+test "only a list that starts with one can follow a paragraph" {
+    check_events([("a\n1. b", "<p>a</p><ol 1><li>b</li></ol>"), ("a\n2. b", "<p>a|2. b</p>"), ("a\n-\nb", "<h2>a</h2><p>b</p>")])
+}
+
+test "a tab goes to the next of the stops that are four apart" {
+    check_events([
+        ("-\ta", "<ul><li>a</li></ul>")
+        ("-\t\ta", "<ul><li><code>  a</code></li></ul>")
+        (">\t\ta", "<quote><code>  a</code></quote>")
+    ])
+}
+
+test "headings and rules" {
+    check_events([
+        ("# a #\n## b \\#\n#c\n####### d", "<h1>a</h1><h2>b #</h2><p>#c|####### d</p>")
+        ("a\nb\n===\nc\n---", "<h1>a|b</h1><h2>c</h2>")
+        ("- - -\n***\n__", "<hr><hr><p>__</p>")
+    ])
+}
+
+test "code blocks" {
+    check_events([
+        ("``` a&amp;b\\*c\nd\n\n e\n```", "<code 'a&b*c'>d\n\n e\n</code>")
+        ("~~~\na\n```", "<code ''>a\n```</code>")
+        ("  ```\n   a\n b\n  ````\nc", "<code ''> a\nb\n</code><p>c</p>")
+        ("``` a`b\nc", "<p>``` a`b|c</p>")
+        ("    a\n\n      b\n\nc", "<code>a\n\n  b\n</code><p>c</p>")
+        ("a\n    b", "<p>a|b</p>")
+    ])
+}
+
+test "blocks of html end in one of seven ways" {
+    check_events([
+        ("<pre>\n\n</pre>a\nb", "<html>{<pre>\n}{\n}{</pre>a\n}</html><p>b</p>")
+        ("<!-- a\n\nb --> c\nd", "<html>{<!-- a\n}{\n}{b --> c\n}</html><p>d</p>")
+        ("<?a\n\n?>\nb", "<html>{<?a\n}{\n}{?>\n}</html><p>b</p>")
+        ("<!A\n\n>\nb", "<html>{<!A\n}{\n}{>\n}</html><p>b</p>")
+        ("<![CDATA[\n\n]]>\nb", "<html>{<![CDATA[\n}{\n}{]]>\n}</html><p>b</p>")
+        ("<div>\n*a*\n\nb", "<html>{<div>\n}{*a*\n}</html><p>b</p>")
+        ("<b>\n*a*", "<html>{<b>\n}{*a*}</html>")
+        ("a\n<p>", "<p>a</p><html>{<p>}</html>")
+    ])
+}
+
+test "quotes with a kind" {
+    check_events([
+        ("> [!NOTE]\n> a", "<quote Note><p>a</p></quote>")
+        ("> [!tip]\n>\n> a", "<quote Tip><p>a</p></quote>")
+        ("> [!IMPORTANT]\na", "<quote Important><p>a</p></quote>")
+        ("> [!WARNING]", "<quote Warning></quote>")
+        ("- > [!Caution]\n  > a", "<ul><li><quote Caution><p>a</p></quote></li></ul>")
+        ("> [!note] a", "<quote><p>[!note] a</p></quote>")
+        ("> a\n> [!NOTE]\n> b", "<quote><p>a|[!NOTE]|b</p></quote>")
+    ])
+    assert events_in_short("> [!NOTE]\n> a", Options {}) == "<quote><p>[!NOTE]|a</p></quote>"
+}
+
+test "the rows of a table have as many cells as its head" {
+    check_events([
+        (
+            "|a|b|c|d|\n|-|:-|:-:|-:|",
+            "<table None Left Center Right><head><cell>a</cell><cell>b</cell><cell>c</cell><cell>d</cell></head></table>"
+        )
+        (
+            "a|b\n-|-\n1\n1|2|3\n\n|",
+            "<table None None><head><cell>a</cell><cell>b</cell></head><row><cell>1</cell><cell></cell></row><row><cell>1</cell><cell>2</cell></row></table><p>|</p>"
+        )
+        ("|a|\n|-|-|", "<p>|a|||-|-|</p>")
+    ])
+    assert events_in_short("|a|\n|-|", Options {}) == "<p>|a|||-|</p>"
+}
+
+test "an escaped pipe does not end a cell" {
+    check_events([
+        (
+            "a|b\n-|-\nb\\|c|d",
+            "<table None None><head><cell>a</cell><cell>b</cell></head><row><cell>b|c</cell><cell>d</cell></row></table>"
+        )
+        // The backslash right before the pipe counts, not whether it is escaped.
+        ("a\\\\|b\n-|-", "<p>a\\|b|-|-</p>")
+    ])
+}
+
+test "a table can be in a container and after a paragraph" {
+    check_events([
+        ("a\n|b|\n|-|\nc", "<p>a</p><table None><head><cell>b</cell></head><row><cell>c</cell></row></table>")
+        (
+            "- |a|\n  |-|\n  |b|\n- c",
+            "<ul><li><table None><head><cell>a</cell></head><row><cell>b</cell></row></table></li><li>c</li></ul>"
+        )
+        ("|a|\n|-|\n> b", "<table None><head><cell>a</cell></head></table><quote><p>b</p></quote>")
+    ])
+}
+
+test "footnotes" {
+    check_events([
+        ("[^b]: c\n\n    d\ne\n\nf", "<note b><p>c</p><p>d|e</p></note><p>f</p>")
+        ("[^a]: - b\n    - c", "<note a><ul><li>b</li><li>c</li></ul></note>")
+        ("[^a]:\n\n    b", "<note a><p>b</p></note>")
+        ("> [^a]: b\n[^c]: d", "<quote><note a><p>b</p></note></quote><note c><p>d</p></note>")
+        ("a\n[^b]: c", "<p>a</p><note b><p>c</p></note>")
+    ])
+}
+
+test "definitions of links" {
+    check_events([
+        ("[a]: b\nc\n\n[c]: d 'e'", "<p>c</p>")
+        ("> [a]: b\n\nc", "<quote></quote><p>c</p>")
+        ("[a]: b\n===", "<p>===</p>")
+        // What is after the title makes it no title, and here no definition.
+        ("[a]: b\n'c' d", "<p>'c' d</p>")
+        ("[a]: b 'c' d", "<p>[a]: b 'c' d</p>")
+        ("a\n[b]: c", "<p>a|[b]: c</p>")
+        ("[a]:\n\nb", "<p>[a]:</p><p>b</p>")
+    ])
+}
+
+test "the parts of a definition" {
+    let parsed = parse("[B]: 1\n[a]: <2 &amp;>\n'c'\n[b]: 3\n\n> [ẞ]: 4 (d\n> \\))\n", ALL_OPTIONS)
+    let written = [
+        "${def.label}, ${def.target}, ${def.title ?? "-"}, ${def.start}..${def.end}" for def in parsed.definitions.items()
+    ]
+    assert written == ["B, 1, -, 0..6", "a, 2 &, c, 7..25", "ẞ, 4, d\n), 36..53"]
+}
+
+test "tasks" {
+    check_events([
+        ("- [ ] a\n- [x] b\n1. [X] c", "<ul><li><o>a</li><li><x>b</li></ul><ol 1><li><x>c</li></ol>")
+        ("- [y] a\n- [ ]b\n- c [ ] d", "<ul><li>[y] a</li><li>[ ]b</li><li>c [ ] d</li></ul>")
+        ("- [ ]\n  a", "<ul><li><o>a</li></ul>")
+    ])
+    assert events_in_short("- [ ] a", Options {}) == "<ul><li>[ ] a</li></ul>"
+}

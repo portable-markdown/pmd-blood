@@ -36,3 +36,107 @@ priv fn add_definition(mut definitions: Definitions, move definition: Definition
     definitions.by_label.insert(label, definitions.list.len())
     definitions.list.push(definition)
 }
+
+/// What a source holds.
+pub struct Parsed {
+    pub events: Vec<Spanned>
+    pub definitions: Definitions
+}
+
+/// Reads `source`.
+pub fn parse(source: str, options: Options) -> Parsed {
+    let blocks = run_first_pass(source, options)
+    reset_tree(mut blocks.tree)
+    let events: Vec<Spanned> = []
+    while next_event(mut blocks, source) is .Some(event) { events.push(event) }
+    Parsed { events, definitions: std.mem.take(mut blocks.allocs.refdefs) }
+}
+
+/// Goes one step through the tree, and returns the event of it.
+priv fn next_event(mut p: Blocks, text: str) -> Option<Spanned> {
+    loop {
+        if p.tree.cur is .Some(cur_ix) {
+            // A tight paragraph has no events, but what is in it has.
+            if p.tree.nodes[cur_ix].body is .TightParagraph {
+                push_node(mut p.tree)
+                continue
+            }
+            let Node { start, end, body, next, .. } = p.tree.nodes[cur_ix]
+            let event = item_to_event(mut p.allocs, text, start, end, body)
+            if event is .Start(_) { push_node(mut p.tree) } else { p.tree.cur = next }
+            return .Some(Spanned { event, start, end })
+        }
+        let ix = pop_node(mut p.tree)?
+        let Node { start, end, body, next, .. } = p.tree.nodes[ix]
+        p.tree.cur = next
+        if !(body is .TightParagraph) { return .Some(Spanned { event: .End(body_to_tag_end(body)), start, end }) }
+    }
+}
+
+priv fn body_to_tag_end(body: Body) -> TagEnd {
+    match body {
+        .Emphasis => .Emphasis
+        .Strong => .Strong
+        .Strikethrough => .Strikethrough
+        .Link(_) => .Link
+        .Image(_) => .Image
+        .Heading(level) => .Heading(level)
+        .IndentCodeBlock | .FencedCodeBlock(_) => .CodeBlock
+        .BlockQuote(kind) => .BlockQuote(kind)
+        .HtmlBlock => .HtmlBlock
+        .List { mark, .. } => .List(mark == '.' || mark == ')')
+        .ListItem(_) => .Item
+        .TableHead => .TableHead
+        .TableCell => .TableCell
+        .TableRow => .TableRow
+        .Table(_) => .Table
+        .FootnoteDefinition(_) => .FootnoteDefinition
+        // Nothing else has other nodes in it.
+        _ => .Paragraph
+    }
+}
+
+priv fn item_to_event(mut allocs: Allocations, text: str, start: u64, end: u64, body: Body) -> Event {
+    match body {
+        .Text => .Text(text[start..end].clone())
+        .Code(ix) => .Code(std.mem.take(mut allocs.texts[ix]))
+        .SynthesizeText(ix) => .Text(std.mem.take(mut allocs.texts[ix]))
+        .SynthesizeChar(c) => .Text(std.text.from_scalar(c.to_u32()))
+        .Html => .Html(text[start..end].clone())
+        .InlineHtml => .InlineHtml(text[start..end].clone())
+        .OwnedInlineHtml(ix) => .InlineHtml(std.mem.take(mut allocs.texts[ix]))
+        .SoftBreak => .SoftBreak
+        .HardBreak(_) => .HardBreak
+        .FootnoteReference(ix) => .FootnoteReference(std.mem.take(mut allocs.texts[ix]))
+        .TaskListMarker(is_checked) => .TaskListMarker(is_checked)
+        .Rule => .Rule
+        .HtmlBlock => .Start(.HtmlBlock)
+        .Emphasis => .Start(.Emphasis)
+        .Strong => .Start(.Strong)
+        .Strikethrough => .Start(.Strikethrough)
+        .Link(ix) => {
+            let LinkTarget { kind, target, title, id } = std.mem.replace(mut allocs.links[ix], LinkTarget {})
+            .Start(.Link { kind, target, title, id })
+        }
+        .Image(ix) => {
+            let LinkTarget { kind, target, title, id } = std.mem.replace(mut allocs.links[ix], LinkTarget {})
+            .Start(.Image { kind, target, title, id })
+        }
+        .Heading(level) => .Start(.Heading(level))
+        .FencedCodeBlock(ix) => .Start(.CodeBlock(.Fenced(std.mem.take(mut allocs.texts[ix]))))
+        .IndentCodeBlock => .Start(.CodeBlock(.Indented))
+        .BlockQuote(kind) => .Start(.BlockQuote(kind))
+        .List { mark, number, .. } => .Start(.List(if mark == '.' || mark == ')' { .Some(number) } else { .None }))
+        .ListItem(_) => .Start(.Item)
+        .TableHead => .Start(.TableHead)
+        .TableCell => .Start(.TableCell)
+        .TableRow => .Start(.TableRow)
+        .Table(ix) => .Start(.Table(std.mem.take(mut allocs.alignments[ix])))
+        .FootnoteDefinition(ix) => .Start(.FootnoteDefinition(std.mem.take(mut allocs.texts[ix])))
+        .Paragraph | .TightParagraph => .Start(.Paragraph)
+        // What can mean something in a line is given as text.
+        .MaybeEmphasis { .. } | .MaybeCode { .. } | .MaybeHtml | .MaybeLinkOpen | .MaybeLinkClose(_) | .MaybeImage => {
+            .Text(text[start..end].clone())
+        }
+    }
+}

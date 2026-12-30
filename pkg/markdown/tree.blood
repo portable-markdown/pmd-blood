@@ -183,3 +183,38 @@ priv fn is_in_table(tree: Tree) -> bool {
     }
     false
 }
+
+/// What the nodes of a tree refer to.
+@derive(Default)
+priv struct Allocations {
+    refdefs: Definitions = Definitions {}
+    /// The labels that footnotes are defined for.
+    footdefs: std.BTreeSet<str> = std.BTreeSet.new()
+    texts: Vec<str> = []
+    links: Vec<LinkTarget> = []
+    alignments: Vec<Vec<Alignment>> = []
+}
+
+/// Where a link or an image leads.
+priv struct LinkTarget {
+    kind: LinkKind = .Inline
+    target: str = ""
+    title: str = ""
+    /// The label of a link by reference.
+    id: str = ""
+}
+
+priv fn add_text(mut allocs: Allocations, move text: str) -> u64 {
+    allocs.texts.push(text)
+    allocs.texts.len() - 1
+}
+
+priv fn add_link(mut allocs: Allocations, move link: LinkTarget) -> u64 {
+    allocs.links.push(link)
+    allocs.links.len() - 1
+}
+
+priv fn add_alignment(mut allocs: Allocations, move alignment: Vec<Alignment>) -> u64 {
+    allocs.alignments.push(alignment)
+    allocs.alignments.len() - 1
+}
