@@ -1,0 +1,162 @@
+/// Which features of a font with Apple's tables a text asks for.
+///
+/// Such a font names a feature by two numbers: its kind, for example that it is
+/// about ligatures, and a setting, for example that rare ones are on. The
+/// table `feat` lists the kinds that the font has. A text names features by the
+/// tags of OpenType, and each tag stands for a setting that turns it on and one
+/// that turns it off.
+namespace pmd.shape
+
+/// The tags, sorted, each with the kind and the settings for on and off.
+priv const APPLE_FEATURES: [(str, u32, u32, u32); 78] = [
+    ("afrc", 11, 1, 0), ("c2pc", 38, 2, 0), ("c2sc", 38, 1, 0), ("calt", 36, 0, 1),
+    ("case", 33, 0, 1), ("clig", 1, 18, 19), ("cpsp", 33, 2, 3), ("cswh", 36, 4, 5),
+    ("dlig", 1, 4, 5), ("expt", 20, 10, 16), ("frac", 11, 2, 0), ("fwid", 22, 1, 7),
+    ("halt", 22, 6, 7), ("hist", 40, 0, 1), ("hkna", 34, 0, 1), ("hlig", 1, 20, 21),
+    ("hngl", 23, 1, 0), ("hojo", 20, 12, 16), ("hwid", 22, 2, 7), ("ital", 32, 2, 3),
+    ("jp04", 20, 11, 16), ("jp78", 20, 2, 16), ("jp83", 20, 3, 16), ("jp90", 20, 4, 16),
+    ("liga", 1, 2, 3), ("lnum", 21, 1, 2), ("mgrk", 15, 10, 11), ("nlck", 20, 13, 16),
+    ("onum", 21, 0, 2), ("ordn", 10, 3, 0), ("palt", 22, 5, 7), ("pcap", 37, 2, 0),
+    ("pkna", 22, 0, 7), ("pnum", 6, 1, 4), ("pwid", 22, 0, 7), ("qwid", 22, 4, 7),
+    ("rlig", 1, 0, 1), ("ruby", 28, 2, 3), ("sinf", 10, 4, 0), ("smcp", 37, 1, 0),
+    ("smpl", 20, 1, 16), ("ss01", 35, 2, 3), ("ss02", 35, 4, 5), ("ss03", 35, 6, 7),
+    ("ss04", 35, 8, 9), ("ss05", 35, 10, 11), ("ss06", 35, 12, 13), ("ss07", 35, 14, 15),
+    ("ss08", 35, 16, 17), ("ss09", 35, 18, 19), ("ss10", 35, 20, 21), ("ss11", 35, 22, 23),
+    ("ss12", 35, 24, 25), ("ss13", 35, 26, 27), ("ss14", 35, 28, 29), ("ss15", 35, 30, 31),
+    ("ss16", 35, 32, 33), ("ss17", 35, 34, 35), ("ss18", 35, 36, 37), ("ss19", 35, 38, 39),
+    ("ss20", 35, 40, 41), ("subs", 10, 2, 0), ("sups", 10, 1, 0), ("swsh", 36, 2, 3),
+    ("titl", 19, 4, 0), ("tnam", 20, 14, 16), ("tnum", 6, 0, 4), ("trad", 20, 0, 16),
+    ("twid", 22, 3, 7), ("unic", 3, 14, 15), ("valt", 22, 5, 7), ("vert", 4, 0, 1),
+    ("vhal", 22, 6, 7), ("vkna", 34, 2, 3), ("vpal", 22, 5, 7), ("vrt2", 4, 0, 1),
+    ("vrtr", 4, 2, 3), ("zero", 14, 4, 5),
+]
+
+/// Other forms of a character, by their number.
+priv const KIND_ALTERNATIVES: u32 = 17
+/// Small capitals in place of small letters, and the older kind for them.
+priv const KIND_LOWER_CASE: u32 = 37
+priv const SMALL_CAPITALS: u32 = 1
+priv const KIND_LETTER_CASE: u32 = 3
+priv const OLD_SMALL_CAPITALS: u32 = 3
+/// The settings of this kind are languages, by their numbers in `ltag`.
+priv const KIND_LANGUAGES: u32 = 39
+
+/// A setting that a text asks for.
+@derive(Copy, Eq, Show)
+priv struct AppleSetting {
+    kind: u32
+    setting: u32
+    /// Whether only one setting of this kind can be chosen. Else the settings
+    /// come in pairs, one for on and one for off.
+    is_exclusive: bool
+}
+
+/// The settings that `features` stand for, sorted, as far as the font has their
+/// kinds. Of settings that rule each other out, the one of the last feature is
+/// left. `kinds` is the table `feat`.
+priv fn apple_settings(kinds: [u8], features: [Feature]) -> Vec<AppleSetting> {
+    let all: Vec<AppleSetting> = []
+    // The last one comes first, and stays before others that are equal to it.
+    for i in 0..features.len() {
+        if setting_of_feature(kinds, features[features.len() - 1 - i]) is .Some(one) { all.push(one) }
+    }
+    all.sort_by({ a, b =>
+        let by_kind = a.kind.cmp(b.kind)
+        if by_kind != .Equal || a.is_exclusive { by_kind } else { (a.setting >> 1).cmp(b.setting >> 1) }
+    })
+    let chosen: Vec<AppleSetting> = []
+    for one in all {
+        if chosen.len() > 0 {
+            let last = chosen[chosen.len() - 1]
+            if last.kind == one.kind && (one.is_exclusive || last.setting >> 1 == one.setting >> 1) { continue }
+        }
+        chosen.push(one)
+    }
+    chosen
+}
+
+priv fn setting_of_feature(kinds: [u8], feature: Feature) -> Option<AppleSetting> {
+    let tag: [u8] = feature.tag
+    if tag == b"aalt" {
+        let _ = is_kind_exclusive(kinds, KIND_ALTERNATIVES)?
+        // No table can name a longer number.
+        if feature.value > 0xffff { return .None }
+        return .Some(AppleSetting { kind: KIND_ALTERNATIVES, setting: feature.value, is_exclusive: true })
+    }
+    for (name, kind, on, off) in APPLE_FEATURES {
+        let letters: [u8] = name
+        if letters != tag { continue }
+        let is_exclusive = is_kind_exclusive(kinds, kind)
+        if is_exclusive.is_none() && kind == KIND_LOWER_CASE && on == SMALL_CAPITALS {
+            is_exclusive = is_kind_exclusive(kinds, KIND_LETTER_CASE)
+        }
+        let setting = if feature.value != 0 { on } else { off }
+        return .Some(AppleSetting { kind, setting, is_exclusive: is_exclusive? })
+    }
+    .None
+}
+
+/// Whether only one setting of a kind can be chosen, or `None` if the font does
+/// not have the kind or no settings of it. The kinds are sorted.
+priv fn is_kind_exclusive(kinds: [u8], kind: u32) -> Option<bool> {
+    let list: u64 = 12
+    let len: u64 = 12
+    if kinds.len() < list { return .None }
+    let size = std.bytes.load_u16_be(kinds, 4).to_u64()
+    if size == 0 || list + len * size > kinds.len() { return .None }
+    let low = list
+    while size > 1 {
+        let half = size / 2
+        if std.bytes.load_u16_be(kinds, low + len * half) <= kind { low += len * half }
+        size -= half
+    }
+    let has_settings = std.bytes.load_u16_be(kinds, low) == kind && std.bytes.load_u16_be(kinds, low + 2) != 0
+    if !has_settings { return .None }
+    .Some(std.bytes.load_u16_be(kinds, low + 8) & 0x8000 != 0)
+}
+
+/// How many bytes a feature of a chain has: its kind and its setting, the flags
+/// that it turns on, and those that it leaves on.
+priv const CHAIN_FEATURE_LEN: u64 = 12
+
+/// The flags of a chain of `morx` or `mort`, which say what subtables of it are
+/// used. `list` has the features of the chain, and `flags` is what holds
+/// without them. `languages` is the table `ltag`.
+priv fn chain_flags(list: [u8], flags: u32, settings: [AppleSetting], languages: [u8]) -> u32 {
+    let result = flags
+    for i in 0..list.len() / CHAIN_FEATURE_LEN {
+        let at = CHAIN_FEATURE_LEN * i
+        let kind = std.bytes.load_u16_be(list, at).to_u32()
+        let setting = std.bytes.load_u16_be(list, at + 2).to_u32()
+        let is_on = is_setting_chosen(settings, kind, setting)
+            || kind == KIND_LETTER_CASE && setting == OLD_SMALL_CAPITALS
+                && is_setting_chosen(settings, KIND_LOWER_CASE, SMALL_CAPITALS)
+            || kind == KIND_LANGUAGES && is_no_language(languages, setting)
+        if is_on {
+            result &= std.bytes.load_u32_be(list, at + 8)
+            result |= std.bytes.load_u32_be(list, at + 4)
+        }
+    }
+    result
+}
+
+priv fn is_setting_chosen(settings: [AppleSetting], kind: u32, setting: u32) -> bool {
+    for one in settings {
+        if one.kind == kind && one.setting == setting { return true }
+    }
+    false
+}
+
+/// Whether the name of the language with this number, counted from 1, is
+/// empty. It stands for texts whose language is not known, as is the case here
+/// for all of them.
+priv fn is_no_language(languages: [u8], number: u32) -> bool {
+    let list: u64 = 12
+    if number == 0 || languages.len() < list { return false }
+    let count = std.bytes.load_u32_be(languages, 8).to_u64()
+    if number > count || list + 4 * count > languages.len() { return false }
+    let at = list + 4 * (number - 1).to_u64()
+    let start = std.bytes.load_u16_be(languages, at).to_u64()
+    let len = std.bytes.load_u16_be(languages, at + 2).to_u64()
+    start + len <= languages.len() && (len == 0 || languages[start] == 0)
+}
