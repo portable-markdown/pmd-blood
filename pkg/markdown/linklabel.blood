@@ -1,0 +1,82 @@
+/// Reads the labels of links and footnotes.
+namespace pmd.markdown
+
+/// A label, with its white space made single spaces, and the offset after its
+/// closing bracket.
+priv struct LinkLabel { end: u64, label: str }
+
+/// Reads a label from after its opening bracket.
+///
+/// `linebreak` gets the offset after a line break and returns the one where the
+/// label goes on, after the markers of containers. `None` ends the label.
+priv fn scan_link_label_rest(
+    text: str, start: u64, linebreak: u64 -> Option<u64>, is_in_table: bool
+) -> Option<LinkLabel> {
+    let bytes: [u8] = text
+    let ix = start
+    let only_white_space = true
+    let codepoints: u64 = 0
+    // What is read already, up to `mark`.
+    let label = ""
+    let mark = start
+    loop {
+        if codepoints >= 1000 || ix >= bytes.len() { return .None }
+        let b = bytes[ix]
+        if b == '[' { return .None }
+        if b == ']' { break }
+        if is_ascii_whitespace(b) {
+            // Any white space is the same as one space.
+            let whitespace_start = ix
+            let is_one_space = true
+            let linebreaks: u64 = 0
+            while ix < bytes.len() && is_ascii_whitespace(bytes[ix]) {
+                if bytes[ix] != ' ' || ix > whitespace_start { is_one_space = false }
+                if scan_eol(bytes[ix..]) is .Some(eol) {
+                    linebreaks += 1
+                    if linebreaks > 1 { return .None }
+                    ix = linebreak(ix + eol)?
+                } else {
+                    ix += 1
+                }
+            }
+            codepoints += ix - whitespace_start
+            if !is_one_space {
+                label.push(text[mark..whitespace_start])
+                label.push(" ")
+                mark = ix
+            }
+            continue
+        }
+        // Backslashes that escape something stay in a label. But a table is
+        // read as if each `\|` in it had been changed to `|` before anything
+        // else.
+        if b == '|' && is_in_table && ix > start && bytes[ix - 1] == '\\' {
+            // There is an even number of backslashes before the pipe.
+            label.push(text[mark..ix - 1])
+            label.push("|")
+            ix += 1
+            mark = ix
+        } else if b == '\\' && is_in_table && ix + 1 < bytes.len() && bytes[ix + 1] == '|' {
+            // There is an odd number of them.
+            label.push(text[mark..ix])
+            label.push("|")
+            ix += 2
+            codepoints += 1
+            mark = ix
+        } else if b == '\\' {
+            if ix + 1 >= bytes.len() { return .None }
+            let length: u64 = if is_ascii_punctuation(bytes[ix + 1]) { 2 } else { 1 }
+            ix += length
+            if length == 2 { codepoints += 2 }
+        } else {
+            ix += 1
+            if b >= 128 { codepoints += 1 }
+        }
+        only_white_space = false
+    }
+    if only_white_space { return .None }
+    label.push(text[mark..ix])
+    let from = label.skip_bytes(0, is_ascii_whitespace)
+    let to = label.rskip_bytes(label.len(), is_ascii_whitespace)
+    .Some(LinkLabel { end: ix + 1, label: label[from..to].clone() })
+}

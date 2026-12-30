@@ -1,0 +1,23 @@
+namespace pmd.markdown
+
+test "whitespace normalization" {
+    let input = "«\t\tBlurry Eyes\t\t»][blurry_eyes]"
+    let read = scan_link_label_rest(input, 0, { _ => .None }, false)
+    assert read is .Some(read) && read.label == "« Blurry Eyes »"
+}
+
+test "return carriage linefeed ok" {
+    let input = "hello\r\nworld\r\n]"
+    assert scan_link_label_rest(input, 0, { at => .Some(at) }, false).is_some()
+}
+
+test "a label has a limited length" {
+    // Only white space, escapes and the bytes of characters that are not in
+    // ASCII count.
+    for case in [("é", 499u64), ("\\]", 499), (" a", 999)] {
+        let label = case.0.repeat(case.1)
+        assert scan_link_label_rest("$label]", 0, { _ => .None }, false).is_some()
+        assert scan_link_label_rest("$label${case.0}]", 0, { _ => .None }, false).is_none()
+    }
+    assert scan_link_label_rest("${"a".repeat(2000)}]", 0, { _ => .None }, false).is_some()
+}
