@@ -1,0 +1,100 @@
+namespace pmd.compile
+
+test "front matter stands between two lines at the top" {
+    let cases: Vec<(str, u64, str, str)> = [
+        ("---\ntitle: T\n---\ntext", 1, "title: T\n", "text"),
+        ("\n \n---  \ntitle: T\n---\t\ntext", 3, "title: T\n", "text"),
+        ("---\n# what this is\n\n\"title\": T\n...\ntext", 1, "# what this is\n\n\"title\": T\n", "text"),
+        ("---\ntitle:\n - a\n---", 1, "title:\n - a\n", ""),
+        ("---\nÉtat: b\n---\n---\n", 1, "État: b\n", "---\n"),
+    ]
+    for (source, line, text, after) in cases {
+        let front = split_front(source) ?? FrontMatter { line: 0, start: 0, end: 0, after: 0 }
+        assert front.line == line
+        assert source[front.start..front.end] == text
+        assert source[front.after..] == after
+    }
+}
+
+test "other lines of hyphens are not of front matter" {
+    for source in [
+        "", "\n", "text", "---", "---\n", "---\n---\n", "---\nkey: a\n", "----\nkey: a\n---\n", "--- a\nkey: a\n---\n",
+        "text\n\n---\nkey: a\n...\n", "---\n\nkey: a\n---\n", "---\n## A\n---\nb", "---\n**Note:** a\n\n---\n",
+        "---\n- a: b\n---\n", "---\n: b\n---\n", "---\nkey:a\n---\n", "---\na\nkey: a\n---\n", "---\n# a\n---\n",
+        " ---\nkey: a\n---\n",
+    ] {
+        assert split_front(source).is_none()
+    }
+}
+
+/// The text of a value as the front matter gives it, and `#` after it if a
+/// comment follows.
+priv fn shown_value(value: FrontValue) -> str { "${value.text ?? "none"}${if value.comment { "#" } else { "" }}" }
+
+test "a value is what yaml says" {
+    for (value, expected) in [
+        ("a b", "a b"), ("C# and #1", "C# and#"), ("https://a.test/#x", "https://a.test/#x"), ("a\t# b", "a#"),
+        ("\"a # b\"", "a # b"), ("\"a\" # b", "a#"), ("'a'#b", "'a'#b"), ("\" a \"  ", "a"), ("''", ""),
+        ("'It''s'", "It's"), ("''''", "'"), ("'a''", "'a''"), ("'a\\'", "a\\"),
+        // Quotes that end before the text does are of the text.
+        ("\"A\" and \"B\"", "\"A\" and \"B\""), ("\"A", "\"A"), ("'A' 'B' # c", "'A' 'B'#"),
+        // What a backslash writes.
+        ("\"A \\\"q\\\" \\u00e9\\tb\"", "A \"q\" é b"), ("\"\\x41\\U0001F600\\/\\\\\\ \\_.\"", "A😀/\\ \u{a0}."),
+        ("\"a\\nb\\rc\\Nd\\Le\\Pf\"", "a b c d e f"), ("\"\\q\"", "\"\\q\""), ("\"\\x4\"", "\"\\x4\""),
+        ("\"\\x4é\"", "\"\\x4é\""), ("\"\\x00\"", "\"\\x00\""), ("\"\\x85\"", "\"\\x85\""), ("\"\\ud800\"", "\"\\ud800\""),
+        ("\"\\U00110000\"", "\"\\U00110000\""), ("\"\\", "\"\\"), ("\"\\u004", "\"\\u004"),
+        // What is not text.
+        ("{a: b}", "none"), ("[a]", "none"), ("{a # b", "none#"), ("\"{a}\"", "{a}"),
+    ] {
+        assert shown_value(read_value(value)) == expected
+    }
+    // A key in an item makes no text of it.
+    for (value, expected) in [("a: b", "none"), ("a:", "none"), ("a:b", "a:b"), ("\"a: b\"", "a: b"), ("a # b: c", "a#")] {
+        assert shown_value(read_item(value)) == expected
+    }
+}
+
+test "a list ends with the bracket that closes it" {
+    let cases: Vec<(str, u64, str)> = [
+        ("[]", 2, ""), ("[a, b]", 6, "a|b"), ("[a,, b ,] c", 9, "a|b"), ("[a, {b: c, d}, [e, f]]", 22, "a|{b: c, d}|[e, f]"),
+        ("[\"b, c\", 'd]', e]", 17, "\"b, c\"|'d]'|e"), ("[it's, b]", 9, "it's|b"), ("['a, b] c", 7, "'a|b"),
+        ("[k: \"]\", b]", 11, "k: \"]\"|b"), ("[a \"]\"]", 5, "a \""), ("[a}, b]", 3, "a"), ("[ é ] é", 6, "é"),
+    ]
+    for (value, end, expected) in cases {
+        assert list_end(value, mut ListMarks {}) == .Some(end)
+        let items: Vec<str> = [item.to_owned() for item in list_items(value[1..end - 1])]
+        assert std.text.join(items, "|") == expected
+    }
+    for value in ["[", "[a", "[a, [b]", "[\"a]\"", "[{]"] {
+        assert list_end(value, mut ListMarks {}).is_none()
+    }
+    assert list_comment("a # b") == .Some(2)
+    assert list_comment("# a") == .Some(0)
+    assert list_comment("[\"a # b\", c#d, 'e # f") == .Some(18)
+    assert list_comment("[\"a # b\", c#d]").is_none()
+}
+
+test "a list that goes on is read as the whole of it is" {
+    let parts = ["[", "]", "{", "}", "a", ",", " ", "'", "\"", "\\", ":", "[]", ", \"b\"", "'c'", "\"]\"", "é"]
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15
+    for _ in 0..5_000 {
+        let whole = "["
+        let known = ListMarks {}
+        for _ in 0..12 {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            whole.push(" ")
+            for n in 0..seed % 4 { whole.push(parts[(seed >> (8 * n + 8)) % parts.len()]) }
+            let end = list_end(whole, mut known)
+            assert end == list_end(whole, mut ListMarks {})
+            if end.is_some() { break }
+        }
+    }
+}
+
+test "text on the lines under a key has a mark" {
+    for value in [">", ">-", ">+", ">2", ">-2", ">2-", "> # a", ">\t# a"] { assert text_mark(value) == .Some(false) }
+    for value in ["|", "|-", "|1+", "|- # kept"] { assert text_mark(value) == .Some(true) }
+    for value in ["", "a", "> 3", ">0", ">22", ">--", ">a", "|-\u{a0}", ">é", "->"] { assert text_mark(value).is_none() }
+}

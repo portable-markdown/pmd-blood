@@ -1,0 +1,10 @@
+/// The compiler from Markdown to Portable Markdown (PMD).
+namespace pmd.compile
+
+/// Something the compiler did that the author may want to know of.
+@derive(Eq, Show)
+pub struct Note {
+    /// The line of the Markdown file.
+    pub line: u64
+    pub text: str
+}

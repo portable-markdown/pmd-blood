@@ -1,0 +1,506 @@
+/// Reads the block at the top of a Markdown file as meta entries.
+namespace pmd.compile
+
+/// The keys that a file has at most one entry for.
+priv const ONCE_KEYS: [str; 4] = ["title", "date", "lang", "subject"]
+
+/// Where the front matter of a Markdown file is.
+@derive(Copy)
+priv struct FrontMatter {
+    /// The line of the `---` that opens it.
+    line: u64
+    /// The text between its two lines.
+    start: u64
+    end: u64
+    /// Where the Markdown after it starts.
+    after: u64
+}
+
+/// The front matter of a Markdown file.
+///
+/// Only blank lines may stand before it. It starts with an entry, as in
+/// `title: Notes`, and ends with `---` or `...`. Any other line of hyphens is
+/// what CommonMark says: a rule, or the line under a heading.
+priv fn split_front(source: str) -> Option<FrontMatter> {
+    let line: u64 = 1
+    let at: u64 = 0
+    let start = line_after(source, 0)
+    while at < source.len() && trim_space(source[at..start]).is_empty() {
+        line += 1
+        at = start
+        start = line_after(source, at)
+    }
+    if !is_front_line(source[at..start], "---") { return .None }
+    let first: Option<bool> = .None
+    let before = start
+    while before < source.len() {
+        let after = line_after(source, before)
+        let text: view str = source[before..after]
+        if is_front_line(text, "---") || is_front_line(text, "...") {
+            if first != .Some(true) { return .None }
+            return .Some(FrontMatter { line, start, end: before, after })
+        }
+        let entry = trim_space(text)
+        // A blank line straight after the first is of no front matter.
+        if before == start && entry.is_empty() { return .None }
+        if first.is_none() && !entry.is_empty() && !entry.starts_with("#") { first = .Some(is_entry(text)) }
+        before = after
+    }
+    .None
+}
+
+/// Where the line after the one at `at` starts.
+priv fn line_after(source: str, at: u64) -> u64 {
+    let end = source.find_byte_in(at, source.len(), '\n')
+    std.num.min(end + 1, source.len())
+}
+
+/// Whether a line is one of those that front matter is between: `marks`, with
+/// nothing but spaces after them.
+priv fn is_front_line(line: str, marks: str) -> bool {
+    line.starts_with(marks) && line.skip_bytes(marks.len(), { b => b == ' ' || b == '\t' || b == '\n' }) == line.len()
+}
+
+/// Whether a line gives a key, with its value after a colon and a space or
+/// on the lines under it, and is not markup that holds a colon.
+priv fn is_entry(line: str) -> bool {
+    let entry = trim_space_end(line)
+    let key = entry.find(": ") ?? (if entry.ends_with(":") { entry.len() - 1 } else { 0 })
+    if key == 0 { return false }
+    let first = std.text.decode_char(entry, 0).c
+    first == '_' || first == '"' || first == '\'' || std.text.is_alphanumeric(first)
+}
+
+/// Text without the white space at both of its ends.
+priv fn trim_space(text: view str) -> view str {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(next.c) { break }
+        at += next.len
+    }
+    trim_space_end(text[at..])
+}
+
+/// Text without the white space at its end.
+priv fn trim_space_end(text: view str) -> view str {
+    let end = text.len()
+    while end > 0 {
+        let at = std.text.char_start_before(text, end)
+        if !std.text.is_whitespace(std.text.decode_char(text, at).c) { break }
+        end = at
+    }
+    text[..end]
+}
+
+/// The entries that were read.
+priv struct MetaEntries {
+    list: Vec<pmd.Pair> = []
+    /// Each entry as a file has it, and each key.
+    seen: Set<str> = []
+}
+
+/// The meta entries that the front matter gives. `line` is the line of the
+/// `---` that opens it.
+///
+/// The front matter is read as lines of `key: value`, where the value may
+/// be in quotes, a list in square brackets, a list of `- item` lines under
+/// the key, or text on the lines under the key after `>` or `|`. A list
+/// gives one entry for each item, and an entry that is there already is not
+/// given again. Text over several lines is one line in its entry, with a
+/// note where that takes a line end away. Anything else that YAML allows is
+/// left out, with a note, and so is a comment, and an entry that PMD would
+/// refuse, such as a date that is not written `YYYY-MM-DD`.
+priv fn front_meta(text: str, line: u64, mut notes: Vec<Note>) -> Vec<pmd.Pair> {
+    let entries = MetaEntries {}
+    // The key whose value is the list on the lines under it.
+    let list: Option<str> = .None
+    let lines = std.text.lines_views(text)
+    let at: u64 = 0
+    while at < lines.len() {
+        let raw: view str = lines[at]
+        at += 1
+        let here = line + at
+        let entry = trim_space(raw)
+        if entry.is_empty() { continue }
+        if entry.starts_with("#") {
+            front_note(mut notes, here, FRONT_COMMENT)
+            continue
+        }
+        let colon: Option<u64> = if is_under(raw) || raw.starts_with("-") { .None } else { (try entry.find(":")).ok() }
+        if colon is .Some(colon) {
+            let key = trim_quotes(trim_space(entry[..colon])).to_owned()
+            let value = trim_space(entry[colon + 1..])
+            list = .None
+            if value.is_empty() || value.starts_with("#") {
+                if !value.is_empty() { front_note(mut notes, here, FRONT_COMMENT) }
+                list = .Some(key)
+            } else if text_mark(value) is .Some(kept) {
+                at = add_text_under(mut entries, key, kept, here, lines, at, mut notes)
+            } else if value.starts_with("[") {
+                at = add_list(mut entries, key, value, here, lines, at, mut notes)
+            } else {
+                add_value(mut entries, key, read_value(value), here, mut notes)
+            }
+        } else if entry.starts_with("- ") && list is .Some(key) {
+            add_value(mut entries, key, read_item(trim_space(entry[2..])), here, mut notes)
+        } else {
+            // The items of a list go on after what one of them holds.
+            if !is_under(raw) { list = .None }
+            front_note(mut notes, here, "this line of the front matter is not `key: value`: it is left out")
+        }
+    }
+    entries.list
+}
+
+priv const FRONT_COMMENT: str = "a comment in the front matter is left out"
+
+priv fn front_note(mut notes: Vec<Note>, line: u64, text: str) {
+    notes.push(Note { line, text: text.clone() })
+}
+
+/// Whether a line is of the key above it, as its first character is a space.
+priv fn is_under(raw: str) -> bool { raw.starts_with(" ") || raw.starts_with("\t") }
+
+/// Text without the quotes at both of its ends.
+priv fn trim_quotes(text: view str) -> view str {
+    let start = text.skip_bytes(0, { b => b == '"' || b == '\'' })
+    let end = text.rskip_bytes(text.len(), { b => b == '"' || b == '\'' })
+    text[start..std.num.max(start, end)]
+}
+
+/// A value on one line, as YAML reads it.
+priv struct FrontValue {
+    /// The text, unless it is something else, as `{a: b}` is.
+    text: Option<str>
+    /// Whether a comment comes after it.
+    comment: bool
+}
+
+priv fn read_value(value: str) -> FrontValue {
+    if quoted_text(value) is .Some(quoted) {
+        let rest = trim_space(value[quoted.end..])
+        // Nothing but a comment is left of the line.
+        if rest.is_empty() || (is_under(value[quoted.end..]) && rest.starts_with("#")) {
+            return FrontValue { text: .Some(trim_space(quoted.text).to_owned()), comment: !rest.is_empty() }
+        }
+    }
+    let read = plain_value(value)
+    read.text = read.text.filter { text => !text.starts_with("{") && !text.starts_with("[") }
+    read
+}
+
+/// The value of an item: `name: Ada` in it is no text.
+priv fn read_item(value: str) -> FrontValue {
+    let read = read_value(value)
+    if !value.starts_with("\"") && !value.starts_with("'") {
+        read.text = read.text.filter { text => !text.contains(": ") && !text.ends_with(":") }
+    }
+    read
+}
+
+/// Text with no quotes around it, up to a comment: a `#` after a space.
+priv fn plain_value(value: str) -> FrontValue {
+    let b: [u8] = value
+    for at in 0..b.len() {
+        if b[at] == '#' && (at == 0 || b[at - 1] == ' ' || b[at - 1] == '\t') {
+            return FrontValue { text: .Some(trim_space_end(value[..at]).to_owned()), comment: true }
+        }
+    }
+    FrontValue { text: .Some(trim_space_end(value).to_owned()), comment: false }
+}
+
+/// The text between two quotes, and where what is after them starts.
+priv struct Quoted { text: str, end: u64 }
+
+/// The text that a value has between the quotes it starts with. A line end
+/// written `\n` is a space, as an entry is one line.
+priv fn quoted_text(value: str) -> Option<Quoted> {
+    let b: [u8] = value
+    if b.is_empty() || (b[0] != '"' && b[0] != '\'') { return .None }
+    let quote = b[0]
+    let out = std.text.Builder.new()
+    let at: u64 = 1
+    loop {
+        let from = at
+        while at < b.len() && b[at] != quote && (b[at] != '\\' || quote != '"') { at += 1 }
+        out.push_str(value[from..at])
+        if at + 1 < b.len() && b[at] == '\\' {
+            at = push_escape(mut out, value, at + 1)?
+        } else if at + 1 < b.len() && quote == '\'' && b[at + 1] == '\'' {
+            // Between single quotes, two of them are one that is text.
+            out.push_byte('\'')
+            at += 2
+        } else if at < b.len() && b[at] == quote {
+            return .Some(Quoted { text: out.finish(), end: at + 1 })
+        } else {
+            return .None
+        }
+    }
+}
+
+/// Adds the character that is written after a backslash, from `at` on, and
+/// gives where what is after it starts.
+priv fn push_escape(mut out: std.text.Builder, value: str, at: u64) -> Option<u64> {
+    let b: [u8] = value
+    let digits: u64 = match b[at] {
+        '"' | '\\' | '/' | ' ' => {
+            out.push_byte(b[at])
+            return .Some(at + 1)
+        }
+        'n' | 'r' | 't' | 'N' | 'L' | 'P' => {
+            out.push_byte(' ')
+            return .Some(at + 1)
+        }
+        '_' => {
+            out.push_str("\u{a0}")
+            return .Some(at + 1)
+        }
+        'x' => 2
+        'u' => 4
+        'U' => 8
+        _ => return .None
+    }
+    let start = at + 1
+    let end = start + digits
+    if end > b.len() || !b[start..end].all({ b => b < 128 }) { return .None }
+    let code = (try std.num.parse_u64_radix(value[start..end], 16)).ok()?
+    let is_control = code < 32 || (code >= 127 && code < 160)
+    if is_control || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { return .None }
+    let _ = out.push_scalar(code.to_u32())
+    .Some(end)
+}
+
+/// Where the comment at the end of a line of a list starts, if it has one.
+priv fn list_comment(line: str) -> Option<u64> {
+    let marks = ListMarks {}
+    while next_list_mark(line, mut marks) is .Some(at) {
+        if line.byte(at) == '#' { return .Some(at) }
+    }
+    .None
+}
+
+/// Where the list in square brackets that a value starts with ends, if it
+/// does. `known` is how far a value that was a start of this one was read, so
+/// that a list over many lines is read once.
+priv fn list_end(value: str, mut known: ListMarks) -> Option<u64> {
+    let marks = known
+    while next_list_mark(value, mut marks) is .Some(at) {
+        if marks.depth == 0 { return .Some(at + 1) }
+        // What comes after may close the quotes, with this mark in them.
+        if !marks.is_unclosed { known = marks }
+    }
+    .None
+}
+
+/// The items of a list, from the text between its brackets.
+priv fn list_items(inside: view str) -> Vec<view str> {
+    let items: Vec<view str> = []
+    let marks = ListMarks {}
+    let start: u64 = 0
+    while next_list_mark(inside, mut marks) is .Some(at) {
+        if marks.depth == 0 && inside.byte(at) == ',' {
+            items.push(trim_space(inside[start..at]))
+            start = at + 1
+        }
+    }
+    items.push(trim_space(inside[start..]))
+    items.retain { item => !item.is_empty() }
+    items
+}
+
+/// How far the marks of a list are read.
+@derive(Copy)
+priv struct ListMarks {
+    at: u64 = 0
+    /// Whether a value can start here.
+    starts: bool = true
+    /// How many brackets are open.
+    depth: i64 = 0
+    /// Whether the quotes that a value starts with are not closed.
+    is_unclosed: bool = false
+}
+
+/// The place of the next bracket or comma of a list that is not between
+/// quotes, or of the next `#` that starts a comment. Quotes that are a
+/// value's start where it does.
+priv fn next_list_mark(list: str, mut marks: ListMarks) -> Option<u64> {
+    let b: [u8] = list
+    while marks.at < b.len() {
+        let here = marks.at
+        if marks.starts && (b[here] == '"' || b[here] == '\'') {
+            if quoted_text(list[here..]) is .Some(quoted) {
+                marks.at += quoted.end
+                marks.starts = false
+                continue
+            }
+            marks.is_unclosed = true
+        }
+        let next = std.text.decode_char(list, here)
+        marks.at += next.len
+        let mark = match b[here] {
+            '[' | '{' => {
+                marks.depth += 1
+                true
+            }
+            ']' | '}' => {
+                marks.depth -= 1
+                true
+            }
+            ',' => true
+            '#' => here == 0 || b[here - 1] == ' ' || b[here - 1] == '\t'
+            _ => false
+        }
+        marks.starts = mark || (marks.starts && std.text.is_whitespace(next.c)) || next.c == ':'
+        if mark { return .Some(here) }
+    }
+    .None
+}
+
+/// Adds the entry of a value that is text, or a note that it is not.
+priv fn add_value(mut entries: MetaEntries, key: str, value: FrontValue, line: u64, mut notes: Vec<Note>) {
+    if value.comment { front_note(mut notes, line, FRONT_COMMENT) }
+    match value.text {
+        .Some(text) => add_entry(mut entries, key, text, line, mut notes)
+        .None => front_note(mut notes, line, "a value of `$key` is not text: it is left out")
+    }
+}
+
+/// Adds an entry, or a note that says why it is left out.
+priv fn add_entry(mut entries: MetaEntries, key: str, value: str, line: u64, mut notes: Vec<Note>) {
+    let name = std.text.ascii_lower_str(key).replace("_", "-")
+    if name == "authors" { name = "author" }
+    if name == "keywords" { name = "keyword" }
+    let entry = "$name: $value"
+    // An entry that is there already says nothing more, as an author
+    // under `author` and again under `authors`.
+    if entries.seen.contains(entry) { return }
+    if entries.seen.contains(name) && ONCE_KEYS.any({ once => once == name }) {
+        front_note(mut notes, line, "a file has one `$name`: this one is left out")
+    } else if !is_meta_entry(name, value) {
+        front_note(mut notes, line, "`$entry` is not a meta entry that PMD holds: it is left out")
+    } else {
+        entries.seen.insert(name.clone())
+        entries.seen.insert(entry)
+        entries.list.push(pmd.Pair { key: name, value: value.clone() })
+    }
+}
+
+/// Adds the entries of the list in square brackets that `value` starts with,
+/// or that of the text that `value` is. The list may go on over the lines
+/// under the key, from `at` on. Gives the index of the line after it.
+priv fn add_list(
+    mut entries: MetaEntries,
+    key: str,
+    value: str,
+    line: u64,
+    lines: [view str],
+    at: u64,
+    mut notes: Vec<Note>,
+) -> u64 {
+    let comments: Vec<u64> = []
+    let comment = list_comment(value)
+    if comment.is_some() { comments.push(line) }
+    let whole = value[..comment ?? value.len()].clone()
+    let known = ListMarks {}
+    let end = list_end(whole, mut known)
+    let next = at
+    while end.is_none() && next < lines.len() && (is_under(lines[next]) || lines[next].starts_with("]")) {
+        let text = trim_space(lines[next])
+        next += 1
+        let comment = list_comment(text)
+        if comment.is_some() { comments.push(line + next - at) }
+        let part: view str = text[..comment ?? text.len()]
+        whole.push(" ")
+        whole.push(part)
+        if part.contains("]") { end = list_end(whole, mut known) }
+    }
+    if end is .Some(end) && trim_space(whole[end..]).is_empty() {
+        for comment in comments { front_note(mut notes, comment, FRONT_COMMENT) }
+        let items = list_items(whole[1..end - 1])
+        for item in items { add_value(mut entries, key, read_value(item), line, mut notes) }
+        return next
+    }
+    // The start of a text that holds brackets.
+    add_value(mut entries, key, plain_value(value), line, mut notes)
+    at
+}
+
+/// Adds the entry of the text on the lines under its key, from `at` on, with
+/// a space between two of them. `kept` is whether YAML keeps its line ends,
+/// as after `|`, or makes spaces of them, as after `>`. Gives the index of the
+/// line after the text.
+priv fn add_text_under(
+    mut entries: MetaEntries,
+    key: str,
+    kept: bool,
+    line: u64,
+    lines: [view str],
+    at: u64,
+    mut notes: Vec<Note>,
+) -> u64 {
+    let text = ""
+    // Whether a blank line came after the last line.
+    let gap = false
+    // Whether one line holds less than the text: a line end that YAML keeps
+    // is a space in it.
+    let lost = false
+    let next = at
+    while next < lines.len() {
+        let part = trim_space(lines[next])
+        if part.is_empty() {
+            gap = !text.is_empty()
+        } else if is_under(lines[next]) {
+            if !text.is_empty() {
+                lost = lost || gap || kept
+                text.push(" ")
+            }
+            text.push(part)
+            gap = false
+        } else {
+            break
+        }
+        next += 1
+    }
+    let before = entries.list.len()
+    add_entry(mut entries, key, text, line, mut notes)
+    if lost && entries.list.len() > before {
+        front_note(mut notes, line, "the lines of `$key` are one line in its entry, with a space between them")
+    }
+    next
+}
+
+/// Whether a value says that the text is on the lines under the key: `>`,
+/// after which YAML makes one line of them, or `|`, after which it keeps
+/// them, with a sign or a digit after either and then nothing but a comment.
+/// It gives whether the lines are kept.
+priv fn text_mark(value: str) -> Option<bool> {
+    let b: [u8] = value
+    if b.is_empty() || (b[0] != '>' && b[0] != '|') { return .None }
+    let signs: u64 = 0
+    let digits: u64 = 0
+    let at: u64 = 1
+    while at < b.len() && b[at] != ' ' && b[at] != '\t' {
+        match b[at] {
+            '+' | '-' => signs += 1
+            digit if digit >= '1' && digit <= '9' => digits += 1
+            _ => return .None
+        }
+        at += 1
+    }
+    let rest = trim_space(value[at..])
+    if signs > 1 || digits > 1 || (!rest.is_empty() && !rest.starts_with("#")) { return .None }
+    .Some(b[0] == '|')
+}
+
+/// Whether a file may have the entry: section 2.1 of `SPEC.md`.
+priv fn is_meta_entry(key: str, value: str) -> bool {
+    let b: [u8] = key
+    let is_named = !b.is_empty() && std.text.is_ascii_lower(b[0])
+        && b.all { c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-' }
+    if !is_named || value.is_empty() || value.contains("\n") || value.contains("\r") { return false }
+    match try pmd.parse("%PMD-0.1\n%PMD:meta\n$key: $value\n%PMD:body\n%PMD:end\n") {
+        .Ok(doc) => pmd.check(doc).is_empty()
+        .Err(_) => false
+    }
+}
