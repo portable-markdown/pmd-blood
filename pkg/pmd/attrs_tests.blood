@@ -1,0 +1,74 @@
+namespace pmd
+
+priv fn attrs_of(s: str) -> Attrs {
+    parse_attrs(s) ?? Attrs { id: .Some("not an attribute block") }
+}
+
+test "attributes have ids, classes and pairs" {
+    let attrs = attrs_of("{#fig-1 .wide .dark width=50% title=\"A \\\"quoted\\\" title\"}")
+    assert attrs.id == .Some("fig-1")
+    assert attrs.classes == ["wide", "dark"]
+    assert attrs.pairs == [
+        Pair { key: "width", value: "50%" },
+        Pair { key: "title", value: "A \"quoted\" title" },
+    ]
+    assert parse_attrs("{}") == .Some(Attrs {})
+    assert attrs_of("{k=\"a } b\"}").pairs == [Pair { key: "k", value: "a } b" }]
+}
+
+test "an attribute block ends at its closing brace" {
+    let .Some(read) = parse_attrs_at("{.a k=v} and more}") else { assert false; return }
+    assert read.attrs.classes.len() == 1
+    assert read.attrs.pairs.len() == 1
+    assert read.end == 8
+    assert parse_attrs_at("x{.a}").is_none()
+}
+
+test "many attribute keys are checked quickly" {
+    let keys = std.text.Builder.new()
+    for n in 0..50_000u64 { keys.push_str("k$n=1 ") }
+    let keys = keys.finish()
+    assert parse_attrs("{$keys}").is_some()
+    assert parse_attrs("{${keys}k7=2}").is_none()
+}
+
+test "malformed attribute blocks are refused" {
+    let bad: Vec<str> = [
+        "{#a #b}", "{word}", "{k=}", "{k=\"open}", "{k=1 k=2}", "{#}", "#a", "{k=a{b}", "{k=a}b}",
+        "{.a}{.b}", "{.a", "{k=\"a\nb\"}",
+    ]
+    for block in bad { assert parse_attrs(block) == .None }
+}
+
+test "only valid trailing attribute blocks are split off" {
+    let split = split_trailing_attrs("Results {#results}")
+    assert split.text == "Results"
+    assert split.attrs.id == .Some("results")
+    assert split_trailing_attrs("Sets like {a, b}").text == "Sets like {a, b}"
+}
+
+priv fn assert_split(s: str, text: str, id: Option<str>, pairs: [Pair]) {
+    let split = split_trailing_attrs(s)
+    assert split.text == text
+    assert split.attrs.id == id
+    assert split.attrs.pairs == pairs
+}
+
+test "a heading block starts at the first brace that reads to the end" {
+    // A brace in a quoted value does not start the block.
+    assert_split("Sets {#s k=\"a {b} c\"}", "Sets", .Some("s"), [Pair { key: "k", value: "a {b} c" }])
+    assert_split("T {k=\"{.x}\"}", "T", .None, [Pair { key: "k", value: "{.x}" }])
+    // Braces before the block are text.
+    assert_split("GET /users/{id} {#get}", "GET /users/{id}", .Some("get"), [])
+    assert_split("{.a} {#b}", "{.a}", .Some("b"), [])
+    // With no space before it, a brace starts nothing.
+    assert split_trailing_attrs("a{#b}").text == "a{#b}"
+    assert split_trailing_attrs("T {k=\"a\"} x{.b}").text == "T {k=\"a\"} x{.b}"
+}
+
+test "many braces that start no block do not slow a heading down" {
+    let line = "${"{k=\" {k=\\\" ".repeat(40_000)}}"
+    assert split_trailing_attrs(line).text == line
+    let line = "${"{.a} {k=v ".repeat(40_000)}{}x}"
+    assert split_trailing_attrs(line).text == line
+}

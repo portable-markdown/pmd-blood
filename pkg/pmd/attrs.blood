@@ -1,0 +1,118 @@
+namespace pmd
+
+priv fn is_attr_name(s: [u8]) -> bool {
+    !s.is_empty() && s.all { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' }
+}
+
+priv fn is_attr_key(s: [u8]) -> bool {
+    !s.is_empty() && std.text.is_ascii_alpha(s[0])
+        && s.all { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }
+}
+
+/// Parses a whole `{#id .class key=value key="quoted value"}` block.
+priv fn parse_attrs(s: str) -> Option<Attrs> {
+    let read = parse_attrs_at(s)?
+    if read.end == s.len() { .Some(move read.attrs) } else { .None }
+}
+
+/// An attribute block, and the offset after its closing brace.
+priv struct AttrsAt { attrs: Attrs, end: u64 }
+
+/// Parses the attribute block that `s` starts with. The block is on one line.
+///
+/// Parsing stops at the first thing that is not attribute syntax, so a failed
+/// attempt costs no more than the valid text before it.
+priv fn parse_attrs_at(s: str) -> Option<AttrsAt> {
+    let b: [u8] = s
+    let len = b.len()
+    if len == 0 || b[0] != '{' { return .None }
+    let attrs = Attrs {}
+    let i: u64 = 1
+    loop {
+        while i < len && b[i] == ' ' { i += 1 }
+        if i >= len { return .None }
+        if b[i] == '}' { break }
+        let start = i
+        while i < len && b[i] != ' ' && b[i] != '=' && b[i] != '}' && b[i] != '\n' { i += 1 }
+        if i >= len { return .None }
+        if b[i] == '=' {
+            if !is_attr_key(b[start..i]) { return .None }
+            let key = s[start..i].clone()
+            i += 1
+            let value = parse_attr_value(s, mut i)?
+            attrs.pairs.push(Pair { key, value })
+        } else if b[start] == '#' {
+            if !is_attr_name(b[start + 1..i]) || attrs.id.is_some() { return .None }
+            attrs.id = .Some(s[start + 1..i].clone())
+        } else {
+            if b[start] != '.' || !is_attr_name(b[start + 1..i]) { return .None }
+            attrs.classes.push(s[start + 1..i].clone())
+        }
+    }
+    // Keys are unique. Sorting finds a repeat without comparing every pair.
+    let keys: Vec<view str> = Vec.with_capacity(attrs.pairs.len())
+    for pair in attrs.pairs {
+        let key: view str = pair.key
+        keys.push(key)
+    }
+    keys.sort_unstable()
+    for n in 1..keys.len() {
+        if keys[n - 1] == keys[n] { return .None }
+    }
+    .Some(AttrsAt { attrs, end: i + 1 })
+}
+
+/// Reads the value that starts at `i`, in quotes or not, and leaves `i` after it.
+priv fn parse_attr_value(s: str, mut i: u64) -> Option<str> {
+    let b: [u8] = s
+    let len = b.len()
+    if i < len && b[i] == '"' {
+        i += 1
+        let value = ""
+        let from = i
+        loop {
+            if i >= len || b[i] == '\n' { return .None }
+            if b[i] == '"' { break }
+            if b[i] == '\\' && i + 1 < len && (b[i + 1] == '"' || b[i + 1] == '\\') {
+                value.push(s[from..i])
+                value.push(s[i + 1..i + 2])
+                i += 2
+                from = i
+            } else {
+                i += 1
+            }
+        }
+        value.push(s[from..i])
+        i += 1
+        if i >= len || (b[i] != ' ' && b[i] != '}') { return .None }
+        return .Some(value)
+    }
+    let from = i
+    loop {
+        if i >= len { return .None }
+        if b[i] == ' ' || b[i] == '}' { break }
+        if b[i] == '"' || b[i] == '{' || b[i] == '\n' { return .None }
+        i += 1
+    }
+    if i == from { .None } else { .Some(s[from..i].clone()) }
+}
+
+/// Text, and the attribute block that was written after it.
+priv struct TextAttrs { text: view str, attrs: Attrs }
+
+/// Splits `Title {#id}` into its text and attributes. Text without a valid
+/// trailing attribute block is returned whole.
+priv fn split_trailing_attrs(s: str) -> TextAttrs {
+    let b: [u8] = s
+    if !s.ends_with("}") { return TextAttrs { text: s, attrs: Attrs {} } }
+    // The first brace from which the rest of the line is one block. A try
+    // that fails stops at the first thing that is not attribute syntax.
+    for open in 0..b.len() {
+        if b[open] != '{' || (open > 0 && b[open - 1] != ' ') { continue }
+        if parse_attrs(s[open..]) is .Some(attrs) {
+            let end = s.rskip_bytes(open, { b => b == ' ' || b == '\t' })
+            return TextAttrs { text: s[..end], attrs }
+        }
+    }
+    TextAttrs { text: s, attrs: Attrs {} }
+}
