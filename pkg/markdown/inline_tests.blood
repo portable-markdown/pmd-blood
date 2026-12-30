@@ -1,0 +1,122 @@
+namespace pmd.markdown
+
+test "issue 1154" {
+    // If a `_` that can only close finds no opener, a `_` of the same length
+    // that can also open won't find one either, so its bound can go up too.
+    let tree = Tree {}
+    let stack = InlineStack {}
+    for _ in 0..3 {
+        let start = append_node(mut tree, 0, 1, .Text)
+        push_inline(mut stack, InlineEl { start, count: 1, run_length: 1, c: '*', both: false })
+    }
+    assert find_match(mut stack, mut tree, '_', 1, false).is_none()
+    assert get_lower_bound(stack, '_', 1, false) == 3
+    assert get_lower_bound(stack, '_', 1, true) == 3
+}
+
+test "runs of emphasis" {
+    check_events([
+        ("*a **b** _c_*", "<p><em>a <strong>b</strong> <em>c</em></em></p>")
+        ("***a***", "<p><em><strong>a</strong></em></p>")
+        ("a_b_ _c_d", "<p>a_b_ _c_d</p>")
+        ("*a**b*", "<p><em>a**b</em></p>")
+        ("**a*", "<p>*<em>a</em></p>")
+        ("*a_ b* c_", "<p><em>a_ b</em> c_</p>")
+        ("a*\"b\"*", "<p>a*\"b\"*</p>")
+        ("*。a*b", "<p><em>。a</em>b</p>")
+    ])
+}
+
+test "strikethrough" {
+    check_events([
+        ("~a~ ~~b~~ ~~~c~~~", "<p><del>a</del> <del>b</del> ~~~c~~~</p>")
+        ("~a~~ ~~b~", "<p>~a~~ ~~b~</p>")
+        ("a~b~ ~~c *d~~ e*", "<p>a~b~ <del>c *d</del> e*</p>")
+    ])
+    assert events_in_short("~~a~~", Options {}) == "<p>~~a~~</p>"
+}
+
+test "code in a line" {
+    check_events([
+        ("`` a`b `` `  ` ` c`", "<p><tt>a`b</tt> <tt>  </tt> <tt> c</tt></p>")
+        ("> `a\n> b`", "<quote><p><tt>a b</tt></p></quote>")
+        ("`a``b `` c`", "<p><tt>a``b `` c</tt></p>")
+        ("\\`a\\` \\``b`", "<p>`a` `<tt>b</tt></p>")
+        ("*a `b*`", "<p>*a <tt>b*</tt></p>")
+        ("|a|\n|-|\n|`b\\|c`|", "<table None><head><cell>a</cell></head><row><cell><tt>b|c</tt></cell></row></table>")
+    ])
+}
+
+test "links and images" {
+    check_events([
+        ("[a](b 'c&amp;\"') [d](<e f>)", "<p><a Inline 'b' 'c&\"'>a</a> <a Inline 'e f' ''>d</a></p>")
+        ("[a](b(c)\\)) [d](e f)", "<p><a Inline 'b(c))' ''>a</a> [d](e f)</p>")
+        ("> [a](b '\n> c\n> d')", "<quote><p><a Inline 'b' '\nc\nd'>a</a></p></quote>")
+        ("[a [b](c) d](e)", "<p>[a <a Inline 'c' ''>b</a> d](e)</p>")
+        ("![a [b](c)](d)", "<p><img Inline 'd' ''>a <a Inline 'c' ''>b</a></img></p>")
+        ("*[a*](b)", "<p>*<a Inline 'b' ''>a*</a></p>")
+        ("<http://a.b/?c> <d@e.f> <g>", "<p><a Autolink 'http://a.b/?c' ''>http://a.b/?c</a> <a Email 'd@e.f' ''>d@e.f</a> {<g>}</p>")
+    ])
+}
+
+test "links with a label" {
+    check_events([
+        (
+            "[a][C] [c][] ![C] [d]\n\n[c]: b",
+            "<p><a Reference 'b' ''>a</a> <a Collapsed 'b' ''>c</a> <img Shortcut 'b' ''>C</img> [d]</p>"
+        )
+        ("[a][b][c]\n\n[b]: d\n[c]: e", "<p><a Reference 'd' ''>a</a><a Shortcut 'e' ''>c</a></p>")
+        ("> [a\n> b]\n\n[A B]: c", "<quote><p><a Shortcut 'c' ''>a|b</a></p></quote>")
+    ])
+}
+
+test "links with one label can only copy so much" {
+    let text = "[a]: ${"b".repeat(30_000)}\n\n[a] [a] [a] [a] [a] [a]"
+    let links = [spanned.start for spanned in parse(text, Options {}).events if spanned.event is .Start(.Link { .. })]
+    // The fourth takes more than is left.
+    assert links.len() == 4
+}
+
+test "references to definitions before and after them" {
+    check_events([
+        ("[a]: b\n[c]\n\n[c]: d 'e'", "<p><a Shortcut 'd' 'e'>c</a></p>")
+        ("[a]: <g h>\n(i\nj)\n[a]", "<p><a Shortcut 'g h' 'i\nj'>a</a></p>")
+        ("> [a]: b\n\n[a]", "<quote></quote><p><a Shortcut 'b' ''>a</a></p>")
+        ("[a]: b 'c' d\n\n[a]", "<p>[a]: b 'c' d</p><p>[a]</p>")
+    ])
+}
+
+test "references to footnotes" {
+    check_events([
+        ("a[^b]\n\n[^b]: c", "<p>a<sup b></p><note b><p>c</p></note>")
+        ("[^A]\n\n[^a]: b", "<p><sup A></p><note a><p>b</p></note>")
+        ("> [^a]: b\n[^c]: d\n\n[^a][^c]", "<quote><note a><p>b</p></note></quote><note c><p>d</p></note><p><sup a><sup c></p>")
+        ("[^a]", "<p>[^a]</p>")
+    ])
+    assert events_in_short("a[^b]\n\n[^b]: c", Options {}) == "<p>a<a Shortcut 'c' ''>^b</a></p>"
+}
+
+test "a reference to a footnote is no text of a link" {
+    check_events([
+        ("![^a] [b][^a]\n\n[^a]: c", "<p>!<sup a> [b]<sup a></p><note a><p>c</p></note>")
+        ("[d [^a]](e)\n\n[^a]: c", "<p>[d <sup a>](e)</p><note a><p>c</p></note>")
+    ])
+}
+
+test "html in a line" {
+    check_events([
+        ("a <b c='d'\ne=f/> </g > <h =>", "<p>a {<b c='d'\ne=f/>} {</g >} <h =></p>")
+        ("> a <b\n> c>", "<quote><p>a {<b\nc>}</p></quote>")
+        ("a <!-- b -- c --> <!--> <!---> -->", "<p>a {<!-- b -- c -->} {<!-->} {<!--->} --></p>")
+        ("a <?b?> <!C d> <![CDATA[ e ]]>", "<p>a {<?b?>} {<!C d>} {<![CDATA[ e ]]>}</p>")
+        ("a\n<b>", "<p>a|{<b>}</p>")
+    ])
+}
+
+test "breaks and characters" {
+    check_events([
+        ("a  \nb\\\nc \nd\\", "<p>a<br>b<br>c|d\\</p>")
+        ("&copy;&#35;&#x22;&#0;&ngE;&nothing;\\&amp;", "<p>©#\"\u{fffd}≧̸&nothing;&amp;</p>")
+        ("\\*a\\* \\b", "<p>*a* \\b</p>")
+    ])
+}

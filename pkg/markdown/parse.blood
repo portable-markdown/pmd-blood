@@ -46,14 +46,17 @@ pub struct Parsed {
 /// Reads `source`.
 pub fn parse(source: str, options: Options) -> Parsed {
     let blocks = run_first_pass(source, options)
-    reset_tree(mut blocks.tree)
+    // Links by reference can always copy 100 kB.
+    let link_ref_expansion_limit = std.num.max(source.len(), 100_000)
+    let p = SecondPass { options, tree: blocks.tree, allocs: blocks.allocs, link_ref_expansion_limit }
+    reset_tree(mut p.tree)
     let events: Vec<Spanned> = []
-    while next_event(mut blocks, source) is .Some(event) { events.push(event) }
-    Parsed { events, definitions: std.mem.take(mut blocks.allocs.refdefs) }
+    while next_event(mut p, source) is .Some(event) { events.push(event) }
+    Parsed { events, definitions: std.mem.take(mut p.allocs.refdefs) }
 }
 
 /// Goes one step through the tree, and returns the event of it.
-priv fn next_event(mut p: Blocks, text: str) -> Option<Spanned> {
+priv fn next_event(mut p: SecondPass, text: str) -> Option<Spanned> {
     loop {
         if p.tree.cur is .Some(cur_ix) {
             // A tight paragraph has no events, but what is in it has.
@@ -61,6 +64,7 @@ priv fn next_event(mut p: Blocks, text: str) -> Option<Spanned> {
                 push_node(mut p.tree)
                 continue
             }
+            if is_maybe_inline(p.tree.nodes[cur_ix].body) { handle_inline(mut p, text) }
             let Node { start, end, body, next, .. } = p.tree.nodes[cur_ix]
             let event = item_to_event(mut p.allocs, text, start, end, body)
             if event is .Start(_) { push_node(mut p.tree) } else { p.tree.cur = next }
@@ -133,10 +137,7 @@ priv fn item_to_event(mut allocs: Allocations, text: str, start: u64, end: u64, 
         .TableRow => .Start(.TableRow)
         .Table(ix) => .Start(.Table(std.mem.take(mut allocs.alignments[ix])))
         .FootnoteDefinition(ix) => .Start(.FootnoteDefinition(std.mem.take(mut allocs.texts[ix])))
-        .Paragraph | .TightParagraph => .Start(.Paragraph)
-        // What can mean something in a line is given as text.
-        .MaybeEmphasis { .. } | .MaybeCode { .. } | .MaybeHtml | .MaybeLinkOpen | .MaybeLinkClose(_) | .MaybeImage => {
-            .Text(text[start..end].clone())
-        }
+        // The second pass leaves none of the others.
+        _ => .Start(.Paragraph)
     }
 }

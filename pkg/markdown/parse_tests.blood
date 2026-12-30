@@ -1,5 +1,206 @@
 namespace pmd.markdown
 
+priv fn parse_with_extensions(text: str) -> Parsed {
+    parse(text, Options { tables: true, footnotes: true, strikethrough: true, tasklists: true })
+}
+
+/// The ranges of the events, in order.
+priv fn event_ranges(parsed: Parsed) -> str {
+    std.text.join(["${spanned.start}..${spanned.end}" for spanned in parsed.events], " ")
+}
+
+priv fn events_only(parsed: Parsed) -> Vec<Event> { [spanned.event.clone() for spanned in parsed.events] }
+
+test "single open fish bracket" {
+    assert parse("<", Options {}).events.len() == 3
+}
+
+test "lone hashtag" {
+    assert parse("#", Options {}).events.len() == 2
+}
+
+/// Reads a text that has made a parser fail before. The events must be in pairs,
+/// and their ranges in the text and at the bounds of characters.
+priv fn check_reads(text: str, options: Options) {
+    let open: Vec<(u64, u64)> = []
+    for spanned in parse(text, options).events {
+        let range = (spanned.start, spanned.end)
+        assert range.0 <= range.1 && range.1 <= text.len()
+        assert text.is_char_boundary(range.0) && text.is_char_boundary(range.1)
+        if spanned.event is .Start(_) { open.push(range) }
+        if spanned.event is .End(_) { assert open.try_pop() == .Some(range) }
+    }
+    assert open.is_empty()
+}
+
+priv fn check_reads_with_extensions(text: str) {
+    check_reads(text, Options { tables: true, footnotes: true, strikethrough: true, tasklists: true })
+}
+
+test "lots of backslashes" {
+    check_reads("\\\\\r\r", Options {})
+    check_reads("\\\r\r\\.\\\\\r\r\\.\\", Options {})
+}
+
+test "issue 1095" {
+    check_reads(
+        "- [n]:Z\r\n\t\t", Options { tables: true, footnotes: true, strikethrough: true, tasklists: true, gfm: true }
+    )
+}
+
+test "issue 1084" {
+    let text = "* [ ] ~![=?\\*\u{c}\u{0}\u{0}  \r* [  1=1\u{0}\r<!]:[=?\\\r\u{c}\n* [ ] \r\u{c}%    "
+    check_reads(text, Options { tasklists: true, strikethrough: true })
+}
+
+test "issue 320" { check_reads_with_extensions(":\r\t> |\r:\r\t> |\r") }
+
+test "issue 319" {
+    check_reads_with_extensions("|\r-]([^|\r-]([^")
+    check_reads_with_extensions("|\r\r=][^|\r\r=][^car")
+}
+
+test "issue 303" {
+    check_reads_with_extensions("[^\r\ra]")
+    check_reads_with_extensions("\r\r]Z[^\u{0}\r\r]Z[^\u{0}")
+}
+
+test "issue 313" {
+    check_reads_with_extensions("*]0[^\r\r*]0[^")
+    check_reads_with_extensions("[^\r> `][^\r> `][^\r> `][")
+}
+
+test "issue 311" { check_reads_with_extensions("\\\r-\t\\\r-\t") }
+
+test "issue 283" { check_reads_with_extensions("\u{1bc9f}<td:^\u{1bc9f}") }
+
+test "issue 289" {
+    check_reads_with_extensions("> - \\\n> - ")
+    check_reads_with_extensions("- \n\n")
+}
+
+test "issue 306" { check_reads_with_extensions("*\r_<__*\r_<__*\r_<__*\r_<__") }
+
+test "issue 305" { check_reads_with_extensions("_6**6*_*") }
+
+test "another emphasis panic" { check_reads_with_extensions("*__#_#__*") }
+
+test "offset iter" {
+    assert event_ranges(parse("*hello* world", Options {})) == "0..13 0..7 1..6 0..7 7..13 0..13"
+}
+
+test "reference link offsets" {
+    let parsed = parse("# H1\n[testing][Some reference]\n\n[Some reference]: https://github.com", Options {})
+    let ranges = [
+        "${link.start}..${link.end}" for link in parsed.events if link.event is .Start(.Link { kind: .Reference, .. })
+    ]
+    assert ranges == ["5..30"]
+}
+
+test "footnote offsets" {
+    let parsed = parse_with_extensions("Testing this[^1] out.\n\n[^1]: Footnote.")
+    let ranges = ["${note.start}..${note.end}" for note in parsed.events if note.event is .FootnoteReference(_)]
+    assert ranges == ["12..16"]
+}
+
+test "footnote offsets exclamation" {
+    let parsed = parse_with_extensions("Testing this![^1] out.\n\n[^1]: Footnote.")
+    let at = 0
+    while !(parsed.events[at].event is .FootnoteReference(_)) { at += 1 }
+    assert parsed.events[at].start == 13 && parsed.events[at].end == 17
+    assert parsed.events[at - 1] == Spanned { event: .Text("!"), start: 12, end: 13 }
+}
+
+test "table offset" {
+    let parsed = parse_with_extensions("a\n\nTesting|This|Outtt\n--|:--:|--:\nSome Data|Other data|asdf")
+    assert parsed.events[3].start == 3 && parsed.events[3].end == 59
+}
+
+test "table cell span" {
+    let parsed = parse_with_extensions("a|b|c\n--|--|--\na|  |c")
+    let cells = ["${cell.start}..${cell.end}" for cell in parsed.events if cell.event is .Start(.TableCell)]
+    assert cells[4] == "17..19"
+}
+
+test "offset iter issue 378" {
+    assert event_ranges(parse("a [b](c) d", Options {})) == "0..10 0..2 2..8 3..4 2..8 8..10 0..10"
+}
+
+test "offset iter issue 404" { assert event_ranges(parse("###\n", Options {})) == "0..4 0..4" }
+
+test "link def at eof" {
+    let parsed = parse("[My site][world]\n\n[world]: https://vincentprouillet.com", Options {})
+    let target = "https://vincentprouillet.com"
+    assert events_only(parsed) == [
+        .Start(.Paragraph), .Start(.Link { kind: .Reference, target, title: "", id: "world" }), .Text("My site")
+        .End(.Link), .End(.Paragraph)
+    ]
+}
+
+test "no footnote refs without option" {
+    let parsed = parse("a [^a]\n\n[^a]: yolo", Options {})
+    assert events_only(parsed) == [
+        .Start(.Paragraph), .Text("a "), .Start(.Link { kind: .Shortcut, target: "yolo", title: "", id: "^a" })
+        .Text("^a"), .End(.Link), .End(.Paragraph)
+    ]
+}
+
+test "ref def at eof" { assert parse("[test]:\\", Options {}).events.is_empty() }
+
+test "ref def cr lf" {
+    let parsed = parse("[a]: /u\r\n\n[a]", Options {})
+    assert events_only(parsed) == [
+        .Start(.Paragraph), .Start(.Link { kind: .Shortcut, target: "/u", title: "", id: "a" }), .Text("a")
+        .End(.Link), .End(.Paragraph)
+    ]
+}
+
+test "no dest refdef" {
+    let parsed = parse("[a]:", Options {})
+    assert events_only(parsed) == [.Start(.Paragraph), .Text("["), .Text("a"), .Text("]"), .Text(":"), .End(.Paragraph)]
+}
+
+test "code block kind check fenced" {
+    let parsed = parse("hello\n```test\ntadam\n```", Options {})
+    let count: u64 = 0
+    for spanned in parsed.events {
+        if spanned.event is .Start(.CodeBlock(kind)) {
+            assert kind == .Fenced("test")
+            count += 1
+        }
+    }
+    assert count == 1
+}
+
+test "code block kind check indented" {
+    let parsed = parse("hello\n\n    ```test\n    tadam\nhello", Options {})
+    let count: u64 = 0
+    for spanned in parsed.events {
+        if spanned.event is .Start(.CodeBlock(kind)) {
+            assert kind == .Indented
+            count += 1
+        }
+    }
+    assert count == 1
+}
+
+test "ref defs" {
+    let text = "[a B c]: http://example.com\n[another]: https://google.com\n\ntext\n\n[final ONE]: http://wikipedia.org\n"
+    let parsed = parse(text, Options {})
+    assert parsed.definitions.get("a b c").is_some()
+    assert parsed.definitions.get("nope").is_none()
+    assert parsed.definitions.get("final one") is .Some(found)
+        && text[found.start..found.end] == "[final ONE]: http://wikipedia.org"
+}
+
+test "inline html inside blockquote" {
+    let parsed = parse("> <foo\n> bar>", Options {})
+    assert events_only(parsed) == [
+        .Start(.BlockQuote(.None)), .Start(.Paragraph), .InlineHtml("<foo\nbar>"), .End(.Paragraph)
+        .End(.BlockQuote(.None))
+    ]
+}
+
 test "labels that differ in case are one label" {
     let definitions = Definitions {}
     for label in ["B", "a", "b", "ẞ", "SS", "A"] {
