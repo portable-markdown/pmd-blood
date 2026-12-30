@@ -1,0 +1,296 @@
+namespace pmd.layout
+
+/// A document laid out into pages.
+pub struct Layout {
+    pub page: pmd.style.Page
+    /// The items of each page, in painting order.
+    pub pages: Vec<Vec<Item>>
+    /// The label of each page: its number as the document writes it.
+    pub labels: Vec<str>
+    /// Problems that do not stop layout, such as a line wider than its block.
+    pub warnings: Vec<pmd.Error>
+    /// The images the pages use. An `Item.Image` names one by its index.
+    pub images: Vec<Image>
+    priv fonts: Fonts
+}
+
+/// How often a document with page references is laid out before layout gives
+/// up: section 8.4 of `LAYOUT.md`.
+priv const MAX_PASSES: u64 = 8
+
+/// Lays out a document with its own style section and embedded fonts.
+pub fn layout(doc: pmd.Document) -> Layout fails { pmd.Error } {
+    let style: Option<view pmd.Raw> = .None
+    if doc.style is .Some(raw) { style = .Some(raw) }
+    let sheet = pmd.style.Stylesheet.new(style)?
+    let fonts = load_fonts(doc, sheet)?
+    let shaper = new_shaper()
+    // Section 8.4: the label each page reference shows, as the pass before found it.
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let unsettled: u64 = 0
+    for _ in 0..MAX_PASSES {
+        let pass = lay_out_once(doc, sheet, fonts, mut shaper, refs)?
+        let changed: Option<u64> = .None
+        for found in pass.refs {
+            if !(refs.get_view(found.id) is .Some(label) && label == found.label) {
+                changed = .Some(found.line)
+                break
+            }
+        }
+        let .Some(line) = changed else {
+            return Layout {
+                page: sheet.page
+                pages: move pass.pages
+                labels: move pass.labels
+                warnings: move pass.warnings
+                images: move pass.images
+                fonts
+            }
+        }
+        unsettled = line
+        refs = std.BTreeMap.new()
+        for found in move pass.refs { refs.insert(move found.id, move found.label) }
+    }
+    fail pmd.Error.new(
+        unsettled,
+        "unstable-reference",
+        "the page references did not settle in $MAX_PASSES passes",
+    )
+}
+
+/// Builds the pages of a document from its layout section, as a viewer does:
+/// section 1.2 of `LAYOUT.md`. Nothing is laid out and the style section is
+/// not read. Each word is shaped, so that its glyphs can be painted.
+///
+/// The section is taken at its word. [[pmd.layout.Layout.confirm]] tells
+/// whether it is the layout of the document.
+pub fn paint(doc: pmd.Document) -> Layout fails { pmd.Error } {
+    let .Some(raw) = doc.layout else { fail pmd.Error.new(0, "no-layout", "the file has no layout section") }
+    let recorded = pmd.Recorded.read(raw)?
+    let fonts = asset_fonts(doc, recorded.faces, raw.line + 2)?
+    let shaper = new_shaper()
+    let images = Images { list: [] }
+    let pages: Vec<Vec<Item>> = Vec.with_capacity(recorded.pages.len())
+    let labels: Vec<str> = Vec.with_capacity(recorded.pages.len())
+    // A layout section says how large a page is, and nothing of its margins.
+    let size = pmd.style.Page {}
+    for page in move recorded.pages {
+        size.width = page.width
+        size.height = page.height
+        try {
+            pages.push(painted_items(doc, fonts, mut shaper, mut images, move page.records)?)
+        } catch {
+            problem => fail problem_at(page.line, move problem)
+        }
+        labels.push(move page.label)
+    }
+    Layout { page: size, pages, labels, warnings: [], images: images.list, fonts }
+}
+
+/// The font that a `font` record states.
+@derive(Eq)
+priv struct StatedFont { face: u64, size: i64, color: pmd.Rgb, features: Vec<pmd.Feature> }
+
+/// The items of a page that these records say.
+priv fn painted_items(
+    doc: pmd.Document,
+    fonts: Fonts,
+    mut shaper: Shaper,
+    mut images: Images,
+    move records: Vec<pmd.Record>,
+) -> Vec<Item> fails { Problem } {
+    let items: Vec<Item> = Vec.with_capacity(records.len())
+    let font: Option<StatedFont> = .None
+    for record in move records {
+        match move record {
+            .Rect { x, y, width, height, color } => items.push(.Rect { x, y, width, height, color })
+            .Font { face, size, color, features } => { font = .Some(StatedFont { face, size, color, features }) }
+            .Text { baseline, words } => {
+                // The reader has seen to it that a font comes first.
+                let .Some(stated) = font else { continue }
+                for word in move words {
+                    let run = TextRun {
+                        x: word.x
+                        baseline
+                        face: stated.face
+                        size: stated.size
+                        color: stated.color
+                        features: stated.features.clone()
+                        text: move word.text
+                        glyphs: []
+                    }
+                    run.glyphs = shape_word(mut shaper, fonts, run)?
+                    items.push(.Text(run))
+                }
+            }
+            .Image { x, y, width, height, asset } => {
+                items.push(.Image { x, y, width, height, image: image_index(mut images, doc, asset)? })
+            }
+            .Anchor { x, y, id } => items.push(.Anchor { x, y, id })
+            .Comment { x, y, width, height, comment } => items.push(.Comment { x, y, width, height, comment })
+            .Field { x, y, width, height, name, value } => {
+                // The reader has seen to it that a font comes first.
+                let .Some(stated) = font else { continue }
+                items.push(.Field(FieldBox {
+                    x
+                    y
+                    width
+                    height
+                    name
+                    value
+                    face: stated.face
+                    size: stated.size
+                    color: stated.color
+                    features: stated.features.clone()
+                }))
+            }
+            .Heading { x, y, heading } => items.push(.Heading { x, y, heading })
+            .Link { x, y, width, height, target } => items.push(.Link { x, y, width, height, target })
+            .Block { line, cell } => {
+                let part: Part = .Text(line)
+                if cell is .Some(cell) { part = .Cell { line, cell } }
+                items.push(.Part(if line == 0 { .None } else { part }))
+            }
+            .Marker { line } => items.push(.Part(.Marker(line)))
+            .Lang { tag } => items.push(.Lang(move tag))
+        }
+    }
+    items
+}
+
+/// The layout as the records of a layout section: section 10 of `LAYOUT.md`.
+/// Two layouts are the same exactly when their records are.
+pub fn Layout.recorded(layout: Layout) -> pmd.Recorded {
+    let pages: Vec<pmd.RecordedPage> = Vec.with_capacity(layout.pages.len())
+    for index in 0..layout.pages.len() {
+        pages.push(pmd.RecordedPage {
+            line: 0
+            width: layout.page.width
+            height: layout.page.height
+            label: layout.labels[index].clone()
+            records: page_records(layout.pages[index], layout.images)
+        })
+    }
+    pmd.Recorded { version: pmd.LAYOUT_VERSION, faces: layout.faces(), pages }
+}
+
+/// The records of one page.
+priv fn page_records(items: [Item], images: [Image]) -> Vec<pmd.Record> {
+    let records: Vec<pmd.Record> = Vec.with_capacity(items.len() / 4)
+    // The font of the run before, which a `font` record has stated.
+    let font: Option<StatedFont> = .None
+    // The words that follow one another on a baseline are one record. These
+    // are the last of them, up to the next item that is not a word of theirs.
+    let words: Vec<pmd.Word> = []
+    let baseline: i64 = 0
+    for item in items {
+        if item is .Text(run) {
+            if !is_stated(font, run.face, run.size, run.color, run.features) {
+                end_words(mut records, baseline, mut words)
+                font = .Some(state_font(mut records, run.face, run.size, run.color, run.features))
+            }
+            if run.baseline != baseline { end_words(mut records, baseline, mut words) }
+            baseline = run.baseline
+            words.push(pmd.Word { x: run.x, text: run.text.clone() })
+            continue
+        }
+        end_words(mut records, baseline, mut words)
+        match item {
+            .Rect { x, y, width, height, color } => records.push(.Rect { x, y, width, height, color })
+            .Text(_) => {}
+            .Image { x, y, width, height, image } => {
+                records.push(.Image { x, y, width, height, asset: images[image].id.clone() })
+            }
+            .Anchor { x, y, id } => records.push(.Anchor { x, y, id: id.clone() })
+            .Comment { x, y, width, height, comment } => records.push(.Comment { x, y, width, height, comment })
+            .Field(field) => {
+                // The font in force is the font of the field.
+                if !is_stated(font, field.face, field.size, field.color, field.features) {
+                    font = .Some(state_font(mut records, field.face, field.size, field.color, field.features))
+                }
+                records.push(.Field {
+                    x: field.x
+                    y: field.y
+                    width: field.width
+                    height: field.height
+                    name: field.name.clone()
+                    value: field.value.clone()
+                })
+            }
+            .Heading { x, y, heading } => records.push(.Heading { x, y, heading })
+            .Link { x, y, width, height, target } => {
+                records.push(.Link { x, y, width, height, target: target.clone() })
+            }
+            .Part(part) => records.push(match part {
+                .None => .Block { line: 0, cell: .None }
+                .Text(line) => .Block { line, cell: .None }
+                .Cell { line, cell } => .Block { line, cell: .Some(cell) }
+                .Marker(line) => .Marker { line }
+            })
+            .Lang(tag) => records.push(.Lang { tag: tag.clone() })
+        }
+    }
+    end_words(mut records, baseline, mut words)
+    records
+}
+
+/// Adds the record of the words gathered so far, if there are any.
+priv fn end_words(mut records: Vec<pmd.Record>, baseline: i64, mut words: Vec<pmd.Word>) {
+    if !words.is_empty() { records.push(.Text { baseline, words: std.mem.take(mut words) }) }
+}
+
+/// Whether this is the font in force.
+priv fn is_stated(
+    font: Option<StatedFont>,
+    face: u64,
+    size: i64,
+    color: pmd.Rgb,
+    features: [pmd.Feature],
+) -> bool {
+    let .Some(stated) = font else { return false }
+    stated.face == face && stated.size == size && stated.color == color && stated.features == features
+}
+
+/// Adds the record of a font, which is then in force.
+priv fn state_font(
+    mut records: Vec<pmd.Record>,
+    face: u64,
+    size: i64,
+    color: pmd.Rgb,
+    features: [pmd.Feature],
+) -> StatedFont {
+    records.push(.Font { face, size, color, features: features.to_vec() })
+    StatedFont { face, size, color, features: features.to_vec() }
+}
+
+/// The text of the layout section that records this layout, as
+/// [[pmd.with_layout]] takes it.
+pub fn Layout.record(layout: Layout) -> str { layout.recorded().write() }
+
+/// The font asset of each face, in the order in which the `face` of a word
+/// counts them.
+pub fn Layout.faces(layout: Layout) -> Vec<str> { [face.asset.clone() for face in layout.fonts.faces] }
+
+/// Checks a layout section against this layout, which must be the layout of
+/// the section's document. The section is right only if it is, byte for
+/// byte, what [[pmd.layout.Layout.record]] gives.
+pub fn Layout.confirm(layout: Layout, section: pmd.Raw) fails { pmd.Error } {
+    let record = layout.record()
+    if record == section.text { return }
+    let ours = record.split_views("\n")
+    let theirs = section.text.split_views("\n")
+    let at: u64 = 0
+    while at < ours.len() && at < theirs.len() && ours[at] == theirs[at] { at += 1 }
+    let stated = quoted_line(theirs, at)
+    let given = quoted_line(ours, at)
+    fail pmd.Error.new(
+        section.line + 1 + at,
+        "stale-layout",
+        "the layout section is not the layout of this document: it has $stated where layout gives $given",
+    )
+}
+
+/// Line `at` as an error shows it.
+priv fn quoted_line(lines: [view str], at: u64) -> str {
+    if at < lines.len() { "`${lines[at]}`" } else { "nothing more" }
+}

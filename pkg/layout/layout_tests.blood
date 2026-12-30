@@ -1,0 +1,55 @@
+namespace pmd.layout
+
+test "words on one baseline are one record" {
+    let items: Vec<Item> = [
+        .Part(.Text(3)), test_word(0, 5, "a"), test_word(1, 5, "b"), test_word(2, 9, "c"),
+        .Anchor { x: 0, y: 0, id: "here" }, test_word(3, 9, "d"),
+    ]
+    let expected: Vec<pmd.Record> = [
+        .Block { line: 3, cell: .None },
+        .Font { face: 0, size: 10, color: pmd.Rgb { r: 0, g: 0, b: 0 }, features: [] },
+        .Text { baseline: 5, words: [pmd.Word { x: 0, text: "a" }, pmd.Word { x: 1, text: "b" }] },
+        .Text { baseline: 9, words: [pmd.Word { x: 2, text: "c" }] },
+        .Anchor { x: 0, y: 0, id: "here" },
+        .Text { baseline: 9, words: [pmd.Word { x: 3, text: "d" }] },
+    ]
+    assert page_records(items, []) == expected
+}
+
+test "a font is stated where it changes" {
+    let black = pmd.Rgb { r: 0, g: 0, b: 0 }
+    let field = FieldBox {
+        x: 0
+        y: 0
+        width: 9
+        height: 9
+        name: "total"
+        value: .None
+        face: 1
+        size: 10
+        color: black
+        features: []
+    }
+    let items: Vec<Item> = [test_word(0, 5, "a"), .Field(field.clone()), .Field(field), test_word(1, 5, "b")]
+    let stated: pmd.Record = .Field { x: 0, y: 0, width: 9, height: 9, name: "total", value: .None }
+    let expected: Vec<pmd.Record> = [
+        .Font { face: 0, size: 10, color: black, features: [] },
+        .Text { baseline: 5, words: [pmd.Word { x: 0, text: "a" }] },
+        .Font { face: 1, size: 10, color: black, features: [] },
+        stated.clone(),
+        stated,
+        .Font { face: 0, size: 10, color: black, features: [] },
+        .Text { baseline: 5, words: [pmd.Word { x: 1, text: "b" }] },
+    ]
+    assert page_records(items, []) == expected
+}
+
+test "an error shows the line of a record, or that there is none" {
+    let record = "layout 1\n\npage 10 10 `1`"
+    let lines = record.split_views("\n")
+    assert quoted_line(lines, 0) == "`layout 1`"
+    assert quoted_line(lines, 1) == "``"
+    assert quoted_line(lines, 3) == "nothing more"
+    let empty = ""
+    assert quoted_line(empty.split_views("\n"), 0) == "``"
+}
