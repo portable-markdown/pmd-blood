@@ -1,0 +1,8 @@
+namespace pmd.testing
+
+test "a file is found from the top directory of the workspace" {
+    provide { std.sys.SystemFs } {
+        assert read_text("spec/samples/minimal.pmd")?.starts_with("%PMD-0.1\n")
+        assert (try read("spec/samples/missing.pmd")).is_err()
+    }
+}
