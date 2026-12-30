@@ -1,0 +1,130 @@
+namespace pmd.compile
+
+/// The text with each address between `<` and `>`, and its target after it
+/// where the target is not the address.
+priv fn marked_addresses(text: str) -> str {
+    let out = std.text.Builder.new()
+    let at: u64 = 0
+    for found in addresses(text, true) {
+        let address: view str = text[found.start..found.end]
+        out.push_str(text[at..found.start])
+        out.push_str("<$address>")
+        if found.target != address { out.push_str("(${found.target})") }
+        at = found.end
+    }
+    out.push_str(text[at..])
+    out.finish()
+}
+
+test "the examples of github flavored markdown are found" {
+    let cases = [
+        ("www.commonmark.org", "<www.commonmark.org>(http://www.commonmark.org)"),
+        (
+            "Visit www.commonmark.org/help for more information.",
+            "Visit <www.commonmark.org/help>(http://www.commonmark.org/help) for more information.",
+        ),
+        ("Visit www.commonmark.org.", "Visit <www.commonmark.org>(http://www.commonmark.org)."),
+        ("Visit www.commonmark.org/a.b.", "Visit <www.commonmark.org/a.b>(http://www.commonmark.org/a.b)."),
+        (
+            "www.google.com/search?q=Markup+(business)",
+            "<www.google.com/search?q=Markup+(business)>(http://www.google.com/search?q=Markup+(business))",
+        ),
+        (
+            "www.google.com/search?q=Markup+(business)))",
+            "<www.google.com/search?q=Markup+(business)>(http://www.google.com/search?q=Markup+(business))))",
+        ),
+        (
+            "(www.google.com/search?q=Markup+(business))",
+            "(<www.google.com/search?q=Markup+(business)>(http://www.google.com/search?q=Markup+(business)))",
+        ),
+        (
+            "www.google.com/search?q=(business))+ok",
+            "<www.google.com/search?q=(business))+ok>(http://www.google.com/search?q=(business))+ok)",
+        ),
+        (
+            "www.google.com/search?q=commonmark&hl=en",
+            "<www.google.com/search?q=commonmark&hl=en>(http://www.google.com/search?q=commonmark&hl=en)",
+        ),
+        (
+            "www.google.com/search?q=commonmark&hl;",
+            "<www.google.com/search?q=commonmark>(http://www.google.com/search?q=commonmark)&hl;",
+        ),
+        ("www.commonmark.org/he<lp", "<www.commonmark.org/he>(http://www.commonmark.org/he)<lp"),
+        ("http://commonmark.org", "<http://commonmark.org>"),
+        (
+            "(Visit https://encrypted.google.com/search?q=Markup+(business))",
+            "(Visit <https://encrypted.google.com/search?q=Markup+(business)>)",
+        ),
+        ("foo@bar.baz", "<foo@bar.baz>(mailto:foo@bar.baz)"),
+        (
+            "hello@mail+xyz.example isn't valid, but hello+xyz@mail.example is.",
+            "hello@mail+xyz.example isn't valid, but <hello+xyz@mail.example>(mailto:hello+xyz@mail.example) is.",
+        ),
+        ("a.b-c_d@a.b", "<a.b-c_d@a.b>(mailto:a.b-c_d@a.b)"),
+        ("a.b-c_d@a.b.", "<a.b-c_d@a.b>(mailto:a.b-c_d@a.b)."),
+        ("a.b-c_d@a.b-", "a.b-c_d@a.b-"),
+        ("a.b-c_d@a.b_", "a.b-c_d@a.b_"),
+    ]
+    for (text, expected) in cases { assert marked_addresses(text) == expected }
+}
+
+test "an address starts after white space or a mark" {
+    let cases = [
+        (
+            "*https://a.example* (www.a.example)",
+            "*<https://a.example>* (<www.a.example>(http://www.a.example))",
+        ),
+        (
+            "~https://a.example~ (me@a.example)",
+            "~<https://a.example>~ (<me@a.example>(mailto:me@a.example))",
+        ),
+        (
+            "a\u{a0}https://a.example\nwww.a.example",
+            "a\u{a0}<https://a.example>\n<www.a.example>(http://www.a.example)",
+        ),
+        // After anything else it is text.
+        ("xhttps://a.example \"https://a.example\"", "xhttps://a.example \"https://a.example\""),
+        ("mailto:me@a.example, x/me@a.example", "mailto:me@a.example, x/me@a.example"),
+        ("ftp://a.example and file://a.example", "ftp://a.example and file://a.example"),
+    ]
+    for (text, expected) in cases { assert marked_addresses(text) == expected }
+    // What is before the text can keep its first character from starting one.
+    assert addresses("https://a.example", false).is_empty()
+    assert addresses("x https://a.example", false).len() == 1
+}
+
+test "a host has a period and no underscore in its last two parts" {
+    let cases = [
+        (
+            "http://localhost:3000 www. https:// www.x",
+            "http://localhost:3000 www. https:// <www.x>(http://www.x)",
+        ),
+        ("www.a.b.c_d www.a.b_c.d", "www.a.b.c_d www.a.b_c.d"),
+        ("www.a_b.c.d", "<www.a_b.c.d>(http://www.a_b.c.d)"),
+        ("https://é.example/é?x=1#y", "<https://é.example/é?x=1#y>"),
+        (
+            "https://a.example... https://a.example/?!",
+            "<https://a.example>... <https://a.example/>?!",
+        ),
+        (
+            "https://a.example/x_y_ and https://a.example/a;",
+            "<https://a.example/x_y>_ and <https://a.example/a>;",
+        ),
+        (
+            "me@localhost me@a.example-b.c @a.example me@",
+            "me@localhost <me@a.example-b.c>(mailto:me@a.example-b.c) @a.example me@",
+        ),
+        ("a@b.c@d.e www.a.example_", "a@b.c@d.e www.a.example_"),
+    ]
+    for (text, expected) in cases { assert marked_addresses(text) == expected }
+}
+
+test "long text is read in a time in line with its length" {
+    for piece in ["www._", "_a", "a@", "@a.", "(www.a", "https://a.b_", "a.a@a.a"] {
+        let _ = pmd.testing.in_line_with_length(
+            200_000,
+            { n => piece.repeat(n / piece.len()) },
+            { text => addresses(text, true) },
+        )?
+    }
+}
