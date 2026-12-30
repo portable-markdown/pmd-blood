@@ -45,6 +45,7 @@ priv fn place_marks_of_letter(
     end: u64,
     moves_zeroed: bool,
 ) {
+    count_joined(mut b, at, end)
     let letter = b.info[at]
     let position = b.positions[at]
     let .Some(box) = glyph_box(font, letter.glyph) else {

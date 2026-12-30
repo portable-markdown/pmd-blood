@@ -72,3 +72,14 @@ test "marks are placed on their letters of a ligature" {
     // Without a letter of its own a mark goes on the last one.
     assert shaped(font, "Latn", "", "ab\u{301}") == "3:0:1000:0:0 4:0:0:-100:-69"
 }
+
+test "a letter and what stands on it cost work" {
+    let font = font_of_glyphs("a", [MadeGlyph {}, made_box("50 -10 450 480", 500, 50)], [])?
+    let b = shape_buffer("aa\u{301}\u{200b}a")
+    read_text(mut b, 0)
+    b.positions = [GlyphPosition { advance: 500 } for _ in b.info]
+    let before = b.work_left
+    place_marks(mut b, font, false)
+    // Letters that stand alone cost nothing.
+    assert before - b.work_left == 3
+}
