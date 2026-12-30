@@ -1,0 +1,930 @@
+namespace pmd
+
+/// The blocks of a body, with the line of each left out.
+priv fn body_kinds(src: str) -> Vec<BlockKind> fails { Error } { [block.kind.clone() for block in parse_body(src, 1)?.blocks] }
+
+/// How many blocks the body that `make` gives for `n` has. The body has to be
+/// read in a time in line with its length.
+priv fn blocks_in_line(n: u64, make: u64 -> str) -> u64 fails { pmd.testing.TooSlow } {
+    let read = pmd.testing.in_line_with_length(n, make, { body => (try parse_body(body, 1)).ok() })?
+    if read is .Some(body) { body.blocks.len() } else { std.u64.MAX }
+}
+
+priv fn block_at(line: u64, move kind: BlockKind) -> Block { Block { line, kind } }
+
+priv fn text_para(text: str) -> BlockKind { .Paragraph([.Text(text.clone())]) }
+
+priv fn text_heading(level: u8, text: str) -> BlockKind {
+    .Heading { level, attrs: Attrs {}, content: [.Text(text.clone())] }
+}
+
+/// A code block that is closed.
+priv fn code_block(info: str, text: str) -> BlockKind {
+    .Code { info: info.clone(), text: text.clone(), open: false }
+}
+
+/// A code block that no line closes.
+priv fn unclosed_code(text: str) -> BlockKind { .Code { info: "", text: text.clone(), open: true } }
+
+/// A bulleted list with no boxes.
+priv fn bullets(move items: Vec<Vec<Block>>) -> BlockKind { .List { start: .None, items, ticked: [] } }
+
+test "headings with attributes" {
+    let blocks = body_kinds("# Title {#top .cover}\n###### Deep\n#hashtag")?
+    assert blocks[0] == .Heading {
+        level: 1
+        attrs: Attrs { id: .Some("top"), classes: ["cover"] }
+        content: [.Text("Title")]
+    }
+    assert blocks[1] is .Heading { level: 6, .. }
+    assert blocks[2] == text_para("#hashtag")
+}
+
+test "a line under a paragraph makes it a heading" {
+    assert body_kinds("Title {#top}\n=====\n\nPart\nin two lines\n-\ntext\n---\n\n---\n===")? == [
+        .Heading { level: 1, attrs: Attrs { id: .Some("top") }, content: [.Text("Title")] },
+        .Heading { level: 2, attrs: Attrs {}, content: [.Text("Part"), .SoftBreak, .Text("in two lines")] },
+        text_heading(2, "text"),
+        .Rule,
+        text_para("==="),
+    ]
+    // Not under a list item, a quote or a heading, and not after a blank line.
+    assert body_kinds("- a\n---")? == [bullets([[block_at(1, text_para("a"))]]), .Rule]
+    assert body_kinds("# a\n===")? == [text_heading(1, "a"), text_para("===")]
+    assert body_kinds("a\n\n===")? == [text_para("a"), text_para("===")]
+    assert body_kinds("a\n= =")? == [.Paragraph([.Text("a"), .SoftBreak, .Text("= =")])]
+}
+
+test "hashes close a heading and a heading can be empty" {
+    for case in [
+        ("# foo #", 1u8, "foo"),
+        ("## foo ####   ", 2, "foo"),
+        ("# foo#", 1, "foo#"),
+        ("# C#", 1, "C#"),
+        ("### foo ### b", 3, "foo ### b"),
+        (r"# foo \#", 1, "foo #"),
+        (r"## foo #\##", 2, "foo ###"),
+        ("#\tfoo", 1, "foo"),
+        // After a run that closes the heading, braces are text.
+        ("# foo {#a} #", 1, "foo {#a}"),
+    ] {
+        assert body_kinds(case.0)? == [text_heading(case.1, case.2)]
+    }
+    for case in [("#", 1u8), ("## ", 2), ("### ###", 3)] {
+        assert body_kinds(case.0)? == [.Heading { level: case.1, attrs: Attrs {}, content: [] }]
+    }
+    for line in ["# foo ## {#a}", "# foo {#a}"] {
+        assert body_kinds(line)? == [
+            .Heading { level: 1, attrs: Attrs { id: .Some("a") }, content: [.Text("foo")] },
+        ]
+    }
+    assert body_kinds("####### foo")? == [text_para("####### foo")]
+}
+
+test "a line that starts as HTML starts a block of HTML" {
+    // Up to a blank line, and the lines stay as they are written.
+    assert body_kinds("<div>\n*a*\n\nb")? == [.Html("<div>\n*a*"), text_para("b")]
+    assert body_kinds("</div x>\n# a")? == [.Html("</div x>\n# a")]
+    // Up to the line that holds the end, blank lines included.
+    assert body_kinds("<!-- a\n\nb --> c\nd")? == [.Html("<!-- a\n\nb --> c"), text_para("d")]
+    assert body_kinds("<pre>\n\n</style>x\n<?a?>\n<!A>\n<![CDATA[\n\n]]>\nb")? == [
+        .Html("<pre>\n\n</style>x"),
+        .Html("<?a?>"),
+        .Html("<!A>"),
+        .Html("<![CDATA[\n\n]]>"),
+        text_para("b"),
+    ]
+    // With no end, to the end of what holds it; blank lines that end it are
+    // not part of it.
+    assert body_kinds("<!-- a\n\nb\n\n")? == [.Html("<!-- a\n\nb")]
+    // It ends a paragraph, but for a tag that no rule names.
+    assert body_kinds("a\n<div>\nb")? == [text_para("a"), .Html("<div>\nb")]
+    assert body_kinds("a\n<x-y>\nb")? == [
+        .Paragraph([.Text("a"), .SoftBreak, .Html("<x-y>"), .SoftBreak, .Text("b")]),
+    ]
+    assert body_kinds("<x-y>\nb")? == [.Html("<x-y>\nb")]
+    assert body_kinds("<x-y> b")? == [.Paragraph([.Html("<x-y>"), .Text(" b")])]
+    // Three spaces before it and no more; its lines keep theirs.
+    assert body_kinds("   <div>\n      a")? == [.Html("   <div>\n      a")]
+    assert body_kinds("    <div>")? == [code_block("", "<div>")]
+    // In a block that holds blocks it ends where that block ends.
+    assert body_kinds("> <div>\n>  a\nb\n\n- <!--\n\n  c\nd")? == [
+        .Quote([block_at(1, .Html("<div>\n a"))]),
+        text_para("b"),
+        bullets([[block_at(5, .Html("<!--\n\nc"))]]),
+        text_para("d"),
+    ]
+    // In a directive it ends before the line that closes the directive,
+    // whatever would end it, and with no directive open such a line is a line
+    // of it.
+    assert body_kinds("::: note\n<div>\n:::\n<div>\n:::\n\n::: note\n<!--\n\n:::\n-->")? == [
+        .Directive { name: "note", attrs: Attrs {}, children: [block_at(2, .Html("<div>"))] },
+        .Html("<div>\n:::"),
+        .Directive { name: "note", attrs: Attrs {}, children: [block_at(8, .Html("<!--"))] },
+        text_para("-->"),
+    ]
+    // A line of colons that closes no directive is a line of it.
+    assert body_kinds("::: note\n<!--\n    :::\n::\n::: a\n:::")? == [
+        .Directive { name: "note", attrs: Attrs {}, children: [block_at(2, .Html("<!--\n    :::\n::\n::: a"))] },
+    ]
+    // A line of a paragraph that goes on is not HTML of the tag that no rule
+    // names, and is HTML of the others.
+    assert body_kinds("> a\n<x-y>\n\n> a\n<div>")? == [
+        .Quote([block_at(1, .Paragraph([.Text("a"), .SoftBreak, .Html("<x-y>")]))]),
+        .Quote([block_at(4, text_para("a"))]),
+        .Html("<div>"),
+    ]
+}
+
+test "paragraphs and interruptions" {
+    assert body_kinds("Items:\n- a\n- b\n\nIt was\n1986. A great year\n2. still text")? == [
+        text_para("Items:"),
+        bullets([[block_at(2, text_para("a"))], [block_at(3, text_para("b"))]]),
+        .Paragraph([
+            .Text("It was"),
+            .SoftBreak,
+            .Text("1986. A great year"),
+            .SoftBreak,
+            .Text("2. still text"),
+        ]),
+    ]
+    // An item with nothing in it does not interrupt a paragraph.
+    assert body_kinds("text\n+\n1.")? == [
+        .Paragraph([.Text("text"), .SoftBreak, .Text("+"), .SoftBreak, .Text("1.")]),
+    ]
+    assert body_kinds("-\n1.")? == [bullets([[]]), .List { start: .Some(1), items: [[]], ticked: [] }]
+}
+
+/// A list with a number, of one item that is a paragraph.
+priv fn numbered_item(start: u64, line: u64, text: str) -> BlockKind {
+    .List { start: .Some(start), items: [[block_at(line, text_para(text))]], ticked: [] }
+}
+
+test "a bullet is a hyphen an asterisk or a plus sign" {
+    // Another bullet starts another list, with a blank line or with none.
+    assert body_kinds("* a\n* b\n+ c\n\n+ d\n\n- e")? == [
+        bullets([[block_at(1, text_para("a"))], [block_at(2, text_para("b"))]]),
+        bullets([[block_at(3, text_para("c"))], [block_at(5, text_para("d"))]]),
+        bullets([[block_at(7, text_para("e"))]]),
+    ]
+    assert body_kinds("text\n* a")? == [text_para("text"), bullets([[block_at(2, text_para("a"))]])]
+    // So does the other mark after a number.
+    assert body_kinds("1. a\n2) b\n\n3. c")? == [
+        numbered_item(1, 1, "a"),
+        numbered_item(2, 2, "b"),
+        numbered_item(3, 4, "c"),
+    ]
+    // With no space after it, an asterisk or a plus sign is text.
+    assert body_kinds("*a* and\n+1")? == [
+        .Paragraph([.Emph([.Text("a")]), .Text(" and"), .SoftBreak, .Text("+1")]),
+    ]
+}
+
+test "a code block is between backticks or tildes" {
+    // A longer line of the same character closes it, and the other does not.
+    assert body_kinds("```\na\n~~~\n`````")? == [code_block("", "a\n~~~")]
+    assert body_kinds("~~~~ a `b`\n```\n~~~\n~~~~~~")? == [code_block("a `b`", "```\n~~~")]
+    // Backticks with a backtick in what follows them open no code block.
+    assert body_kinds("``` a`b")? == [text_para("``` a`b")]
+    // With no closing line it ends with what holds it, the body here, and it
+    // is marked as open. It keeps the blank lines that came.
+    assert body_kinds("~~~\ncode\n```")? == [unclosed_code("code\n```")]
+    assert body_kinds("```")? == [unclosed_code("")]
+    assert body_kinds("````\na\n\n```\n\n")? == [unclosed_code("a\n\n```\n\n")]
+    // In a quote and in a list item it ends where they end.
+    assert body_kinds("> ```\n> a\n\nb")? == [.Quote([block_at(1, unclosed_code("a"))]), text_para("b")]
+    assert body_kinds("- ```\n  a\n\nb")? == [bullets([[block_at(1, unclosed_code("a\n"))]]), text_para("b")]
+    // In a directive it takes the line that would close the directive.
+    let error = (try parse_body("::: note\n\n> ```\n> a\n```\n:::", 1)).err()
+    assert error == .Some(Error {
+        line: 1
+        code: "unclosed-directive"
+        message: "`note` directive is never closed, and neither is the code block of line 5 in it"
+    })
+    // A directive is not closed by colons in a code block of either kind.
+    let note = body_kinds("::: note\n~~~\n:::\n~~~\n:::")?
+    assert note.len() == 1
+    assert note[0] is .Directive { children, .. } && children.len() == 1
+}
+
+test "a rule is three or more of one mark" {
+    for rule in ["---", "***", "___", "- - -", "*  *  *", "_\t_\t_", "----------", "--- "] {
+        assert body_kinds(rule)? == [.Rule]
+    }
+    for text in ["--", "-*-", "--- a", "+++", "==="] {
+        assert body_kinds(text)? == [text_para(text)]
+    }
+    // A rule ends a paragraph and a list, and is no item of the list.
+    assert body_kinds("text\n***\n- a\n- - -\n- b")? == [
+        text_para("text"),
+        .Rule,
+        bullets([[block_at(3, text_para("a"))]]),
+        .Rule,
+        bullets([[block_at(5, text_para("b"))]]),
+    ]
+}
+
+test "nested and loose lists" {
+    let src = "1. one\n\n   more\n   - inner\n     ```\n     code\n     ```\n2. two\n\nafter"
+    let inner = bullets([[block_at(4, text_para("inner")), block_at(5, code_block("", "code"))]])
+    assert body_kinds(src)? == [
+        .List {
+            start: .Some(1)
+            items: [
+                [block_at(1, text_para("one")), block_at(3, text_para("more")), block_at(4, inner)],
+                [block_at(8, text_para("two"))],
+            ]
+            ticked: []
+        },
+        text_para("after"),
+    ]
+}
+
+test "code blocks keep their text" {
+    assert body_kinds("````rust\n```\n  # not a heading\n%literal\n````\n---")? == [
+        code_block("rust", "```\n  # not a heading\n%literal"),
+        .Rule,
+    ]
+}
+
+test "a code block shows a section marker" {
+    assert body_kinds("```\n\\%PMD:end\n```")? == [code_block("", "%PMD:end")]
+    assert body_kinds("```\n\\\\%PMD:end\n```")? == [code_block("", r"\%PMD:end")]
+    // Only at the start of a line, and only before a marker.
+    assert body_kinds("```\n \\%PMD:end\n\\%PM\n\\x\n```")? == [code_block("", " \\%PMD:end\n\\%PM\n\\x")]
+    // In a list item too, where the line could stand as it is.
+    assert body_kinds("- ```\n  \\%PMD:body\n  %PMD:end\n  ```")? == [
+        bullets([[block_at(1, code_block("", "%PMD:body\n%PMD:end"))]]),
+    ]
+}
+
+test "a blank code line in a list item keeps its spaces" {
+    assert body_kinds("- ```\n  a\n     \n  b\n  ```")? == [bullets([[block_at(1, code_block("", "a\n   \nb"))]])]
+    assert body_kinds("1. ```\n   a\n    \n\n \n   b\n   ```")? == [
+        .List { start: .Some(1), items: [[block_at(1, code_block("", "a\n \n\n\nb"))]], ticked: [] },
+    ]
+    // Between blocks the spaces say nothing.
+    assert body_kinds("- a\n    \n  b")? == body_kinds("- a\n\n  b")?
+}
+
+/// A paragraph of these lines.
+priv fn lines_para(lines: [str]) -> BlockKind {
+    let content: Vec<Inline> = []
+    for line in lines {
+        if !content.is_empty() { content.push(.SoftBreak) }
+        content.push(.Text(line.clone()))
+    }
+    .Paragraph(content)
+}
+
+test "a paragraph goes on without the marks of what holds it" {
+    assert body_kinds("> a\nb")? == [.Quote([block_at(1, lines_para(["a", "b"]))])]
+    assert body_kinds("- a\nb")? == [bullets([[block_at(1, lines_para(["a", "b"]))]])]
+    // Through more than one of them.
+    for body in ["> 1. > a\nb", "> 1. > a\n> b"] {
+        let quote: BlockKind = .Quote([block_at(1, lines_para(["a", "b"]))])
+        let list: BlockKind = .List { start: .Some(1), items: [[block_at(1, quote)]], ticked: [] }
+        assert body_kinds(body)? == [.Quote([block_at(1, list)])]
+    }
+    // Not after a blank line, and not into anything but a paragraph.
+    assert body_kinds("> a\n\nb")? == [.Quote([block_at(1, text_para("a"))]), text_para("b")]
+    assert body_kinds("> # a\nb")?.len() == 2
+    assert body_kinds("> ```\nb")? == [.Quote([block_at(1, unclosed_code(""))]), text_para("b")]
+    // A line that starts a block starts it, whatever could not interrupt the
+    // paragraph where it is: a list that starts at 2, an item with nothing in
+    // it.
+    assert body_kinds("> a\n---")?.len() == 2
+    assert body_kinds("> a\n# b")?.len() == 2
+    assert body_kinds("> a\n2. b")?.len() == 2
+    assert body_kinds("> a\n-")?.len() == 2
+    assert body_kinds("- a\n- b\nc\n- d")? == body_kinds("- a\n- b\n  c\n- d")?
+    // Under such a line, a line of `=` makes no heading: it is text.
+    assert body_kinds("> a\nb\n===")? == [.Quote([block_at(1, lines_para(["a", "b", "==="]))])]
+}
+
+test "up to three spaces before a block say nothing" {
+    assert body_kinds("   # a")? == body_kinds("# a")?
+    assert body_kinds(" ---")? == [.Rule]
+    assert body_kinds("  a\n b")? == body_kinds("a\nb")?
+    assert body_kinds("a\n   ===")? == body_kinds("a\n===")?
+    assert body_kinds("  > a\n   > b\n > # c")? == body_kinds("> a\n> b\n> # c")?
+    assert body_kinds(">  a\n>   - b")? == body_kinds("> a\n> - b")?
+    assert body_kinds("  | a |\n |---|\n   | 1 |")? == body_kinds("| a |\n|---|\n| 1 |")?
+    assert body_kinds("  ::: note\n a\n   :::\n :: page-break")? == body_kinds("::: note\na\n:::\n:: page-break")?
+}
+
+test "a line of a paragraph is indented by any number of spaces" {
+    // Four spaces or more start no block, so the paragraph goes on.
+    assert body_kinds("a\n        b\n    # c")? == [lines_para(["a", "b", "# c"])]
+    assert body_kinds("a\n    ---\n    - b")? == [lines_para(["a", "---", "- b"])]
+    assert body_kinds("> a\n      b")? == body_kinds("> a\n> b")?
+    assert body_kinds("- a\n       b")? == body_kinds("- a\n  b")?
+    // With fewer the line starts what it would start with none.
+    assert body_kinds("a\n   # b")? == body_kinds("a\n# b")?
+}
+
+test "the spaces before a code block are not of its text" {
+    assert body_kinds("  ```\n  a\n b\n    c\n   ```")? == [code_block("", "a\nb\n  c")]
+    assert body_kinds("```\n  a\n ```")? == [code_block("", "  a")]
+    // Four spaces before the backticks, and the line is text of the block.
+    assert body_kinds("```\na\n    ```\n```")? == [code_block("", "a\n    ```")]
+}
+
+test "the content of an item is as far in as its marker and as wide" {
+    // Items of one list need not start in one column.
+    assert body_kinds(" - a\n  - b\n- c")? == body_kinds("- a\n- b\n- c")?
+    // What is further in than the content is in the item.
+    assert body_kinds("- a\n    - b")? == body_kinds("- a\n  - b")?
+    assert body_kinds("- a\n\n   b")? == body_kinds("- a\n\n  b")?
+    assert body_kinds("  1. a\n\n     b")? == body_kinds("1. a\n\n   b")?
+    // What is less far in is not.
+    let two = [bullets([[block_at(1, text_para("a"))]]), text_para("b")]
+    assert body_kinds("- a\n\n b")? == two
+    assert body_kinds("  - a\n\n   b")? == two
+}
+
+test "the content of an item starts where its text does" {
+    // Up to four spaces after the marker, and the content is that far in.
+    assert body_kinds("-   a\n\n    b")? == [bullets([[block_at(1, text_para("a")), block_at(3, text_para("b"))]])]
+    assert body_kinds("-   a\n\n   b")? == [bullets([[block_at(1, text_para("a"))]]), text_para("b")]
+    assert body_kinds("-    a\n\n      b")? == [bullets([[block_at(1, text_para("a")), block_at(3, text_para("b"))]])]
+    assert body_kinds(" 1.  a\n\n     b")? == body_kinds("1. a\n\n   b")?
+    // With nothing after the marker, it starts one space after it.
+    assert body_kinds("-\n  a\n\n  b")? == [bullets([[block_at(2, text_para("a")), block_at(4, text_para("b"))]])]
+    assert body_kinds("-   \n  a")? == [bullets([[block_at(2, text_para("a"))]])]
+}
+
+test "a blank line ends an item that holds nothing" {
+    assert body_kinds("-\n\n  a")? == [bullets([[]]), text_para("a")]
+    assert body_kinds("-\n   \n  a")? == [bullets([[]]), text_para("a")]
+    // The next item is of the same list.
+    assert body_kinds("-\n\n- a")? == [bullets([[], [block_at(3, text_para("a"))]])]
+    // A marker with spaces after it and no text is as one with nothing, and
+    // it does not interrupt a paragraph.
+    assert body_kinds("a\n*   ")? == [lines_para(["a", "*"])]
+}
+
+/// A bulleted list of one item, with the box that it has.
+priv fn boxed_item(ticked: Option<bool>, move blocks: Vec<Block>) -> BlockKind {
+    .List { start: .None, items: [blocks], ticked: if ticked.is_some() { [ticked] } else { [] } }
+}
+
+/// The blocks of an item that is a paragraph of `a` on this line.
+priv fn item_of_a(line: u64) -> Vec<Block> { [block_at(line, text_para("a"))] }
+
+test "a list item starts with a box" {
+    // A box, and one that is ticked, with either letter.
+    assert body_kinds("- [ ] a")? == [boxed_item(.Some(false), item_of_a(1))]
+    assert body_kinds("- [x] a")? == [boxed_item(.Some(true), item_of_a(1))]
+    assert body_kinds("* [X] a")? == [boxed_item(.Some(true), item_of_a(1))]
+    // In a numbered item, and in an item of a quote or of another item.
+    assert body_kinds("7. [ ] a\n8. [x] a")? == [
+        .List { start: .Some(7), items: [item_of_a(1), item_of_a(2)], ticked: [.Some(false), .Some(true)] },
+    ]
+    assert body_kinds("> - [x] a")? == [.Quote([block_at(1, boxed_item(.Some(true), item_of_a(1)))])]
+    assert body_kinds("- - [ ] a")? == [bullets([[block_at(1, boxed_item(.Some(false), item_of_a(1)))]])]
+    // A list has an entry for each item from its first box on, and none if no
+    // item has a box.
+    assert body_kinds("- a\n- [ ] a\n- a")? == [
+        .List {
+            start: .None
+            items: [item_of_a(1), item_of_a(2), item_of_a(3)]
+            ticked: [.None, .Some(false), .None]
+        },
+    ]
+    assert body_kinds("- a\n- a")? == [bullets([item_of_a(1), item_of_a(2)])]
+    // A tab between the brackets is the space, and a tab may follow the box.
+    // Up to four spaces before the box say nothing.
+    assert body_kinds("- [\t] a")? == [boxed_item(.Some(false), item_of_a(1))]
+    assert body_kinds("- [x]\ta")? == [boxed_item(.Some(true), item_of_a(1))]
+    assert body_kinds("-    [ ]   a")? == [boxed_item(.Some(false), item_of_a(1))]
+    // No box: nothing after the brackets but text, other brackets, a
+    // backslash, a box that is not first on the line of the marker.
+    for text in ["[ ]a", "[  ] a", "[] a", "[-] a", "[y] a"] {
+        assert body_kinds("- $text")? == [bullets([[block_at(1, text_para(text))]])]
+    }
+    assert body_kinds(r"- \[ ] a")? == [bullets([[block_at(1, text_para("[ ] a"))]])]
+    assert body_kinds("-\n  [ ] a")? == [bullets([[block_at(2, text_para("[ ] a"))]])]
+    assert body_kinds("- a\n  [ ] a")? == [bullets([[block_at(1, lines_para(["a", "[ ] a"]))]])]
+    assert body_kinds("[ ] a")? == [text_para("[ ] a")]
+    assert body_kinds("-     [ ] a")? == [bullets([[block_at(1, code_block("", "[ ] a"))]])]
+    // What follows a box on its line is text, whatever it starts with, and a
+    // second box is text.
+    for text in ["# a", "- a", "> a", "1. a", "    a", "[ ] a", "---", "[k]: x:y"] {
+        assert body_kinds("- [ ] $text")? == [boxed_item(.Some(false), [block_at(1, text_para(text.trim_start()))])]
+    }
+    // The text goes on as that of any paragraph, and a line under it makes a
+    // heading of it.
+    let content: Vec<Inline> = [.Text("a"), .HardBreak, .Text("b"), .SoftBreak, .Text("c")]
+    assert body_kinds("- [ ] a  \n  b\nc")? == [boxed_item(.Some(false), [block_at(1, .Paragraph(content))])]
+    assert body_kinds("- [x] a\n  ---")? == [boxed_item(.Some(true), [block_at(1, text_heading(2, "a"))])]
+    // A box with nothing after it on its line: the item has the box, and the
+    // next line starts a block, as it does after a blank line.
+    assert body_kinds("- [ ]")? == [boxed_item(.Some(false), [])]
+    assert body_kinds("- [x]  ")? == [boxed_item(.Some(true), [])]
+    assert body_kinds("- [ ]\n  a")? == [boxed_item(.Some(false), item_of_a(2))]
+    assert body_kinds("- [ ]\n\n  a")? == [boxed_item(.Some(false), item_of_a(3))]
+    assert body_kinds("- [ ]\n  ---")? == [boxed_item(.Some(false), [block_at(2, .Rule)])]
+    assert body_kinds("- [ ]\n  ===")? == [boxed_item(.Some(false), [block_at(2, text_para("==="))])]
+    assert body_kinds("- [ ]\n      a")? == [boxed_item(.Some(false), [block_at(2, code_block("", "a"))])]
+    assert body_kinds("- [ ]\na")? == [boxed_item(.Some(false), []), text_para("a")]
+    assert body_kinds("- [x]\n  - a")? == [boxed_item(.Some(true), [block_at(2, bullets([item_of_a(2)]))])]
+    assert body_kinds("- [ ]\n- [x]")? == [
+        .List { start: .None, items: [[], []], ticked: [.Some(false), .Some(true)] },
+    ]
+}
+
+test "a box comes before a link and a definition" {
+    // The brackets are the box, though they name a definition, and with a
+    // target after them they are a link.
+    let body = parse_body("- [x] a\n\n[x]: x:y", 1)?
+    assert body.blocks == [block_at(1, boxed_item(.Some(true), item_of_a(1)))]
+    assert body.definitions.len() == 1
+    for source in ["- [x](x:y) a", "- [x][x] a\n\n[x]: x:y"] {
+        assert body_kinds(source)? == [
+            bullets([[block_at(1, .Paragraph([link_to("x:y", [.Text("x")]), .Text(" a")]))]]),
+        ]
+    }
+    // After a box a paragraph starts with no definition, and a table starts
+    // as it does on any line of text.
+    let body = parse_body("- [ ] [k]: x:y", 1)?
+    assert body.definitions.is_empty()
+    assert body.blocks == [block_at(1, boxed_item(.Some(false), [block_at(1, text_para("[k]: x:y"))]))]
+    let table = body_kinds("- [ ] | a |\n  |---|")?
+    assert table[0] is .List { items, ticked, .. } && ticked == [.Some(false)] && items[0][0].kind is .Table { .. }
+}
+
+test "a line is trimmed of spaces and tabs and of nothing else" {
+    // A no-break space is text, as any character but a space and a tab.
+    assert body_kinds("\u{a0}")? == [text_para("\u{a0}")]
+    assert body_kinds("a\u{a0} \t")? == [text_para("a\u{a0}")]
+    assert body_kinds("- \u{a0}")? == body_kinds("- &nbsp;")?
+    assert body_kinds("# a\u{a0}")? == [text_heading(1, "a\u{a0}")]
+    assert body_kinds("a\u{a0}\n===")? == [text_heading(1, "a\u{a0}")]
+    assert body_kinds("# a\u{a0} {#b}")? == [
+        .Heading { level: 1, attrs: Attrs { id: .Some("b") }, content: [.Text("a\u{a0}")] },
+    ]
+    // In a cell too.
+    let table = body_kinds("| \u{a0}a\u{a0} |\n|---|")?
+    assert table[0] is .Table { head, .. } && head[0].cells[0].content == [.Text("\u{a0}a\u{a0}")]
+    // It is of the info string of a code block, and after the backticks that
+    // would close the block it makes the line a line of code.
+    assert body_kinds("``` \u{a0}a \n```")? == [code_block("\u{a0}a", "")]
+    assert body_kinds("```\na\n```\u{a0}\n``` \t")? == [code_block("", "a\n```\u{a0}")]
+}
+
+test "lines indented by four columns are a code block" {
+    // Its lines are without four columns of what indents them.
+    assert body_kinds("    a  \n      b\n    c")? == [code_block("", "a  \n  b\nc")]
+    // Nothing in it is read, and it ends at a line indented by less.
+    assert body_kinds("    # a *b*\n    - c\n    \\%PMD:d\n   e")? == [
+        code_block("", "# a *b*\n- c\n\\%PMD:d"),
+        text_para("e"),
+    ]
+    // The blank lines between its lines are of it, with what they have beyond
+    // four columns. Those before it and after it are not.
+    assert body_kinds("\n    a\n\n      \n  \n    b\n\n      \nc")? == [
+        code_block("", "a\n\n  \n\nb"),
+        text_para("c"),
+    ]
+    // After a paragraph such a line goes on with the paragraph, and after any
+    // other block it is code.
+    assert body_kinds("a\n    b\n\n    c\n---\n    d\n# e\n    f")? == [
+        lines_para(["a", "b"]),
+        code_block("", "c"),
+        .Rule,
+        code_block("", "d"),
+        text_heading(1, "e"),
+        code_block("", "f"),
+    ]
+    // In a list item it is indented by four more than the item, and five
+    // columns after a marker are one and four of code.
+    assert body_kinds("- a\n\n      b\n\n       c\n\n  d")? == [
+        bullets([[
+            block_at(1, text_para("a")),
+            block_at(3, code_block("", "b\n\n c")),
+            block_at(7, text_para("d")),
+        ]]),
+    ]
+    assert body_kinds("-     a\n\n  b")? == [
+        bullets([[block_at(1, code_block("", "a")), block_at(3, text_para("b"))]]),
+    ]
+    assert body_kinds("-      a\n-")? == [bullets([[block_at(1, code_block("", " a"))], []])]
+    // In a quote, and after a quote that ends.
+    assert body_kinds(">     a\n>\n>     b\n\n    c")? == [
+        .Quote([block_at(1, code_block("", "a\n\nb"))]),
+        code_block("", "c"),
+    ]
+    // A tab indents by four columns. One of which a list item or a quote
+    // takes a part leaves spaces.
+    assert body_kinds("\ta\tb\n  \tc")? == [code_block("", "a\tb\nc")]
+    assert body_kinds("-\t\ta")? == [bullets([[block_at(1, code_block("", "  a"))]])]
+    assert body_kinds(">\t\ta")? == [.Quote([block_at(1, code_block("", "  a"))])]
+    assert body_kinds("- a\n\n\t\tb")? == [
+        bullets([[block_at(1, text_para("a")), block_at(3, code_block("", "  b"))]]),
+    ]
+}
+
+test "a tab reaches the next column that is a multiple of four" {
+    // A tab at the start of a line is four columns of indentation.
+    assert body_kinds("  - a\n\n\tb")? == body_kinds("  - a\n\n    b")?
+    assert body_kinds("a\n\t# b")? == body_kinds("a\n    # b")?
+    // Each block takes of a tab the columns that are its own.
+    assert body_kinds(" - a\n   - b\n\t - c")? == body_kinds(" - a\n   - b\n     - c")?
+    // After a marker and after `>`, a tab is the spaces to its column.
+    assert body_kinds("-\ta\n\n\tb")? == body_kinds("-   a\n\n    b")?
+    assert body_kinds("1.\ta\n\n\tb")? == body_kinds("1.  a\n\n    b")?
+    assert body_kinds(">\ta\n>\t# b")? == body_kinds("> a\n> # b")?
+    assert body_kinds(">\t- a\n>\t  b")? == body_kinds("> - a\n>   b")?
+    // In a code block, what is left of a tab is spaces of the text, and a tab
+    // that is whole stays a tab.
+    assert body_kinds("- ```\n\ta\n  \tb\n  c\td\n  ```")? == [
+        bullets([[block_at(1, code_block("", "  a\n\tb\nc\td"))]]),
+    ]
+    assert body_kinds("  ```\n\ta\n \tb\n\t```\n```")? == [code_block("", "  a\n  b\n  ```")]
+}
+
+test "quotes" {
+    assert body_kinds("> # Q\n>\n> text\n\nafter")? == [
+        .Quote([block_at(1, text_heading(1, "Q")), block_at(3, text_para("text"))]),
+        text_para("after"),
+    ]
+}
+
+/// The parts of a table of the body, and what the body has beside it.
+priv struct TableRead {
+    align: Vec<Align>
+    head: Vec<TableRow>
+    rows: Vec<TableRow>
+    bare: bool
+    /// The blocks before the table, and how many come after it.
+    before: Vec<BlockKind>
+    after: u64
+}
+
+/// Reads a body, and gives the first table that is a block of it.
+priv fn table_in(src: str) -> TableRead fails { Error, std.NotFound } {
+    let kinds = body_kinds(src)?
+    let before: Vec<BlockKind> = []
+    for at in 0..kinds.len() {
+        if kinds[at] is .Table { align, head, rows, bare } {
+            let after = kinds.len() - at - 1
+            return TableRead { align: align.clone(), head: head.clone(), rows: rows.clone(), bare, before, after }
+        }
+        before.push(kinds[at].clone())
+    }
+    fail std.NotFound {}
+}
+
+/// What each cell of a row is written as, or a question mark for a cell that
+/// holds more than its text.
+priv fn cell_texts(row: TableRow) -> Vec<str> { [(cell.text() ?? "?").to_owned() for cell in row.cells] }
+
+test "tables" {
+    let src = "| a | b | c | d |\n|---|:--|--:|:-:|\n| 1 | x \\| y | `z` |  |\n\ntext"
+    let table = table_in(src)?
+    assert table.align == [.None, .Left, .Right, .Center]
+    assert table.head.len() == 1
+    assert table.head[0].line == 1
+    assert table.head[0].cells.len() == 4
+    assert table.rows.len() == 1
+    assert table.rows[0].line == 3
+    let cells = [cell.content.clone() for cell in table.rows[0].cells]
+    assert cells == [[.Text("1")], [.Text("x | y")], [.Code("z")], []]
+    // Only the first and the last are written as the text they hold.
+    assert cell_texts(table.rows[0]) == ["1", "?", "?", ""]
+    assert body_kinds(src)?[1] == text_para("text")
+    assert body_kinds("| just text")? == [text_para("| just text")]
+}
+
+test "a cell of a table directive can join another" {
+    let table = table_in("| < | ^ |\n|---|---|")?
+    // In a table with no directive around it, the two marks are text.
+    assert table.head[0].cells == [
+        Cell { content: [.Text("<")], plain: true, join: .None },
+        Cell { content: [.Text("^")], plain: true, join: .None },
+    ]
+    let blocks = body_kinds("::: table\n| a | < |\n| ^ | \\< |\n|---|---|\n:::")?
+    let .Directive { children, .. } = blocks[0] else { fail std.NotFound {} }
+    let .Table { head, .. } = children[0].kind else { fail std.NotFound {} }
+    assert head[0].cells[1] == Cell { content: [], plain: true, join: .Some(.Before) }
+    assert head[1].cells == [
+        Cell { content: [], plain: true, join: .Some(.Above) },
+        Cell { content: [.Text("<")], plain: false, join: .None },
+    ]
+}
+
+test "a code span in a cell holds a pipe" {
+    let row = table_in("| a | b |\n|--|--|\n| `x \\| y` | *`\\|\\|`* \\| |")?.rows[0].clone()
+    assert row.cells.len() == 2
+    assert row.cells[0].content == [.Code("x | y")]
+    assert row.cells[1].content == [.Emph([.Code("||")]), .Text(" |")]
+    // One backslash goes with each pipe, and the others stay.
+    let row = table_in("| a |\n|--|\n| `\\\\\\|` `\\n` |")?.rows[0].clone()
+    assert row.cells.len() == 1
+    assert row.cells[0].content == [.Code(r"\\|"), .Text(" "), .Code(r"\n")]
+    // Outside a table a backslash in a code span is part of the code.
+    assert body_kinds(r"`a\|b`")? == [.Paragraph([.Code(r"a\|b")])]
+}
+
+test "a table row may end with an attribute block" {
+    let table = table_in("| a | b | {.head}\n|---|---|\n| 1 | {x} |\n| 2 | 3 | {#sum .total note=\"a | b\"}\n")?
+    assert table.head[0].attrs.classes == ["head"]
+    // A block that is not the last thing on the line is a cell's text.
+    assert table.rows[0].attrs == Attrs {}
+    assert table.rows[0].cells[1].content == [.Text("{x}")]
+    assert table.rows[1].attrs == Attrs {
+        id: .Some("sum")
+        classes: ["total"]
+        pairs: [Pair { key: "note", value: "a | b" }]
+    }
+    assert table.rows[1].cells.len() == 2
+
+    // The delimiter row has none, and a block needs a pipe before it.
+    assert body_kinds("| a |\n|---| {.x}\n")?[0] is .Paragraph(_)
+    // One that something follows, or that does not end, is a cell.
+    for case in [("| 1 | {.x} y", "{.x} y"), ("| 1 | {.x", "{.x")] {
+        let table = table_in("| a | b |\n|---|---|\n${case.0}")?
+        assert table.rows[0].attrs == Attrs {}
+        assert table.rows[0].cells[1].content == [.Text(case.1.clone())]
+        assert table.rows[0].bare
+    }
+}
+
+test "the rows above the delimiter row are header rows" {
+    let table = table_in("text\n| a | b |\n| c | d |\n|---|---|\n| 1 | 2 |\n|---|---|\n")?
+    assert table.before == [text_para("text")]
+    assert table.head.len() == 2
+    assert table.head[1].cells[1].content == [.Text("d")]
+    // Only the first delimiter row is one. A later one is a row of dashes.
+    assert table.rows.len() == 2
+    assert table.rows[1].cells[0].content == [.Text("---")]
+
+    // A first row may look like a delimiter row, and is a header row.
+    let table = table_in("|---|\n|---|\n")?
+    assert table.before.is_empty()
+    assert table.head.len() == 1
+    assert table.rows.is_empty()
+
+    // A line with no pipe at its end is a header row straight above the
+    // delimiter row, and a line of text above a header row.
+    let table = table_in("| a |\n| c\n|---|\n")?
+    assert table.before.is_empty()
+    assert [row.bare for row in table.head] == [false, true]
+    let table = table_in("| a\n| c |\n|---|\n")?
+    assert table.before == [text_para("| a")]
+    assert table.head.len() == 1
+    // Without a delimiter row, lines of pipes are text.
+    assert body_kinds("| a |\n| b |\n")?[0] is .Paragraph(_)
+}
+
+test "the header rows have as many cells as the delimiter row" {
+    // With no such row above it, a delimiter row is a line of text.
+    assert body_kinds("| a | b |\n|---|\n| 1 |")? == [lines_para(["| a | b |", "|---|", "| 1 |"])]
+    let blocks = body_kinds("| a | b |\n| c |\n|---|---|\n| 1 | 2 |")?
+    assert blocks.len() == 1
+    assert !(blocks[0] is .Table { .. })
+    // The rows straight above it that have its cells are the header rows, and
+    // what is above them is a paragraph.
+    let table = table_in("| a | b |\n| c |\n| d |\n|---|\n| 1 |")?
+    assert table.before == [text_para("| a | b |")]
+    assert [table.align.len(), table.head.len(), table.rows.len(), table.after] == [1, 2, 1, 0]
+    // A later delimiter row can have them where an earlier one had not.
+    let table = table_in("| a | b |\n|---|\n|---|\n| 1 |")?
+    assert table.before.len() == 1
+    assert [table.align.len(), table.head.len(), table.rows.len(), table.after] == [1, 1, 1, 0]
+    assert table.head[0].cells[0].content == [.Text("---")]
+    assert table.head[0].written == .None
+}
+
+test "a row has a cell for each column whatever it is written with" {
+    let src = "| a | b | c |\n|---|---|---|\n| 1 | 2 |\n| 1 | 2 | 3 | [x] | 5 |\n| 1 | 2 | 3 |\n\n[x]: to:x"
+    let table = table_in(src)?
+    assert table.head[0].written == .None
+    // Empty cells where the row has none.
+    assert cell_texts(table.rows[0]) == ["1", "2", ""]
+    assert table.rows[0].written == .Some(2)
+    // Without the cells that have no column, which are not read: the
+    // definition that one of them names is not named.
+    assert cell_texts(table.rows[1]) == ["1", "2", "3"]
+    assert table.rows[1].written == .Some(5)
+    assert !parse_body(src, 1)?.definitions[0].used
+    assert table.rows[2].line == 5
+    assert table.rows[2].written == .None
+    // An attribute block is the row's, whatever its cells.
+    let table = table_in("| a | b |\n|---|---|\n| 1 | {#one}")?
+    assert table.rows[0].attrs.id == .Some("one")
+    assert table.rows[0].written == .Some(1)
+}
+
+test "a row needs no pipe at its start or at its end" {
+    // What is before the first pipe is a cell, and so is what is after the
+    // last.
+    let table = table_in("a | b\n--- | :-:\nc | d\n| e | f\ng | h |\n| i | j |")?
+    assert table.before.is_empty()
+    assert table.bare
+    assert table.head[0].bare
+    assert cell_texts(table.head[0]) == ["a", "b"]
+    assert [cell_texts(row) for row in table.rows] == [["c", "d"], ["e", "f"], ["g", "h"], ["i", "j"]]
+    assert [row.bare for row in table.rows] == [true, true, true, false]
+    // The delimiter row may be without either, and the rows have both.
+    for delimiter in ["-|-", "|-|-", "-|-|", " -|- "] {
+        let table = table_in("| a | b |\n$delimiter\n| c | d |")?
+        assert table.bare
+        assert !table.head[0].bare
+        assert !table.rows[0].bare
+    }
+    // A table has one column with one pipe.
+    let table = table_in("a|\n-|")?
+    assert table.bare
+    assert table.head[0].bare
+    assert table.head[0].cells.len() == 1
+    // An attribute block is after the last pipe, whatever the row starts
+    // with.
+    let table = table_in("| a | b |\n|---|---|\nc | d | {#k}")?
+    assert table.rows[0].attrs.id == .Some("k")
+    assert cell_texts(table.rows[0]) == ["c", "d"]
+    assert table.rows[0].bare
+
+    // The header row and the delimiter row have a pipe.
+    assert body_kinds("a\n|-|")?[0] is .Paragraph(_)
+    assert body_kinds("a | b\n---")?[0] is .Heading { level: 2, .. }
+    // A line that starts a list is no delimiter row.
+    assert body_kinds("a | b\n- | -")?[1] is .List { .. }
+    // What is above the header row is a paragraph.
+    assert table_in("text\na | b\n-|-")?.before == [text_para("text")]
+}
+
+test "a table goes on to a blank line or to another block" {
+    // A line with no pipe is a row of one cell.
+    let table = table_in("| a | b |\n|---|---|\nbar\n===\n   [x]: /u\n|\n\ntext")?
+    assert table.before.is_empty()
+    assert table.after == 1
+    assert [cell_texts(row)[0].clone() for row in table.rows] == ["bar", "===", "[x]: /u", ""]
+    assert table.rows.all { row => row.bare }
+    assert [row.written for row in table.rows] == [.Some(1), .Some(1), .Some(1), .Some(0)]
+    // What starts a block ends the table, and so does a line that is indented
+    // as code is.
+    for line in ["# h", "> q", "- x", "2. x", "***", "```", ":: page-break", "    code"] {
+        let table = table_in("| a |\n|---|\n| 1 |\n$line")?
+        assert table.after == 1
+        assert table.rows.len() == 1
+    }
+    // In a directive, the line that closes it does.
+    let blocks = body_kinds("::: table\n| a |\n|---|\n| 1 |\n:::")?
+    assert blocks[0] is .Directive { children, .. } && children.len() == 1
+    // A line that has not the marks of what holds the table is not of it.
+    assert body_kinds("> | a |\n> |---|\nlazy")?[1] == text_para("lazy")
+}
+
+test "many lines of pipes with no delimiter row are read once" {
+    let n: u64 = 50_000
+    assert blocks_in_line(n, { n => "| a |\n".repeat(n) })? == 1
+    // Nor does a delimiter row look far for its header rows: it stops at the
+    // first row that has not its number of cells.
+    assert blocks_in_line(n, { n => "| a | b |\n|---|\n".repeat(n / 2) })? == 1
+    assert blocks_in_line(n, { n => "${"| a |\n".repeat(n)}|---|---|\n" })? == 1
+    // The same without the pipes at the ends, and with rows of a table.
+    assert blocks_in_line(n, { n => "a | b\n-|\n".repeat(n / 2) })? == 1
+    assert blocks_in_line(n, { n => "${"a\n".repeat(n)}-|-\n" })? == 1
+    assert blocks_in_line(n, { n => "a | b\n-|-\n${"c | d | e\nf\n".repeat(n / 2)}" })? == 1
+}
+
+test "many lines of HTML are read once" {
+    let n: u64 = 25_000
+    for line in ["<div>\n", "<!--\n", "<![CDATA[\n", "<pre>\n\n", "> <?\n", "a\n<a>\n", "<a b='\n", "</a\n", "- <div>\n"] {
+        let part = line.clone()
+        assert blocks_in_line(n, { n => part.repeat(n) })? == 1
+    }
+    assert blocks_in_line(n, { n => "<div>\n\n".repeat(n) })? == n
+    assert blocks_in_line(n, { n => "<a>\n\n".repeat(n) })? == n
+    for piece in ["a ", "a=", "a='", "<a ", "<!", "</"] {
+        let part = piece.clone()
+        assert blocks_in_line(3 * n, { n => "<${part.repeat(n)}" })? == 1
+    }
+}
+
+test "many lines deep in or far in are read once" {
+    assert blocks_in_line(5_000, { n => "${"   > ".repeat(30)}a\n".repeat(n) })? == 1
+    assert blocks_in_line(25_000, { n => "${"> ".repeat(30)}a\n${"        b\n".repeat(n)}" })? == 1
+    let steps = ""
+    for depth in 0..30 { steps.push("${"  ".repeat(depth)}- a\n") }
+    assert blocks_in_line(1_250, { n => steps.repeat(n) })? == 1
+    assert blocks_in_line(1_000_000, { n => "a\n${" ".repeat(n)}b" })? == 1
+    assert blocks_in_line(25_000, { n => "${"    a\n".repeat(n)}${"  \n".repeat(n)}b" })? == 2
+}
+
+test "many attribute blocks that fail do not slow a row down" {
+    for piece in ["| {a=\"", "| {.a ", "| {a=\"x\" ", "| {"] {
+        let part = piece.clone()
+        assert blocks_in_line(5_000, { n => "| a |\n|---|\n${part.repeat(n)}\n" })? == 1
+    }
+}
+
+test "directives nest and skip code" {
+    let src = "::: note {.warn}\n::: figure\ntext\n:::\n```\n:::\n```\n:::\n:: page-break {after=2}\n::not a directive"
+    let figure: BlockKind = .Directive { name: "figure", attrs: Attrs {}, children: [block_at(3, text_para("text"))] }
+    assert body_kinds(src)? == [
+        .Directive {
+            name: "note"
+            attrs: Attrs { classes: ["warn"] }
+            children: [block_at(2, figure), block_at(5, code_block("", ":::"))]
+        },
+        .Directive {
+            name: "page-break"
+            attrs: Attrs { pairs: [Pair { key: "after", value: "2" }] }
+            children: []
+        },
+        text_para("::not a directive"),
+    ]
+}
+
+/// The code of the error that a body gives, and its line.
+@derive(Eq, Show)
+priv struct BodyFailure { code: str, line: u64 }
+
+priv fn body_failure(src: str) -> Option<BodyFailure> {
+    let error = (try parse_body(src, 1)).err()?
+    .Some(BodyFailure { code: error.code.clone(), line: error.line })
+}
+
+test "errors carry code and line" {
+    assert body_failure("text\n\n::: note\ntext") == .Some(BodyFailure { code: "unclosed-directive", line: 3 })
+    assert body_failure("text\n\n::: {\ntext") == .Some(BodyFailure { code: "bad-directive", line: 3 })
+    assert body_failure("text\n\n:::") == .Some(BodyFailure { code: "bad-directive", line: 3 })
+    assert body_failure("::: Not Valid") == .Some(BodyFailure { code: "bad-directive", line: 1 })
+    assert body_failure("> ".repeat(40)) == .Some(BodyFailure { code: "too-deep", line: 1 })
+}
+
+/// A paragraph that is the link that `[a]: to:a` makes of `[a]`.
+priv fn link_a_para() -> BlockKind { .Paragraph([link_to("to:a", [.Text("a")])]) }
+
+test "a definition leaves no block and is named from anywhere" {
+    // Before the link, after it, and in a block that holds blocks.
+    assert body_kinds("[a]: to:a\n\n[a]")? == [link_a_para()]
+    assert body_kinds("[a]\n\n[a]: to:a")? == [link_a_para()]
+    assert body_kinds("[a]\n\n> [a]: to:a")? == [link_a_para(), .Quote([])]
+    assert body_kinds("[a]\n\n- > [a]: to:a")?.len() == 2
+    assert body_kinds("::: note\n[a]: to:a\n:::\n[a]")?[1] == link_a_para()
+    // Of two with one name, the first.
+    assert body_kinds("[a]\n\n[a]: to:a\n[A]: to:b")? == [link_a_para()]
+    // In a heading and in a cell.
+    assert body_kinds("# [a]\n\n[a]: to:a")? == [
+        .Heading { level: 1, attrs: Attrs {}, content: [link_to("to:a", [.Text("a")])] },
+    ]
+    let table = table_in("| x |\n|---|\n| [a] |\n\n[a]: to:a")?
+    assert table.rows[0].cells[0].content == [link_to("to:a", [.Text("a")])]
+    // The text after the definitions is the paragraph, on its own line.
+    assert parse_body("[a]: to:a\n[b]:\n  to:b\n  text [b]\n\nmore", 5)?.blocks == [
+        block_at(8, .Paragraph([.Text("text "), link_to("to:b", [.Text("b")])])),
+        block_at(10, text_para("more")),
+    ]
+    // A definition does not end a paragraph.
+    assert body_kinds("text\n[a]: to:a")? == [lines_para(["text", "[a]: to:a"])]
+    // With no definition, the brackets are text.
+    assert body_kinds("[a][b] [a][] [a]")? == [text_para("[a][b] [a][] [a]")]
+}
+
+test "definitions alone are no paragraph" {
+    // A line under them makes no heading of them: it is what it is alone.
+    assert body_kinds("[a]: to:a\n===\n[a]")? == [
+        .Paragraph([.Text("==="), .SoftBreak, link_to("to:a", [.Text("a")])]),
+    ]
+    assert body_kinds("[a]: to:a\n---")? == [.Rule]
+    assert parse_body("[a]: to:a\ntext\n---", 1)?.blocks == [block_at(2, text_heading(2, "text"))]
+    // They are not of the list before them, and an item that starts with them
+    // does not start with a blank line.
+    assert body_kinds("- x\n\n[a]: to:a\n\n- y")? == [
+        bullets([[block_at(1, text_para("x"))]]),
+        bullets([[block_at(5, text_para("y"))]]),
+    ]
+    assert body_kinds("- [a]: to:a\n\n\n  text")? == [bullets([[block_at(4, text_para("text"))]])]
+}
+
+/// Definitions of `n` names, each with a link to it.
+priv fn defined_and_named(n: u64) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..n { out.push_str("[a$i]: b\n\n[a$i]\n\n") }
+    out.finish()
+}
+
+test "many definitions are read once" {
+    let n: u64 = 25_000
+    for case in [
+        ("[a]: b\n", 0u64),
+        ("[a]: b\n\n", 0),
+        ("[a]: b\n\"c\n", 1),
+        ("[a]: b \"\n", 0),
+        ("[a]: b\n'\n", 0),
+        ("[a]: b (\n", 1),
+        ("[a]:\n", 0),
+        ("[a\n", 1),
+        ("[a]: b\n\n[a]\n\n", n),
+    ] {
+        let part = case.0.clone()
+        assert blocks_in_line(n, { n => part.repeat(n) })? == case.1
+    }
+    assert blocks_in_line(n, { n => defined_and_named(n) })? == n
+    assert blocks_in_line(n, { n => "${"[a] ".repeat(n)}\n\n[a]: b" })? == 1
+    assert blocks_in_line(n, { n => "[a]: b\n\n${"[a][".repeat(n)}" })? == 1
+}

@@ -1,0 +1,1097 @@
+namespace pmd
+
+/// Quotes, list items and directives nested deeper than this are an error.
+priv const MAX_BLOCK_DEPTH: u64 = 32
+
+/// What is left of a line after the marks of the blocks that hold it.
+@derive(Copy)
+priv struct LineRest {
+    /// The spaces that stand before the text: what is left of a tab of which
+    /// a part was taken.
+    pad: u64
+    /// The column that the text starts in. A tab reaches the next column that
+    /// is a multiple of four.
+    col: u64
+    /// Where the text starts and ends in the body.
+    from: u64
+    to: u64
+}
+
+/// By how many columns the text of a line is indented, and what follows the
+/// spaces and tabs that indent it.
+@derive(Copy)
+priv struct LineIndent { columns: u64, after: LineRest }
+
+priv fn LineRest.text(rest: LineRest, src: str) -> view str from { src } { src[rest.from..rest.to] }
+
+priv fn LineRest.indent(rest: LineRest, src: str) -> LineIndent {
+    let b: [u8] = src
+    let col = rest.col
+    let at = rest.from
+    while at < rest.to && is_blank_byte(b[at]) {
+        col += blank_width(b[at], col)
+        at += 1
+    }
+    LineIndent { columns: rest.pad + col - rest.col, after: LineRest { pad: 0, col, from: at, to: rest.to } }
+}
+
+/// What is left without `columns` columns of what indents it, or without all
+/// of it if that is less.
+priv fn LineRest.skip(rest: LineRest, src: str, columns: u64) -> LineRest {
+    let b: [u8] = src
+    let left = columns.saturating_sub(rest.pad)
+    let pad = rest.pad.saturating_sub(columns)
+    let col = rest.col
+    let from = rest.from
+    while left > 0 && from < rest.to && is_blank_byte(b[from]) {
+        let width = blank_width(b[from], col)
+        from += 1
+        col += width
+        pad = width.saturating_sub(left)
+        left = left.saturating_sub(width)
+    }
+    LineRest { pad, col, from, to: rest.to }
+}
+
+/// What follows a mark of `bytes` bytes that the text starts with.
+priv fn LineRest.after(rest: LineRest, bytes: u64) -> LineRest {
+    LineRest { pad: 0, col: rest.col + bytes, from: rest.from + bytes, to: rest.to }
+}
+
+/// How many columns a space or a tab takes that starts in column `col`.
+priv fn blank_width(b: u8, col: u64) -> u64 { if b == '\t' { 4 - col % 4 } else { 1 } }
+
+/// What a line that is not blank starts.
+priv enum LineStart {
+    /// The character of a code block's fence, and how many open it. The info
+    /// string comes after them.
+    Fence { mark: u8, count: u64 }
+    /// A line of this many colons: the first or the last of a directive.
+    Container(u64)
+    Leaf(DirectiveHead)
+    /// As many hashes as this, with the text of the heading after them.
+    Heading(u8)
+    Rule
+    /// HTML, and how its block ends.
+    Html(HtmlEnds)
+    Quote
+    Item(ListMarker)
+    Paragraph
+}
+
+/// The marker of a list item: the mark of its list, its number, and how many
+/// bytes it is.
+@derive(Copy)
+priv struct ListMarker { mark: u8, number: Option<u64>, width: u64 }
+
+/// The name of a directive and its attributes.
+priv struct DirectiveHead { name: str, attrs: Attrs }
+
+/// A block that holds blocks and is still open.
+priv struct Holder {
+    kind: Holding
+    /// The line it starts on.
+    line: u64
+    /// Its blocks, but for the list that an item can still join.
+    blocks: Vec<Block>
+    list: OpenList = OpenList {}
+    /// Whether it has held a paragraph that was definitions and nothing else,
+    /// which leaves no block.
+    defined: bool = false
+    /// For a list item, whether it has a box, and whether the box is ticked.
+    ticked: Option<bool> = .None
+}
+
+priv enum Holding {
+    Body
+    Quote
+    /// A list item: the mark of its list, the number it is written with, and
+    /// by how many columns its content is indented.
+    Item { mark: u8, number: Option<u64>, width: u64 }
+    Directive(DirectiveHead)
+}
+
+/// The list that comes after the blocks of what holds it, as long as an item
+/// can still join it. With no items there is none.
+priv struct OpenList {
+    mark: u8 = 0
+    /// The line and the number of its first item.
+    line: u64 = 0
+    start: Option<u64> = .None
+    items: Vec<Vec<Block>> = []
+    ticked: Vec<Option<bool>> = []
+}
+
+/// Ends the list that an item could still join.
+priv fn Holder.end_list(mut holder: Holder) {
+    if holder.list.items.is_empty() { return }
+    let OpenList { line, start, items, ticked, .. } = std.mem.replace(mut holder.list, OpenList {})
+    holder.blocks.push(Block { line, kind: .List { start, items, ticked } })
+}
+
+/// The block that the lines go to, which holds no blocks.
+priv enum OpenLeaf {
+    None
+    Paragraph
+    /// A code block between two lines: the line it starts on, the character
+    /// of its fence and how many open it, by how many columns its first line
+    /// is indented, and its info string.
+    Code { line: u64, mark: u8, count: u64, indent: u64, info: str }
+    /// A code block of indented lines, and the line it starts on.
+    Indented(u64)
+    /// HTML: the line it starts on, and how it ends.
+    Html { line: u64, ends: HtmlEnds }
+    /// A table, whose lines are its rows, the delimiter row among them.
+    Table
+}
+
+/// A line of the block that is taking lines, as it is after the marks of what
+/// holds it: spaces, and then a part of the body.
+@derive(Copy)
+priv struct LeafLine { no: u64, pad: u64, from: u64, to: u64 }
+
+priv fn leaf_line(no: u64, rest: LineRest) -> LeafLine {
+    LeafLine { no, pad: rest.pad, from: rest.from, to: rest.to }
+}
+
+/// Reads a body one line after another.
+priv struct BodyReader {
+    /// The blocks that hold the next line, the body first and the innermost
+    /// last.
+    open: Vec<Holder>
+    /// The block of the innermost that is still taking lines, and the lines
+    /// it has.
+    leaf: OpenLeaf
+    lines: Vec<LeafLine>
+    /// The definitions that a link or an image by reference names.
+    named: Definitions
+    /// Whether text is read. If not, the body is read for its definitions
+    /// alone: the text of its paragraphs, headings and tables is not read.
+    reads_text: bool
+    /// The definitions that the paragraphs read so far start with.
+    found: Definitions
+    /// Whether the paragraph that is open starts after the box of its list
+    /// item: its text starts with no definition.
+    boxed: bool
+}
+
+/// The blocks of a body, and the definitions that it holds.
+priv struct Body {
+    blocks: Vec<Block>
+    definitions: Vec<Definition>
+}
+
+/// Reads a body whose first line is line `first_line` of the file. A link by
+/// reference can name a definition that comes after it, so the definitions
+/// are looked for first: the lines are read once for them alone, which finds
+/// the paragraphs and reads no text. A definition has a bracket and a colon
+/// after its name, and a body with none of those, as most are, is read once.
+priv fn parse_body(content: str, first_line: u64) -> Body fails { Error } {
+    let named = no_definitions()
+    if content.contains("]:") {
+        // A body that is refused is refused below, for its first error.
+        let first = (try read_body(content, first_line, no_definitions(), false)).ok()
+        if move first is .Some(read) { named = read.found }
+    }
+    let read = read_body(content, first_line, named, true)?
+    Body { blocks: read.blocks, definitions: definition_list(read.named) }
+}
+
+/// What a body was read as: its blocks, the definitions that it holds, and
+/// the definitions that its links and images could name.
+priv struct BodyRead { blocks: Vec<Block>, found: Definitions, named: Definitions }
+
+/// Reads a body in which links and images by reference name the definitions
+/// `named`. If it does not read text, the blocks are there with no text in
+/// them.
+priv fn read_body(
+    content: str,
+    first_line: u64,
+    move named: Definitions,
+    reads_text: bool,
+) -> BodyRead fails { Error } {
+    let reader = BodyReader {
+        open: []
+        leaf: .None
+        lines: []
+        named
+        reads_text
+        found: no_definitions()
+        boxed: false
+    }
+    let body = Holder { kind: .Body, line: first_line, blocks: [] }
+    reader.open.push(body)
+    let no = first_line
+    let from: u64 = 0
+    while !content.is_empty() {
+        let to = content.find_byte_in(from, content.len(), '\n')
+        reader.line(content, no, LineRest { pad: 0, col: 0, from, to })?
+        if to == content.len() { break }
+        from = to + 1
+        no += 1
+    }
+    reader.close_to(content, 1)?
+    reader.close_leaf(content)
+    reader.open[0].end_list()
+    let blocks = std.mem.replace(mut reader.open[0].blocks, [])
+    BodyRead { blocks, found: reader.found, named: reader.named }
+}
+
+/// Reads one line.
+priv fn BodyReader.line(mut reader: BodyReader, src: str, no: u64, line: LineRest) fails { Error } {
+    let rest = line
+    let held = reader.held(src, mut rest)
+    if held < reader.open.len() {
+        // A line of a paragraph need not have the marks of what holds the
+        // paragraph: if it starts no block, the paragraph goes on.
+        if reader.leaf is .Paragraph && goes_on(src, rest) {
+            reader.lines.push(leaf_line(no, rest.indent(src).after))
+            return
+        }
+        reader.close_to(src, held)?
+    }
+    if !reader.leaf_takes(src, no, rest) { reader.start(src, no, rest)? }
+}
+
+/// How many of the open blocks a line goes on, the body among them. `rest`
+/// loses their marks.
+priv fn BodyReader.held(reader: BodyReader, src: str, mut rest: LineRest) -> u64 {
+    let held: u64 = 1
+    while held < reader.open.len() {
+        match reader.open[held].kind {
+            .Quote => {
+                let .Some(after) = quoted(src, rest) else { return held }
+                rest = after
+            }
+            .Item { width, .. } => {
+                let indent = rest.indent(src)
+                let blank = indent.after.from == rest.to
+                // An item starts with one blank line at most: a blank line
+                // ends an item that holds nothing yet.
+                if blank && held + 1 == reader.open.len() && reader.holds_nothing() { return held }
+                if indent.columns >= width {
+                    rest = rest.skip(src, width)
+                } else if blank {
+                    rest = indent.after
+                } else {
+                    return held
+                }
+            }
+            .Directive(_) | .Body => {}
+        }
+        held += 1
+    }
+    held
+}
+
+/// Whether the innermost of the open blocks holds nothing yet, not even a
+/// box or a definition.
+priv fn BodyReader.holds_nothing(reader: BodyReader) -> bool {
+    let last = reader.open.len() - 1
+    reader.leaf is .None && reader.open[last].blocks.is_empty() && reader.open[last].list.items.is_empty()
+        && !reader.open[last].defined && reader.open[last].ticked.is_none()
+}
+
+/// Whether the innermost of the open blocks is a directive.
+priv fn BodyReader.in_directive(reader: BodyReader) -> bool {
+    reader.open[reader.open.len() - 1].kind is .Directive(_)
+}
+
+/// Gives a line to the block that is taking lines, and says whether it was a
+/// line of that block, or a blank line, which is one of none.
+priv fn BodyReader.leaf_takes(mut reader: BodyReader, src: str, no: u64, rest: LineRest) -> bool {
+    let t: view str = rest.text(src)
+    let blank = is_blank_line(t)
+    if reader.leaf is .Code { mark, count, indent, .. } {
+        if is_closer(src, rest, mark, count) {
+            reader.close_code(src, false)
+        } else {
+            // What indents the first line of the block is not of its text, on
+            // any of its lines. Of a tab that is wider than what a line
+            // loses, the columns left are spaces of the text.
+            let line = rest.skip(src, indent)
+            let from = if line.pad == 0 { code_line_from(src, line) } else { line.from }
+            reader.lines.push(LeafLine { no, pad: line.pad, from, to: line.to })
+        }
+        return true
+    }
+    if reader.leaf is .Indented(_) {
+        // It goes on with lines that are indented as its first, and with
+        // blank lines, which may turn out to be after it.
+        if blank || rest.indent(src).columns >= 4 {
+            reader.lines.push(leaf_line(no, rest.skip(src, 4)))
+            return true
+        }
+        reader.close_leaf(src)
+    }
+    if reader.leaf is .Html { ends, .. } {
+        // It ends with the line that holds its end, which can be many blank
+        // lines later, or before a blank line. In a directive it ends before
+        // the line that closes the directive, at the latest.
+        let indent = rest.indent(src)
+        let colons = run_len(indent.after.text(src), ':')
+        let closes = indent.columns < 4 && colons >= 3 && is_blank_line(indent.after.after(colons).text(src))
+        if !(closes && reader.in_directive()) && !(blank && ends is .Blank(_)) {
+            reader.lines.push(leaf_line(no, rest))
+            if html_block_ends(ends, t) { reader.close_leaf(src) }
+            return true
+        }
+    }
+    if blank {
+        reader.close_leaf(src)
+        return true
+    }
+    if reader.leaf is .Table {
+        // A table goes on to a blank line or to the start of another block: a
+        // line of text is a row of it, with a pipe or without.
+        let indent = rest.indent(src)
+        let row: view str = indent.after.text(src)
+        if indent.columns < 4 && (row.starts_with("|") || start_of(row, false) is .Paragraph) {
+            reader.lines.push(leaf_line(no, indent.after))
+            return true
+        }
+        reader.close_leaf(src)
+    }
+    false
+}
+
+/// Reads what a line starts. A quote and a list item start on the line what
+/// the rest of it starts.
+priv fn BodyReader.start(mut reader: BodyReader, src: str, no: u64, line: LineRest) fails { Error } {
+    let rest = line
+    // Whether the paragraph over the line was definitions and nothing else:
+    // no heading comes of it, and the line starts what it would start in a
+    // paragraph, which is text unless it is a rule.
+    let emptied = false
+    loop {
+        let in_paragraph = emptied || reader.leaf is .Paragraph
+        // Up to three spaces before a block say nothing.
+        let indent = rest.indent(src)
+        let after = indent.after
+        let t: view str = after.text(src)
+        if indent.columns >= 4 {
+            // With four, the line is text of the paragraph that is open, and
+            // with none open it starts a code block.
+            if in_paragraph {
+                reader.add_text(src, no, after)
+            } else {
+                reader.leaf = .Indented(no)
+                reader.lines.push(leaf_line(no, rest.skip(src, 4)))
+            }
+            return
+        }
+        if in_paragraph && !emptied && underline(t) is .Some(level) {
+            // A line of `=` or of `-` under the text makes it a heading.
+            if reader.close_heading(src, level) { return }
+            emptied = true
+            continue
+        }
+        match move start_of(t, in_paragraph) {
+            .Fence { mark, count } => {
+                reader.close_leaf(src)
+                let info = unescaped(trim_blanks(t[count..]))
+                reader.leaf = .Code { line: no, mark, count, indent: indent.columns, info }
+            }
+            .Container(colons) => {
+                let head_at: view str = t[colons..]
+                if is_blank_line(head_at) {
+                    reader.close_directive(src, no)?
+                } else {
+                    let .Some(head) = directive_head(head_at) else {
+                        fail Error.new(no, "bad-directive", "expected `::: name {attributes}`")
+                    }
+                    reader.close_leaf(src)
+                    reader.hold(.Directive(head), no)?
+                }
+            }
+            .Leaf(head) => {
+                reader.close_leaf(src)
+                reader.push(no, .Directive { name: head.name, attrs: head.attrs, children: [] })
+            }
+            .Heading(level) => {
+                reader.close_leaf(src)
+                reader.push_heading(no, level, trim_blanks(t[level.to_u64()..]), true)
+            }
+            .Rule => {
+                reader.close_leaf(src)
+                reader.push(no, .Rule)
+            }
+            .Html(ends) => {
+                reader.close_leaf(src)
+                reader.leaf = .Html { line: no, ends }
+                reader.lines.push(leaf_line(no, rest))
+                // Its end can be on its first line.
+                if html_block_ends(ends, t) { reader.close_leaf(src) }
+            }
+            .Quote => {
+                reader.close_leaf(src)
+                reader.hold(.Quote, no)?
+                rest = after.after(1).skip(src, 1)
+                if !is_blank_line(rest.text(src)) { continue }
+            }
+            .Item(marker) => {
+                reader.close_leaf(src)
+                rest = after.after(marker.width)
+                if reader.start_item(src, no, marker, indent.columns, mut rest)? { continue }
+            }
+            .Paragraph => reader.add_text(src, no, after)
+        }
+        return
+    }
+}
+
+/// Opens a list item whose marker is `spaces` columns in. `rest` is what
+/// follows the marker, and then the content of the item on the line. Says
+/// whether that starts a block.
+priv fn BodyReader.start_item(
+    mut reader: BodyReader,
+    src: str,
+    no: u64,
+    marker: ListMarker,
+    spaces: u64,
+    mut rest: LineRest,
+) -> bool fails { Error } {
+    // The content of the item is as far in as the text after the marker is,
+    // which starts one to four columns after it. With more, or with nothing
+    // on the line, the content starts one column after the marker.
+    let indent = rest.indent(src)
+    let more: u64 = 1
+    if indent.columns >= 1 && indent.columns <= 4 && indent.after.from < indent.after.to {
+        more = indent.columns
+        rest = indent.after
+    } else {
+        rest = rest.skip(src, 1)
+    }
+    reader.hold(.Item { mark: marker.mark, number: marker.number, width: spaces + marker.width + more }, no)?
+    let .Some(found) = task_box(rest.text(src)) else { return !is_blank_line(rest.text(src)) }
+    // The item has a box, and what follows the box on its line is text,
+    // whatever it starts with. With nothing there, the next line starts a
+    // block.
+    let last = reader.open.len() - 1
+    reader.open[last].ticked = .Some(found.ticked)
+    let text = rest.after(found.width)
+    if text.from < text.to {
+        reader.boxed = true
+        reader.add_text(src, no, text)
+    }
+    false
+}
+
+/// Adds a line of text to the paragraph that is open, or opens one. A
+/// delimiter row under a line that has as many cells as it has makes a table
+/// of them, and what the paragraph has above them stays a paragraph. With no
+/// such line above it, a delimiter row is a line of the paragraph.
+priv fn BodyReader.add_text(mut reader: BodyReader, src: str, no: u64, text: LineRest) {
+    let is_first = !(reader.leaf is .Paragraph)
+    reader.leaf = .Paragraph
+    reader.lines.push(leaf_line(no, text))
+    let line: view str = text.text(src)
+    if is_first || !may_delimit(line) { return }
+    let .Some(delimiter) = delimiter_row(line) else { return }
+    // The line straight above it is a header row if it has a pipe and the
+    // delimiter row's number of cells.
+    let columns = delimiter.align.len()
+    let first = reader.lines.len() - 2
+    let header = split_row(line_text(src, reader.lines[first]))
+    if !header.pipes || header.cells.len() != columns { return }
+    // So are the rows straight above that one that have a pipe at both ends
+    // and as many cells. Each row is looked at once: the first that is not
+    // one stops the search, and the table ends the paragraph.
+    while first > 0 {
+        let above: view str = line_text(src, reader.lines[first - 1])
+        if !above.starts_with("|") { break }
+        let row = split_row(above)
+        if row.bare || row.cells.len() != columns { break }
+        first -= 1
+    }
+    let rows = reader.lines[first..].to_vec()
+    reader.lines.truncate(first)
+    if first > 0 { reader.close_paragraph(src) }
+    reader.boxed = false
+    reader.leaf = .Table
+    reader.lines = rows
+}
+
+/// Adds a block to the innermost open block.
+priv fn BodyReader.push(mut reader: BodyReader, line: u64, move kind: BlockKind) {
+    let last = reader.open.len() - 1
+    reader.open[last].end_list()
+    reader.open[last].blocks.push(Block { line, kind })
+}
+
+/// Adds a heading, whose text can end with an attribute block. With hashes
+/// before it, it can have hashes before that block that are not of the text.
+priv fn BodyReader.push_heading(mut reader: BodyReader, line: u64, level: u8, text: str, hashes: bool) {
+    let parts = split_trailing_attrs(text)
+    let content = reader.inlines(if hashes { without_closing(parts.text) } else { parts.text })
+    reader.push(line, .Heading { level, attrs: parts.attrs, content })
+}
+
+/// The content of a paragraph or of a heading, read unless the body is read
+/// for its definitions alone.
+priv fn BodyReader.inlines(reader: BodyReader, text: str) -> Vec<Inline> {
+    if reader.reads_text { parse_inlines(text, reader.named) } else { [] }
+}
+
+/// The text of a paragraph that is left after its definitions: the line it
+/// starts on, and where it starts and ends.
+@derive(Copy)
+priv struct TextLeft { line: u64, from: u64, to: u64 }
+
+/// Takes the definitions that the lines of a paragraph start with, which
+/// leave nothing in the tree. `text` is the lines, and the first of them is
+/// line `line`. Gives the text that is left, or nothing if the lines were
+/// definitions and nothing else. After the box of a list item, the lines
+/// start with no definition.
+priv fn BodyReader.text_left(mut reader: BodyReader, line: u64, text: str) -> Option<TextLeft> {
+    let boxed = std.mem.replace(mut reader.boxed, false)
+    let start = if boxed { 0 } else { leading_definitions(mut reader.found, text, line) }
+    // The spaces that end a line stay, but for the last line: two or more of
+    // them before a line end are a hard break.
+    let from = skip_blanks(text, start)
+    if from == text.len() {
+        // No block, but what was there is not of the list before it, and an
+        // item that holds it does not start with a blank line.
+        let last = reader.open.len() - 1
+        reader.open[last].end_list()
+        reader.open[last].defined = true
+        return .None
+    }
+    let to = blanks_start(text, text.len())
+    .Some(TextLeft { line: line + std.bytes.count_byte(text[..start], '\n'), from, to })
+}
+
+/// Opens a block that holds blocks.
+priv fn BodyReader.hold(mut reader: BodyReader, move kind: Holding, line: u64) fails { Error } {
+    if reader.open.len() > MAX_BLOCK_DEPTH {
+        fail Error.new(line, "too-deep", "blocks are nested more than $MAX_BLOCK_DEPTH levels deep")
+    }
+    reader.open.push(Holder { kind, line, blocks: [] })
+}
+
+/// The lines of the block that was taking lines as one text. It leaves no
+/// lines.
+priv fn BodyReader.take_text(mut reader: BodyReader, src: str) -> str {
+    let out = std.text.Builder.new()
+    for at in 0..reader.lines.len() {
+        if at > 0 { out.push_byte('\n') }
+        let line = reader.lines[at]
+        for _ in 0..line.pad { out.push_byte(' ') }
+        out.push_str(line_text(src, line))
+    }
+    reader.lines.clear()
+    out.finish()
+}
+
+/// Ends the block that is taking lines.
+priv fn BodyReader.close_leaf(mut reader: BodyReader, src: str) {
+    if reader.leaf is .None { return }
+    if reader.leaf is .Paragraph {
+        reader.close_paragraph(src)
+    } else if reader.leaf is .Indented(line) {
+        // The blank lines after its last line are not of it.
+        reader.drop_blank_lines(src)
+        let text = reader.take_text(src)
+        reader.push(line, .Code { info: "", text, open: false })
+    } else if reader.leaf is .Html { line, .. } {
+        // With no end, it ends with what holds it, and the blank lines after
+        // its last line are not of it.
+        reader.drop_blank_lines(src)
+        let text = reader.take_text(src)
+        reader.push(line, .Html(text))
+    } else if reader.leaf is .Code { .. } {
+        // With no closing line, it ends with what holds it, and it keeps the
+        // blank lines that came.
+        reader.close_code(src, true)
+    } else {
+        reader.close_table(src)
+    }
+    reader.leaf = .None
+}
+
+/// Drops the blank lines that the block that is taking lines ends with.
+priv fn BodyReader.drop_blank_lines(mut reader: BodyReader, src: str) {
+    let end = reader.lines.len()
+    while end > 0 && is_blank_line(line_text(src, reader.lines[end - 1])) { end -= 1 }
+    reader.lines.truncate(end)
+}
+
+/// Ends the paragraph that is open.
+priv fn BodyReader.close_paragraph(mut reader: BodyReader, src: str) {
+    let first = reader.lines[0].no
+    let text = reader.take_text(src)
+    reader.leaf = .None
+    if reader.text_left(first, text) is .Some(left) {
+        let content = reader.inlines(text[left.from..left.to])
+        reader.push(left.line, .Paragraph(content))
+    }
+}
+
+/// Ends the paragraph that is open and makes a heading of it. Says whether it
+/// did: of definitions alone, none comes.
+priv fn BodyReader.close_heading(mut reader: BodyReader, src: str, level: u8) -> bool {
+    let first = reader.lines[0].no
+    let text = reader.take_text(src)
+    reader.leaf = .None
+    let .Some(left) = reader.text_left(first, text) else { return false }
+    reader.push_heading(left.line, level, text[left.from..left.to], false)
+    true
+}
+
+/// Ends the code block that is open. `open` is whether no line closes it.
+priv fn BodyReader.close_code(mut reader: BodyReader, src: str, open: bool) {
+    let text = reader.take_text(src)
+    if move std.mem.replace(mut reader.leaf, .None) is .Code { line, info, .. } {
+        reader.push(line, .Code { info, text, open })
+    }
+}
+
+/// Ends the table that is open.
+priv fn BodyReader.close_table(mut reader: BodyReader, src: str) {
+    let rows = std.mem.replace(mut reader.lines, [])
+    // Read for its definitions alone, a body has a block where each table is,
+    // and what the block is makes no difference.
+    let kind: BlockKind = .Rule
+    if reader.reads_text {
+        let joins = reader.open[reader.open.len() - 1].kind is .Directive(head) && head.name == "table"
+        kind = parse_table(src, rows, reader.named, joins)
+    }
+    reader.push(rows[0].no, kind)
+}
+
+/// Ends the directive that line `no` closes, which is the innermost of the
+/// open blocks.
+priv fn BodyReader.close_directive(mut reader: BodyReader, src: str, no: u64) fails { Error } {
+    reader.close_leaf(src)
+    if reader.in_directive() && reader.open.try_pop() is .Some(closed) {
+        closed.end_list()
+        let Holder { kind, line, blocks, .. } = move closed
+        if move kind is .Directive(head) {
+            reader.push(line, .Directive { name: head.name, attrs: head.attrs, children: blocks })
+        }
+        return
+    }
+    fail Error.new(no, "bad-directive", "this line closes a directive, but none is open")
+}
+
+/// Ends the open blocks beyond the first `held`. A directive ends only with
+/// its closing line, so ending one here is an error.
+priv fn BodyReader.close_to(mut reader: BodyReader, src: str, held: u64) fails { Error } {
+    while reader.open.len() > std.num.max(held, 1) {
+        reader.close_leaf(src)
+        let .Some(closed) = reader.open.try_pop() else { break }
+        closed.end_list()
+        let Holder { kind, line, blocks, ticked, .. } = move closed
+        match kind {
+            .Body => {}
+            .Quote => reader.push(line, .Quote(blocks))
+            .Item { mark, number, .. } => {
+                let last = reader.open.len() - 1
+                // Items are of one list as long as their marks are the same.
+                if reader.open[last].list.mark != mark { reader.open[last].end_list() }
+                add_item(mut reader.open[last].list, mark, number, line, ticked, blocks)
+            }
+            .Directive(head) => {
+                // A code block with no closing line takes the line that would
+                // close the directive, so the error names it.
+                let message = "`${head.name}` directive is never closed"
+                if open_code(blocks) is .Some(code) {
+                    message.push(", and neither is the code block of line $code in it")
+                }
+                fail Error.new(line, "unclosed-directive", message)
+            }
+        }
+    }
+}
+
+/// Adds an item to a list. If it is the first, the list starts with it.
+priv fn add_item(
+    mut list: OpenList,
+    mark: u8,
+    number: Option<u64>,
+    line: u64,
+    ticked: Option<bool>,
+    move blocks: Vec<Block>,
+) {
+    if list.items.is_empty() {
+        list.mark = mark
+        list.line = line
+        list.start = number
+    }
+    // A list has an entry for each item from its first box on.
+    if ticked.is_some() || !list.ticked.is_empty() {
+        while list.ticked.len() < list.items.len() { list.ticked.push(.None) }
+        list.ticked.push(ticked)
+    }
+    list.items.push(blocks)
+}
+
+/// The line of the code block with no closing line that `blocks` end with, in
+/// whatever the last of them holds.
+priv fn open_code(blocks: [Block]) -> Option<u64> {
+    if blocks.is_empty() { return .None }
+    let last = blocks.len() - 1
+    match blocks[last].kind {
+        .Code { open, .. } => if open { .Some(blocks[last].line) } else { .None }
+        .Quote(children) | .Directive { children, .. } => open_code(children)
+        .List { items, .. } => if items.is_empty() { .None } else { open_code(items[items.len() - 1]) }
+        _ => .None
+    }
+}
+
+/// The part of the body that a line is, without the spaces before it.
+priv fn line_text(src: str, line: LeafLine) -> view str from { src } { src[line.from..line.to] }
+
+/// What follows the `>` of a quote and the space after it, on a line that has
+/// the mark with no more than three spaces before it.
+priv fn quoted(src: str, rest: LineRest) -> Option<LineRest> {
+    let indent = rest.indent(src)
+    if indent.columns < 4 && indent.after.text(src).starts_with(">") {
+        .Some(indent.after.after(1).skip(src, 1))
+    } else {
+        .None
+    }
+}
+
+/// Whether a line that lacks the marks of an open block goes on with the
+/// paragraph in it: one that is not blank and starts no block. Indented by
+/// four columns or more, a line starts none.
+priv fn goes_on(src: str, rest: LineRest) -> bool {
+    let indent = rest.indent(src)
+    let t: view str = indent.after.text(src)
+    if t.is_empty() { return false }
+    if indent.columns >= 4 { return true }
+    // HTML that a paragraph does not end for does not end this one either.
+    match start_of(t, false) {
+        .Paragraph | .Html(.Blank(true)) => true
+        _ => false
+    }
+}
+
+/// Decides what a line starts that is not blank and has no indentation.
+/// Inside a paragraph, an ordered list interrupts only when it starts at 1,
+/// so "1986. A year" stays text, and an item with nothing after its marker
+/// does not interrupt at all.
+priv fn start_of(t: str, in_paragraph: bool) -> LineStart {
+    let b: [u8] = t
+    if html_block_start(t) is .Some(ends) && !(in_paragraph && ends is .Blank(true)) { return .Html(ends) }
+    let fence = fence_open(t)
+    if fence > 0 { return .Fence { mark: b[0], count: fence } }
+    let colons = run_len(t, ':')
+    if colons >= 3 { return .Container(colons) }
+    if colons == 2 && t.matches_at(2, " ") && directive_head(t[2..]) is .Some(head) { return .Leaf(head) }
+    if heading_level(t) is .Some(level) { return .Heading(level) }
+    if is_rule(t) { return .Rule }
+    if t.starts_with(">") { return .Quote }
+    if list_marker(t) is .Some(marker) {
+        let empty = is_blank_line(t[marker.width..])
+        let first = marker.number.is_none() || marker.number == .Some(1)
+        if !in_paragraph || (!empty && first) { return .Item(marker) }
+    }
+    .Paragraph
+}
+
+/// The level of the heading that a line under a paragraph makes of it: 1 for
+/// a line of `=` and 2 for a line of `-`, of any length.
+priv fn underline(t: str) -> Option<u8> {
+    let end = blanks_start(t, t.len())
+    if end == 0 { return .None }
+    if run_len(t, '=') == end { return .Some(1) }
+    if run_len(t, '-') == end { .Some(2) } else { .None }
+}
+
+/// A rule: three or more hyphens, asterisks or underscores, all the same, and
+/// nothing else on the line but spaces and tabs.
+priv fn is_rule(t: str) -> bool {
+    let b: [u8] = t
+    if b.is_empty() || (b[0] != '-' && b[0] != '*' && b[0] != '_') { return false }
+    let count: u64 = 0
+    for c in b {
+        if c == b[0] { count += 1 } else if !is_blank_byte(c) { return false }
+    }
+    count >= 3
+}
+
+/// Whether a line has nothing but spaces and tabs. No other white space is
+/// blank, and none is taken off a line.
+priv fn is_blank_line(t: str) -> bool { skip_blanks(t, 0) == t.len() }
+
+/// Where the spaces and the tabs that end at `to` start.
+priv fn blanks_start(t: str, to: u64) -> u64 { t.rskip_bytes(to, { c => is_blank_byte(c) }) }
+
+/// `t` without the spaces and the tabs around it.
+priv fn trim_blanks(t: str) -> view str from { t } {
+    let from = skip_blanks(t, 0)
+    if from == t.len() { t[from..] } else { t[from..blanks_start(t, t.len())] }
+}
+
+/// How many times `c` stands at the start of `t`.
+priv fn run_len(t: str, c: u8) -> u64 {
+    let b: [u8] = t
+    let end: u64 = 0
+    while end < b.len() && b[end] == c { end += 1 }
+    end
+}
+
+/// Where a line of a code block starts as the block holds it. A line that
+/// begins with backslashes and then `%PMD:` holds one backslash fewer, which
+/// is how a code block shows a section marker.
+priv fn code_line_from(src: str, line: LineRest) -> u64 {
+    let t: view str = line.text(src)
+    let slashes = run_len(t, '\\')
+    if slashes > 0 && t.matches_at(slashes, "%PMD:") { line.from + 1 } else { line.from }
+}
+
+/// How many backticks or tildes open a code block on this line: three or
+/// more, and then an info string, which holds no backtick after backticks.
+/// If none opens on it, this is 0.
+priv fn fence_open(t: str) -> u64 {
+    let b: [u8] = t
+    if b.is_empty() || (b[0] != '`' && b[0] != '~') { return 0 }
+    let count = run_len(t, b[0])
+    if count < 3 || (b[0] == '`' && t[count..].contains("`")) { 0 } else { count }
+}
+
+/// A line that closes a code block opened by `count` of `mark`: at least as
+/// many of them, with no more than three spaces before them and nothing else.
+priv fn is_closer(src: str, rest: LineRest, mark: u8, count: u64) -> bool {
+    let indent = rest.indent(src)
+    let t: view str = indent.after.text(src)
+    let run = run_len(t, mark)
+    indent.columns < 4 && run >= count && skip_blanks(t, run) == t.len()
+}
+
+/// The level of the heading that starts with these hashes: one to six, and
+/// then a space, a tab or the end of the line.
+priv fn heading_level(t: str) -> Option<u8> {
+    let hashes = run_len(t, '#')
+    if hashes == 0 || hashes > 6 || !ends_marker(t, hashes) { .None } else { .Some(hashes.to_u8()) }
+}
+
+/// The text of a heading without the hashes that close it: a run of them at
+/// its end, with a space or a tab before it or with nothing.
+priv fn without_closing(text: str) -> view str from { text } {
+    let b: [u8] = text
+    let end = text.rskip_bytes(text.len(), { c => c == '#' })
+    let closes = end == 0 || (end < text.len() && is_blank_byte(b[end - 1]))
+    if closes { text[..blanks_start(text, end)] } else { text }
+}
+
+/// Parses the `name {attributes}` that follows a directive's colons.
+priv fn directive_head(rest: str) -> Option<DirectiveHead> {
+    let b: [u8] = rest
+    let from = skip_blanks(rest, 0)
+    let to = blanks_start(rest, b.len())
+    let end = directive_name_end(rest, from)
+    if end == from || (end < to && b[end] != ' ' && b[end] != '{') { return .None }
+    let braces = skip_blanks(rest, end)
+    let attrs = if braces < to { parse_attrs(rest[braces..to])? } else { Attrs {} }
+    .Some(DirectiveHead { name: rest[from..end].clone(), attrs })
+}
+
+/// The box that the content of a list item starts with: whether it is ticked,
+/// and where what follows it on the line starts, after the spaces and tabs
+/// before that.
+@derive(Copy)
+priv struct TaskBox { ticked: bool, width: u64 }
+
+/// Reads a box, as GitHub Flavored Markdown writes it: `[ ]`, or `[x]` or
+/// `[X]` for one that is ticked, and then a space, a tab or the end of the
+/// line.
+priv fn task_box(t: str) -> Option<TaskBox> {
+    let b: [u8] = t
+    if b.len() < 3 || b[0] != '[' || b[2] != ']' || !ends_marker(b, 3) { return .None }
+    let ticked = b[1] == 'x' || b[1] == 'X'
+    if ticked || is_blank_byte(b[1]) { .Some(TaskBox { ticked, width: skip_blanks(t, 3) }) } else { .None }
+}
+
+/// A list marker at the start of `t`, which a space, a tab or the end of the
+/// line follows. The mark of its list is the bullet, or the character after
+/// the digits if it has a number: items are of one list as long as their
+/// markers have the same one.
+priv fn list_marker(t: str) -> Option<ListMarker> {
+    let b: [u8] = t
+    if b.is_empty() { return .None }
+    if (b[0] == '-' || b[0] == '*' || b[0] == '+') && ends_marker(b, 1) {
+        return .Some(ListMarker { mark: b[0], number: .None, width: 1 })
+    }
+    let digits = t.skip_bytes(0, { c => std.text.is_ascii_digit(c) })
+    if digits == 0 || digits > 9 || digits == b.len() { return .None }
+    if (b[digits] != '.' && b[digits] != ')') || !ends_marker(b, digits + 1) { return .None }
+    .Some(ListMarker { mark: b[digits], number: (try std.num.parse_u64(t[..digits])).ok(), width: digits + 1 })
+}
+
+/// Whether a space, a tab or the end of the line is at `at`.
+priv fn ends_marker(b: [u8], at: u64) -> bool { at >= b.len() || is_blank_byte(b[at]) }
+
+/// Where a cell starts and ends in its row.
+@derive(Copy)
+priv struct CellSpan { from: u64, to: u64 }
+
+/// A row of a table as it is written.
+priv struct RowText {
+    /// Its cells, without the blanks around them.
+    cells: Vec<CellSpan>
+    /// The attribute block after its last pipe.
+    attrs: Attrs
+    /// Whether it has a pipe that ends a cell or starts the row.
+    pipes: bool
+    /// Whether it is without a pipe at its start, at its end, or at both.
+    bare: bool
+}
+
+/// Splits `| a | b |` into trimmed cells. `\|` does not split. An attribute
+/// block may follow the last pipe. The pipe at the start and the pipe at the
+/// end may be missing, as in GitHub Flavored Markdown: what is before the
+/// first pipe is then a cell, and so is what is after the last.
+///
+/// A block is tried only after a pipe, and a failed try stops at the first
+/// thing that is not attribute syntax, which is no later than the next pipe
+/// outside a quoted value. So the tries on one line add up to its length.
+priv fn split_row(line: str) -> RowText {
+    let b: [u8] = line
+    let start = skip_blanks(line, 0)
+    let end = if start == b.len() { start } else { blanks_start(line, b.len()) }
+    let opened = start < end && b[start] == '|'
+    let length = end - start
+    if opened { start += 1 }
+    let cells: Vec<CellSpan> = []
+    let pipes = opened
+    let i = start
+    while i < end {
+        if b[i] == '\\' {
+            i += 2
+            continue
+        }
+        i += 1
+        if b[i - 1] != '|' { continue }
+        cells.push(cell_span(line, start, i - 1))
+        pipes = true
+        start = i
+        let next = skip_blanks(line, start)
+        if next < end && b[next] == '{' && parse_attrs(line[next..end]) is .Some(attrs) {
+            return RowText { cells, attrs, pipes, bare: !opened }
+        }
+    }
+    // What is after the last pipe is a cell that no pipe ends.
+    let closed = start >= end
+    if !closed { cells.push(cell_span(line, start, end)) }
+    RowText { cells, attrs: Attrs {}, pipes, bare: !(opened && closed && length > 1) }
+}
+
+/// A cell that is written from `from` to `to`, without the blanks around it.
+priv fn cell_span(line: str, from: u64, to: u64) -> CellSpan {
+    let start = skip_blanks(line, from)
+    CellSpan { from: start, to: std.num.max(start, blanks_start(line, to)) }
+}
+
+/// Whether a line has the characters of a delimiter row and no other, a pipe
+/// among them. Most lines of text are told apart at their first letter.
+priv fn may_delimit(t: str) -> bool {
+    let end = t.skip_bytes(0, { c => c == '|' || c == '-' || c == ':' || is_blank_byte(c) })
+    end == t.len() && t.contains("|")
+}
+
+/// The alignments that a delimiter row gives the columns, and whether the row
+/// is without a pipe at its start, at its end, or at both.
+priv struct Delimiter { align: Vec<Align> = [], bare: bool = false }
+
+/// Parses `|:---|---:|`, which has a pipe.
+priv fn delimiter_row(t: str) -> Option<Delimiter> {
+    let row = split_row(t)
+    if !row.pipes || row.cells.is_empty() || !row.attrs.is_empty() { return .None }
+    let align: Vec<Align> = Vec.with_capacity(row.cells.len())
+    for cell in row.cells { align.push(cell_align(t[cell.from..cell.to])?) }
+    .Some(Delimiter { align, bare: row.bare })
+}
+
+/// The alignment that a cell of a delimiter row stands for: hyphens, with a
+/// colon before them, after them or on both sides.
+priv fn cell_align(cell: str) -> Option<Align> {
+    let left = cell.starts_with(":")
+    let right = cell.len() > 1 && cell.ends_with(":")
+    let from: u64 = if left { 1 } else { 0 }
+    let to = if right { cell.len() - 1 } else { cell.len() }
+    if from >= to || run_len(cell[from..to], '-') != to - from { return .None }
+    .Some(if left && right { .Center } else if left { .Left } else if right { .Right } else { .None })
+}
+
+/// Reads a cell. In a `table` directive, `joins`, one that holds only `<` or
+/// `^` joins the cell before it or above it: section 3.5 of `SPEC.md`.
+priv fn read_cell(text: str, named: Definitions, joins: bool) -> Cell {
+    if joins && text == "<" { return Cell { content: [], plain: true, join: .Some(.Before) } }
+    if joins && text == "^" { return Cell { content: [], plain: true, join: .Some(.Above) } }
+    let content = parse_inlines(text, named)
+    if text.contains("\\|") { content = pipes_in_code(content) }
+    let plain = content.is_empty() || (content.len() == 1 && content[0] is .Text(read) && read == text)
+    Cell { content, plain, join: .None }
+}
+
+/// In a cell, `\|` is a pipe in a code span too. The row was split at the
+/// pipes with no backslash before them, so a code span has no other way to
+/// hold one.
+priv fn pipes_in_code(inlines: [Inline]) -> Vec<Inline> {
+    let out: Vec<Inline> = Vec.with_capacity(inlines.len())
+    for inline in inlines {
+        out.push(match inline {
+            .Code(code) => .Code(code.replace("\\|", "|"))
+            .Emph(content) => .Emph(pipes_in_code(content))
+            .Strong(content) => .Strong(pipes_in_code(content))
+            .Strike(content) => .Strike(pipes_in_code(content))
+            .Link { target, title, content } => {
+                .Link { target: target.clone(), title: title.clone(), content: pipes_in_code(content) }
+            }
+            .Directive { name, attrs, content } => {
+                .Directive { name: name.clone(), attrs: attrs.clone(), content: pipes_in_code(content) }
+            }
+            _ => inline.clone()
+        })
+    }
+    out
+}
+
+/// Reads a row. It has one cell for each column: a row that is written with
+/// fewer has empty cells after them, and one with more is without the cells
+/// that have no column. The cells that are left out are not read. A header
+/// row, with no `columns`, has the cells it is written with.
+priv fn table_row(src: str, line: LeafLine, columns: Option<u64>, named: Definitions, joins: bool) -> TableRow {
+    let t: view str = line_text(src, line)
+    let row = split_row(t)
+    let written = row.cells.len()
+    let width = columns ?? written
+    let cells: Vec<Cell> = Vec.with_capacity(width)
+    for at in 0..width {
+        let span = if at < written { row.cells[at] } else { CellSpan { from: 0, to: 0 } }
+        cells.push(read_cell(t[span.from..span.to], named, joins))
+    }
+    TableRow {
+        line: line.no
+        attrs: row.attrs
+        cells
+        written: if written == width { .None } else { .Some(written) }
+        bare: row.bare
+    }
+}
+
+/// Reads the rows of a table, which are its header rows, its delimiter row
+/// and the rows below it.
+priv fn parse_table(src: str, lines: [LeafLine], named: Definitions, joins: bool) -> BlockKind {
+    // The first delimiter row after the first row ends the header rows, which
+    // have its number of cells: the rows were taken so.
+    let head: Vec<TableRow> = []
+    let delimiter = Delimiter {}
+    let next: u64 = 0
+    while next < lines.len() {
+        let line = lines[next]
+        next += 1
+        if !head.is_empty() && delimiter_row(line_text(src, line)) is .Some(found) {
+            delimiter = found
+            break
+        }
+        head.push(table_row(src, line, .None, named, joins))
+    }
+    let rows: Vec<TableRow> = Vec.with_capacity(lines.len() - next)
+    let columns = delimiter.align.len()
+    for at in next..lines.len() { rows.push(table_row(src, lines[at], .Some(columns), named, joins)) }
+    .Table { align: delimiter.align, head, rows, bare: delimiter.bare }
+}
