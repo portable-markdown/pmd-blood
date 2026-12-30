@@ -44,3 +44,257 @@ test "a date is a day that there is, alone or with a time" {
         assert !is_date(bad)
     }
 }
+
+/// The errors of a document with this body, whose first line is line 4.
+priv fn errors_in(body: str) -> Vec<Error> fails { Error } { check(parse(with_body(body))?) }
+
+/// The codes of errors, each with its line.
+priv fn codes_of(errors: [Error]) -> str {
+    let codes = ""
+    for error in errors {
+        if !codes.is_empty() { codes.push(", ") }
+        codes.push("${error.code} ${error.line}")
+    }
+    codes
+}
+
+/// The codes of the errors of a document with this body, each with its line.
+priv fn codes_in(body: str) -> str fails { Error } { codes_of(errors_in(body)?) }
+
+/// The codes for a file with these entries in its meta section, the first on
+/// line 3, each with its line.
+priv fn meta_codes(meta: str) -> str fails { Error } {
+    codes_of(check(parse("%PMD-0.1\n%PMD:meta\n$meta\n%PMD:body\ntext\n%PMD:end\n")?))
+}
+
+test "meta keys with a meaning are checked" {
+    let good = "title: T\nauthor: A\nauthor: B\ndate: 2024-02-29\nlang: pt-BR\nsubject: S\nkeyword: a\nkeyword: b\nother: x\nother: y"
+    assert meta_codes(good)? == ""
+    assert meta_codes("date: 2026-10-05T14:30:00Z")? == ""
+    assert meta_codes("date: 2026-10-05T14:30:00+02:00")? == ""
+    assert meta_codes("lang: zh-Hant-TW")? == ""
+
+    assert meta_codes("title: A\nauthor: B\ntitle: C")? == "bad-meta 5"
+    for bad in [
+        "5 October 2026",
+        "2026-10",
+        "2026-13-01",
+        "2025-02-29",
+        "2026-10-05T14:30:00",
+        "2026-10-05 14:30:00Z",
+        "2026-10-05T24:00:00Z",
+        "２０２６-10-05",
+    ] {
+        assert meta_codes("date: $bad")? == "bad-meta 3"
+    }
+    for bad in ["english", "e", "en_US", "en-", "en-toolongsubtag"] {
+        assert meta_codes("lang: $bad")? == "bad-meta 3"
+    }
+}
+
+/// The codes for a file with this body, whose first line is line 4, and with
+/// these sections after it.
+priv fn codes_with(body: str, sections: str) -> str fails { Error } {
+    codes_of(check(parse("%PMD-0.1\n%PMD:meta\n%PMD:body\n$body\n$sections%PMD:end\n")?))
+}
+
+/// What the first error of a document with this body says.
+priv fn first_message(body: str) -> str fails { Error } { errors_in(body)?[0].message.clone() }
+
+test "a layout section is well formed and names assets of the file" {
+    let layout = "%PMD:asset f font/ttf base64\naGk=\n%PMD:asset p image/png base64\naGk=\n%PMD:layout\nversion 1\n"
+    let good = "face f\npage 10 10 1\nimage 0 0 1 1 p\nfont 0 1000 000000\ntext 5 0 a\n"
+    assert codes_with("a", "$layout$good")? == ""
+    // The marker is on line 9, so the first face is on line 11.
+    assert codes_with("a", "${layout}face p\nface g\npage 10 10 1\n")? == "bad-layout 11, bad-layout 12"
+    assert codes_with("a", "${layout}face f\npage 10 10 1\nimage 0 0 1 1 f\n")? == "bad-layout 12"
+    assert codes_with("a", "${layout}page 10 10\n")? == "bad-layout 11"
+    assert codes_with("a", "%PMD:layout\nversion 7\n")? == "unsupported-layout 6"
+}
+
+test "valid references pass" {
+    let body = "# A {#a}\n\n[up](#a) [out](https://example.com) [mail](mailto:a@example.com) ![pic](asset:p) [file](asset:p)\n\n:span[here]{#b} and [there](#b)"
+    assert codes_with(body, "%PMD:asset p image/png base64\naGk=\n")? == ""
+}
+
+test "inline directives are checked like other content" {
+    let body = "# A {#a}\n\n:x[one]{#a} :x[*:y[two]{#b}*]\n\n| h |\n|--|\n| :z{#b} [k](#c) |\n\n:x[[l](m.pmd)]"
+    assert codes_in(body)? == "duplicate-id 6, duplicate-id 10, unknown-id 10, relative-link 12"
+}
+
+test "a target given by a definition is checked where it is used" {
+    let body = "[a] and [b][a]\n\n![c][d]\n\n[e]\n\n[a]: other.pmd\n[d]: https://example.com/w.png \"t\"\n[e]: #nowhere\n[f]: unused.pmd"
+    // The target of one that nothing names is not looked at.
+    assert codes_in(body)?
+        == "relative-link 4, relative-link 4, external-image 6, unknown-id 8, unused-definition 13"
+}
+
+test "HTML is reported once for the lines of a block" {
+    let body = "a <b>c</b> [d](e.pmd) <i>\n\n<div>\nf\n</div>\n\n\\<b> `<b>` 1<2\n\n- g <!-- h -->\n\n| <br> |\n|--|\n| <br> <br> |"
+    assert codes_in(body)?
+        == "raw-html 4, relative-link 4, raw-html 6, raw-html 12, raw-html 14, raw-html 16"
+    let comments = "%PMD:comments\n::: comment {by=A}\n<b>\n:::\n"
+    assert codes_with("a", comments)? == "raw-html 7"
+}
+
+test "a definition is named and is the only one of its name" {
+    // Named by a link, by an image, with other letters, and from a cell.
+    let good = "[a] ![b][B] [c d][]\n\n| [e] |\n|--|\n\n[a]: to:a\n[b]: asset:b\n[C  D]: to:c\n[e]:\n  to:e"
+    assert codes_with(good, "%PMD:asset b image/png base64\naGk=\n")? == ""
+    // One that nothing names, and a second one of a name, which is the error
+    // it gets whether or not the first is named.
+    let bad = "[a]\n\n[a]: to:a\n[b]: to:b\n[A]: to:other\n[b]:\n  to:b\n\n> [c]: to:c\n\n[c][nowhere] \\[b]"
+    assert codes_in(bad)?
+        == "unused-definition 7, duplicate-definition 8, duplicate-definition 9, unused-definition 12"
+    // The comments have their own: one of the body is not named by them.
+    let comments = "%PMD:comments\n::: comment {by=A}\n[a] and [b]\n\n[b]: to:b\n[c]: to:c\n:::\n"
+    assert codes_with("[a]: to:a", comments)? == "unused-definition 4, unused-definition 10"
+    assert first_message("[old  name]: to:a")?
+        == "no link and no image names the definition of `[old name]`"
+    assert first_message("[a]\n\n[a]: to:a\n[a]: to:b")?
+        == "`[a]` is defined on line 6 already, and that is the one that counts"
+}
+
+test "a long name of a definition is cut short" {
+    let letters = "a".repeat(38)
+    assert short_name(" \n${letters}\u{a0} \tb ") == "$letters b"
+    assert short_name("$letters bc") == "$letters b…"
+    assert short_name("${letters}b c") == "${letters}b …"
+    assert short_name("éa".repeat(20)) == "éa".repeat(20)
+    assert short_name("éa".repeat(21)) == "${"éa".repeat(20)}…"
+}
+
+test "a table row has a cell for each column" {
+    let body = "| a | b |\n|---|---|\n| 1 |\n| 1 | 2 |\n| 1 | 2 | 3 |\n\n> | a |\n> |---|\n> | 1 | 2 |"
+    assert codes_in(body)? == "bad-table 6, bad-table 8, bad-table 12"
+    let comments = "%PMD:comments\n::: comment {by=A}\n| a |\n|---|\n| 1 | 2 |\n:::\n"
+    assert codes_with("text", comments)? == "bad-table 9"
+    // In a `table` directive too, where the row has the cells that are read:
+    // no other error follows from those it is written with.
+    let table = "::: table\n:: column {type=number}\n| a |\n|---|\n| 1 | x |\n:::"
+    assert codes_in(table)? == "bad-table 8"
+    assert first_message("| a | b |\n|---|---|\n| 1 |")? == "row has 1 cell but the table has 2 columns"
+    assert first_message("| a |\n|---|\n| b | c |")?
+        == "row has 2 cells but the table has 1 column: a pipe that is text is written `\\|`"
+    // A delimiter row under a row with other cells makes no table, and the
+    // lines are text: nothing is reported.
+    assert codes_in("| a | b |\n|---|\n| 1 |")? == ""
+}
+
+test "a table row starts and ends with a pipe" {
+    // The header row, the delimiter row, and a row without the first pipe,
+    // the last, or both: each is reported on its line.
+    let body = "a | b\n--- | ---\n| c | d\ne | f |\n| g | h |\ni | j"
+    assert codes_in(body)? == "bad-table 4, bad-table 5, bad-table 6, bad-table 7, bad-table 9"
+    // A line of text straight after a table is a row of it, with one cell:
+    // it is reported for its pipes and for its cells.
+    let after = "| a | b |\n|---|---|\n| 1 | 2 |\nTable 1: the numbers."
+    assert codes_in(after)? == "bad-table 7, bad-table 7"
+    // In a quote, in the comments and in a `table` directive too.
+    assert codes_in("> | a |\n> -|\n> | 1 |")? == "bad-table 5"
+    let comments = "%PMD:comments\n::: comment {by=A}\n| a |\n|---|\n| 1\n:::\n"
+    assert codes_with("text", comments)? == "bad-table 9"
+    assert codes_in("::: table\n| a |\n|---|\n1 |\n:::")? == "bad-table 7"
+    let errors = errors_in("| a |\n-|\n1")?
+    assert errors.len() == 2
+    assert errors[0].message == "the delimiter row of a table starts with `|` and ends with `|`"
+    assert errors[1].message
+        == "a table row starts with `|`, and ends with `|` or with an attribute block after it: a blank line ends a table"
+    // With a pipe at both ends, and an attribute block after the last,
+    // nothing is reported.
+    assert codes_in("| a |\n|---|\n| 1 | {#one}\n\ntext")? == ""
+}
+
+test "a code block with no closing line is reported where it starts" {
+    let body = "```\na\n```\n\n    b\n\n> ~~~ c\n> d\n\n- ```\n\ne\n\n````\nf\n```"
+    assert codes_in(body)? == "unclosed-fence 10, unclosed-fence 13, unclosed-fence 17"
+}
+
+test "a lang attribute is a language tag" {
+    let good = "# T {lang=en-GB}\n\n::: q {lang=fr}\n:span[x]{lang=zh-Hant} :span{lang=de}\n:::\n\n:: leaf {lang=it}"
+    assert codes_in(good)? == ""
+    let bad = "# T {lang=english}\n\n::: q {lang=\"fr FR\"}\n:span[*:span{lang=e}*]{lang=fr}\n:::\n\n:: leaf {lang=it_IT}"
+    assert codes_in(bad)? == "bad-attribute 4, bad-attribute 6, bad-attribute 7, bad-attribute 10"
+}
+
+test "a page reference names an id and holds nothing" {
+    let good = "# A {#a}\n\nsee :page{of=a} and :page{of=b .wide}\n\n:span[x]{#b}"
+    assert codes_in(good)? == ""
+    let bad = "# A {#a}\n\n:page{of=c}\n\n:page[12]{of=a}\n\n:page{to=a}\n\n:page[]"
+    assert codes_in(bad)? == "unknown-id 6, bad-directive 8, bad-directive 10, bad-directive 12"
+}
+
+test "fields have names and the form section fits them" {
+    let body = "Name: :field{name=full-name .wide}\n\n:check{name=agree} I agree\n\n:choice{name=size value=s} S :choice{name=size value=\"extra large\"} XL"
+    assert codes_in(body)? == ""
+    let form = "%PMD:form\nfull-name: Ada Lovelace\nagree: yes\nsize: extra large\n"
+    assert codes_with(body, form)? == ""
+    assert codes_with(body, "%PMD:form\n")? == ""
+
+    let bad = "%PMD:form\nagree: maybe\nsize: m\nother: x\nfull-name: A\nfull-name: B\n"
+    assert codes_with(body, bad)? == "bad-form 10, bad-form 11, bad-form 12, bad-form 14"
+
+    for bad in [
+        ":field[text]{name=a}",
+        ":field{.wide}",
+        ":field{name=Full_Name}",
+        ":field{name=a} :field{name=a}",
+        ":field{name=a} :check{name=a}",
+        ":check{name=a} :choice{name=a value=x}",
+        ":choice{name=a}",
+        ":choice{name=a value=\"\"}",
+        ":choice{name=a value=x} :choice{name=a value=x}",
+        "| h |\n|--|\n| *:check{name=a}* :check{name=a} |",
+    ] {
+        let errors = errors_in(bad)?
+        assert errors.len() == 1
+        assert errors[0].code == "bad-field"
+    }
+}
+
+/// The codes for a body of text, a list and a table, with these comments.
+priv fn comment_codes(comments: str) -> str fails { Error } {
+    let body = "# Head {#head}\n\nSome *plain* text\nhere.\n\n- one\n- two\n\n| a | b |\n|--|--|\n| c d | e |\n\n```\ncode\n```"
+    codes_with(body, "%PMD:comments\n$comments\n")?
+}
+
+test "comments point at blocks and at their text" {
+    let good = ":: comment {by=A}\n\n::: comment {#c1 at=3 quote=\"plain text here\" by=\"A B\" date=2026-10-05}\nWhy? See [the head](#head).\n:::\n\n:: comment {re=c1 by=C}\n\n:: comment {at=1 quote=Head by=A}\n\n:: comment {at=6 quote=one by=A}\n\n:: comment {at=9 quote=\"c d\" by=A}\n\n:: comment {at=13 by=A}"
+    assert comment_codes(good)? == ""
+
+    for bad in [
+        "text",
+        "::: note\ntext\n:::",
+        ":: comment",
+        ":: comment {by=\"\"}",
+        ":: comment {by=A date=yesterday}",
+        ":: comment {by=A at=0}",
+        ":: comment {by=A at=x}",
+        ":: comment {by=A at=2}",
+        ":: comment {by=A at=99}",
+        ":: comment {by=A quote=text}",
+        ":: comment {by=A at=3 quote=\"\"}",
+        ":: comment {by=A at=3 quote=missing}",
+        ":: comment {by=A at=3 quote=\"*plain*\"}",
+        ":: comment {by=A at=13 quote=code}",
+        ":: comment {by=A at=9 quote=\"d e\"}",
+        ":: comment {by=A re=nobody}",
+        ":: comment {#me by=A re=me}",
+        ":: comment {#c1 by=A}\n\n:: comment {by=A re=c1 at=3}",
+        "::: comment {by=A}\nsee :page{of=head}\n:::",
+        "::: comment {by=A}\n:field{name=n}\n:::",
+    ] {
+        let codes = comment_codes(bad)?
+        assert codes.starts_with("bad-comment ")
+        assert !codes.contains(",")
+    }
+    // Comments share their ids with the body, and their links are checked.
+    assert comment_codes(":: comment {#head by=A}")? == "duplicate-id 20"
+    assert comment_codes("::: comment {by=A}\n[x](#nowhere)\n:::")? == "unknown-id 21"
+}
+
+test "broken references are reported in line order" {
+    let body = "# A {#a}\n\n::: note {#a}\n[x](#b) ![y](asset:z)\n\n- ![w](https://example.com/w.png)\n- [v](other.pmd)\n:::"
+    assert codes_with(body, "%PMD:asset p image/png base64\n!!!\n")?
+        == "duplicate-id 6, unknown-id 7, unknown-asset 7, external-image 9, relative-link 10, bad-base64 13"
+}

@@ -36,6 +36,7 @@ test "a field is given a value in the form section and nowhere else" {
     assert filled == FORM_FILE.replace("full-name: Ada\n", "full-name: Ada Lovelace\n")
     let ticked = with_field(FORM_FILE, "terms", .Some("yes"))?
     assert ticked == FORM_FILE.replace("Ada\n", "Ada\nterms: yes\n")
+    assert check(parse(ticked)?).is_empty()
     // An empty field has no entry.
     let emptied = with_field(FORM_FILE, "full-name", .Some("  "))?
     assert emptied == FORM_FILE.replace("full-name: Ada\n", "")

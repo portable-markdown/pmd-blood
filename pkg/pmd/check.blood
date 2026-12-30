@@ -1,6 +1,524 @@
 /// What makes a file that can be read a valid one: section 4 of `SPEC.md`.
 namespace pmd
 
+/// Checks the rules that need the whole document: ids are unique, links and
+/// images point at something inside the file, assets decode, the meta keys
+/// that have a meaning hold what they should, and the form section fits the
+/// fields of the body. The errors are in the order of their lines.
+pub fn check(doc: Document) -> Vec<Error> {
+    let checker = examine(doc)
+    move checker.errors
+}
+
+priv fn examine(doc: Document) -> Checker {
+    let checker = Checker {}
+    checker.collect_ids(doc.body)
+    if doc.comments is .Some(section) { checker.collect_ids(section.blocks) }
+    for asset in doc.assets {
+        if !checker.assets.contains(asset.id) {
+            checker.assets.insert(asset.id.clone(), asset.media_type.clone())
+        }
+    }
+    checker.meta(doc.meta)
+    checker.blocks(doc.body)
+    checker.definitions(doc.definitions)
+    if doc.form is .Some(form) { checker.form(form) }
+    if doc.comments is .Some(section) { checker.comments(doc, section) }
+    if doc.layout is .Some(raw) { checker.layout(raw) }
+    for asset in doc.assets {
+        if (try asset.bytes()) is .Err(error) { checker.errors.push(error.clone()) }
+    }
+    checker.errors.sort_by_key { error => error.line }
+    checker
+}
+
+/// What a form field holds.
+@derive(Copy, Eq, Show)
+priv enum FieldKind { Text, Check, Choice }
+
+@derive(Default)
+priv struct Checker {
+    ids: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The media types of the assets, by id.
+    assets: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// The form fields of the body, by name.
+    fields: std.BTreeMap<str, FieldKind> = std.BTreeMap.new()
+    /// The values of the choices, each as `name=value`.
+    choices: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The blocks being checked are those of the comments section.
+    in_comments: bool = false
+    /// The blocks being checked are those of a `table` directive.
+    in_table: bool = false
+    /// The line that HTML was reported on last.
+    html_line: u64 = 0
+    errors: Vec<Error> = []
+}
+
+priv fn Checker.report(mut checker: Checker, line: u64, code: str, message: str) {
+    checker.errors.push(Error.new(line, code.clone(), message.clone()))
+}
+
+priv fn Checker.collect_ids(mut checker: Checker, blocks: [Block]) {
+    for block in blocks {
+        match block.kind {
+            .Heading { attrs, content, .. } => {
+                checker.add_id(attrs, block.line)
+                checker.collect_inline_ids(content, block.line)
+            }
+            .Paragraph(content) => checker.collect_inline_ids(content, block.line)
+            .Directive { attrs, children, .. } => {
+                checker.add_id(attrs, block.line)
+                checker.collect_ids(children)
+            }
+            .Quote(children) => checker.collect_ids(children)
+            .List { items, .. } => {
+                for item in items { checker.collect_ids(item) }
+            }
+            .Table { head, rows, .. } => {
+                checker.collect_row_ids(head)
+                checker.collect_row_ids(rows)
+            }
+            .Code { .. } | .Rule | .Html(_) => {}
+        }
+    }
+}
+
+priv fn Checker.collect_row_ids(mut checker: Checker, rows: [TableRow]) {
+    for row in rows {
+        checker.add_id(row.attrs, row.line)
+        for cell in row.cells { checker.collect_inline_ids(cell.content, row.line) }
+    }
+}
+
+priv fn Checker.collect_inline_ids(mut checker: Checker, inlines: [Inline], line: u64) {
+    for inline in inlines {
+        match inline {
+            .Directive { attrs, content, .. } => {
+                checker.add_id(attrs, line)
+                checker.collect_inline_ids(content, line)
+            }
+            .Emph(content) | .Strong(content) | .Strike(content) | .Link { content, .. } => {
+                checker.collect_inline_ids(content, line)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Checker.add_id(mut checker: Checker, attrs: Attrs, line: u64) {
+    let .Some(id) = attrs.id else { return }
+    if !checker.ids.insert(id.clone()) {
+        checker.report(line, "duplicate-id", "id `$id` is used more than once")
+    }
+}
+
+/// The blocks of a body, and which one starts on a line.
+priv struct BlocksByLine {
+    places: Map<u64, u64>
+    blocks: Vec<view Block>
+}
+
+/// Gathers every block by the line it starts on. Where several start on one
+/// line, the innermost is kept, since it is visited last.
+priv fn gather_by_line(blocks: [Block], mut found: BlocksByLine) {
+    for i in 0..blocks.len() {
+        let block: view Block = blocks[i]
+        found.places.insert(block.line, found.blocks.len())
+        found.blocks.push(block)
+        match block.kind {
+            .Quote(children) | .Directive { children, .. } => gather_by_line(children, mut found)
+            .List { items, .. } => {
+                for item in items { gather_by_line(item, mut found) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Section 2.1: the keys with a fixed meaning.
+priv fn Checker.meta(mut checker: Checker, meta: [Pair]) {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..meta.len() {
+        let key = meta[i].key
+        let value = meta[i].value
+        let single = key == "title" || key == "date" || key == "lang" || key == "subject"
+        let problem = if single && !seen.insert(key.clone()) {
+            "`$key` may appear only once"
+        } else if key == "date" && !is_date(value) {
+            "`$value` is not a date such as `2026-10-05`"
+        } else if key == "lang" && !is_language_tag(value) {
+            not_a_language_tag(value)
+        } else {
+            continue
+        }
+        // The meta marker is line 2, and every line after it is one entry.
+        checker.report(3 + i, "bad-meta", problem)
+    }
+}
+
+priv fn not_a_language_tag(value: str) -> str {
+    "`$value` is not a language tag such as `en` or `pt-BR`"
+}
+
+/// Section 3.2: the attributes with a fixed meaning.
+priv fn Checker.attrs(mut checker: Checker, attrs: Attrs, line: u64) {
+    for pair in attrs.pairs {
+        if pair.key == "lang" && !is_language_tag(pair.value) {
+            checker.report(line, "bad-attribute", not_a_language_tag(pair.value))
+        }
+    }
+}
+
+priv fn Checker.blocks(mut checker: Checker, blocks: [Block]) {
+    for block in blocks {
+        let line = block.line
+        match block.kind {
+            .Heading { attrs, content, .. } => {
+                checker.attrs(attrs, line)
+                checker.inlines(content, line)
+            }
+            .Paragraph(content) => checker.inlines(content, line)
+            .Directive { name, attrs, children } => {
+                checker.attrs(attrs, line)
+                if name == "table" {
+                    checker.table_directive(children)
+                } else {
+                    checker.blocks(children)
+                }
+            }
+            .Quote(children) => checker.blocks(children)
+            .List { items, .. } => {
+                for item in items { checker.blocks(item) }
+            }
+            .Table { align, head, rows, bare } => checker.table(align.len(), head, rows, bare)
+            .Html(_) => checker.html(line)
+            // Section 4: a code block has its closing line.
+            .Code { open, .. } => {
+                if open { checker.report(line, "unclosed-fence", "code block is never closed") }
+            }
+            .Rule => {}
+        }
+    }
+}
+
+/// Checks the blocks in a `table` directive.
+priv fn Checker.table_directive(mut checker: Checker, children: [Block]) {
+    checker.in_table = true
+    checker.blocks(children)
+    checker.in_table = false
+}
+
+/// Checks how the rows of a table are written, and what their cells hold.
+priv fn Checker.table(mut checker: Checker, columns: u64, head: [TableRow], rows: [TableRow], bare: bool) {
+    // Section 3.5: a formula needs a `table` directive around its table.
+    if !checker.in_table {
+        checker.formulas_without_columns(head)
+        checker.formulas_without_columns(rows)
+    }
+    // Section 4: a row starts and ends with a pipe, and so does the delimiter
+    // row, which is the line after the last header row.
+    if bare && !head.is_empty() {
+        let message = "the delimiter row of a table starts with `|` and ends with `|`"
+        checker.report(head[head.len() - 1].line + 1, "bad-table", message)
+    }
+    checker.rows(columns, head)
+    checker.rows(columns, rows)
+}
+
+priv fn Checker.formulas_without_columns(mut checker: Checker, rows: [TableRow]) {
+    for row in rows {
+        if row.attrs.value("is").is_none() { continue }
+        let message = "a formula needs a `table` directive with `column` lines"
+        checker.report(row.line, "bad-formula", message)
+    }
+}
+
+priv fn Checker.rows(mut checker: Checker, columns: u64, rows: [TableRow]) {
+    for row in rows {
+        if row.bare {
+            let message = "a table row starts with `|`, and ends with `|` or with an attribute block after it: a blank line ends a table"
+            checker.report(row.line, "bad-table", message)
+        }
+        // Section 4: a row has a cell for each column.
+        if row.written is .Some(written) {
+            let cells = if written == 1 { "cell" } else { "cells" }
+            let wanted = if columns == 1 { "column" } else { "columns" }
+            let hint = if written > columns { ": a pipe that is text is written `\\|`" } else { "" }
+            let message = "row has $written $cells but the table has $columns $wanted$hint"
+            checker.report(row.line, "bad-table", message)
+        }
+        checker.attrs(row.attrs, row.line)
+        for cell in row.cells { checker.inlines(cell.content, row.line) }
+    }
+}
+
+priv fn Checker.inlines(mut checker: Checker, inlines: [Inline], line: u64) {
+    for inline in inlines {
+        match inline {
+            .Emph(content) | .Strong(content) | .Strike(content) => checker.inlines(content, line)
+            .Directive { name, attrs, content } => {
+                checker.attrs(attrs, line)
+                match name {
+                    "page" | "field" | "check" | "choice" if checker.in_comments => {
+                        checker.report(line, "bad-comment", "a comment cannot hold a `$name`")
+                    }
+                    "page" => checker.page_reference(attrs, content, line)
+                    "field" | "check" | "choice" => checker.field(name, attrs, content, line)
+                    _ => {}
+                }
+                checker.inlines(content, line)
+            }
+            .Link { target, content, .. } => {
+                checker.target(target, false, line)
+                checker.inlines(content, line)
+            }
+            .Image { target, .. } => checker.target(target, true, line)
+            .Html(_) => checker.html(line)
+            .Text(_) | .Code(_) | .SoftBreak | .HardBreak => {}
+        }
+    }
+}
+
+/// Section 4: a link or an image names every definition, and no name has two.
+/// The body and the comments each have their own.
+priv fn Checker.definitions(mut checker: Checker, definitions: [Definition]) {
+    for definition in definitions {
+        if definition.first is .None && definition.used { continue }
+        let name = short_name(definition.name)
+        if definition.first is .Some(line) {
+            let message = "`[$name]` is defined on line $line already, and that is the one that counts"
+            checker.report(definition.line, "duplicate-definition", message)
+        } else {
+            let message = "no link and no image names the definition of `[$name]`"
+            checker.report(definition.line, "unused-definition", message)
+        }
+    }
+}
+
+/// The name of a definition, for a message. It can be long and go over lines:
+/// its start is enough.
+priv fn short_name(name: str) -> str {
+    let short = std.text.Builder.new()
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < name.len() {
+        let next = std.text.decode_char(name, at)
+        let from = at
+        at += next.len
+        // The words are written with one space between two.
+        if std.text.is_whitespace(next.c) {
+            if at == name.len() || std.text.is_whitespace(std.text.decode_char(name, at).c) { continue }
+            if short.is_empty() { continue }
+        }
+        if count == 40 {
+            short.push_str("…")
+            break
+        }
+        count += 1
+        if std.text.is_whitespace(next.c) { short.push_byte(' ') } else { short.push_str(name[from..at]) }
+    }
+    short.finish()
+}
+
+/// Section 4: a document holds no HTML. The lines of one block are reported
+/// once, however many tags they hold.
+priv fn Checker.html(mut checker: Checker, line: u64) {
+    if checker.html_line == line { return }
+    checker.html_line = line
+    let message = "HTML is not part of a document: a backslash before `<` shows it as text"
+    checker.report(line, "raw-html", message)
+}
+
+/// Section 3.4: `:field`, `:check` and `:choice`.
+priv fn Checker.field(mut checker: Checker, kind: str, attrs: Attrs, content: [Inline], line: u64) {
+    if checker.field_problem(kind, attrs, content) is .Some(message) {
+        checker.report(line, "bad-field", message)
+    }
+}
+
+/// Adds a field to those of the body, or says what is wrong with it.
+priv fn Checker.field_problem(mut checker: Checker, kind: str, attrs: Attrs, content: [Inline]) -> Option<str> {
+    if !content.is_empty() { return .Some("a `$kind` has no content") }
+    let name = attrs.value("name") ?? ""
+    if !is_hyphen_name(name) {
+        return .Some("a `$kind` needs a `name` of lowercase letters, digits and hyphens")
+    }
+    let taken = "the name `$name` is used by more than one field"
+    if kind != "choice" {
+        let field: FieldKind = if kind == "check" { .Check } else { .Text }
+        let before = checker.fields.replace(name.to_owned(), field)
+        return if before.is_some() { .Some(taken) } else { .None }
+    }
+    let value = attrs.value("value") ?? ""
+    if value.is_empty() { return .Some("a `choice` needs a `value`") }
+    let before = checker.fields.get_cloned(name) ?? .Choice
+    if before != .Choice { return .Some(taken) }
+    checker.fields.insert(name.to_owned(), .Choice)
+    if checker.choices.insert("$name=$value") { return .None }
+    .Some("two choices named `$name` have the value `$value`")
+}
+
+/// The layout section is well formed, and the assets it names are there.
+/// Whether it is the layout of this document is for a program that lays the
+/// document out: section 10 of `LAYOUT.md`.
+priv fn Checker.layout(mut checker: Checker, raw: Raw) {
+    let recorded = match move try Recorded.read(raw) {
+        .Ok(recorded) => recorded
+        .Err(error) => { checker.errors.push(error); return }
+    }
+    for i in 0..recorded.faces.len() {
+        let face = recorded.faces[i]
+        match checker.media_type(face) {
+            "font/ttf" | "font/otf" => {}
+            _ => checker.report(raw.line + 2 + i, "bad-layout", "face $i: no font asset has the id `$face`")
+        }
+    }
+    for page in recorded.pages {
+        for record in page.records {
+            let .Image { asset, .. } = record else { continue }
+            if checker.media_type(asset).starts_with("image/") { continue }
+            checker.report(page.line, "bad-layout", "no image asset has the id `$asset`")
+        }
+    }
+}
+
+/// The media type of the asset `id`, or nothing if there is no such asset.
+priv fn Checker.media_type(checker: Checker, id: str) -> str {
+    checker.assets.get_cloned(id) ?? ""
+}
+
+/// Section 2.3: the values of the fields.
+priv fn Checker.form(mut checker: Checker, form: Form) {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..form.entries.len() {
+        let name = form.entries[i].key
+        let value = form.entries[i].value
+        let problem = if !seen.insert(name.clone()) {
+            "`$name` has more than one value"
+        } else {
+            match checker.fields.get_cloned(name) {
+                .None => "the body has no field named `$name`"
+                .Some(.Text) => continue
+                .Some(.Check) => {
+                    if value == "yes" || value == "no" { continue }
+                    "`$name` is a check, so its value is `yes` or `no`"
+                }
+                .Some(.Choice) => {
+                    if checker.choices.contains("$name=$value") { continue }
+                    "no choice named `$name` has the value `$value`"
+                }
+            }
+        }
+        checker.report(form.line + 1 + i, "bad-form", problem)
+    }
+}
+
+/// Section 2.4: the comments.
+priv fn Checker.comments(mut checker: Checker, doc: Document, section: Comments) {
+    let found = BlocksByLine { places: Map.new(), blocks: [] }
+    gather_by_line(doc.body, mut found)
+    let list = doc.comment_list()
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for comment in list {
+        if comment.id is .Some(id) { let _ = ids.insert(id.clone()) }
+    }
+    checker.definitions(section.definitions)
+
+    for block in section.blocks {
+        if block.kind is .Directive { name, .. } && name == "comment" { continue }
+        let message = "the comments section holds `comment` directives and nothing else"
+        checker.report(block.line, "bad-comment", message)
+    }
+    for comment in list {
+        for problem in comment_problems(comment, ids, doc, found) {
+            checker.report(comment.line, "bad-comment", problem)
+        }
+    }
+    checker.in_comments = true
+    checker.blocks(section.blocks)
+    checker.in_comments = false
+}
+
+/// What is wrong with the attributes of a comment. `ids` are those of all
+/// comments, and `found` has the blocks of the body.
+priv fn comment_problems(comment: Comment, ids: std.BTreeSet<str>, doc: Document, found: BlocksByLine) -> Vec<str> {
+    let problems: Vec<str> = []
+    if (comment.by ?? "").is_empty() { problems.push("a comment needs `by`, the name of who wrote it") }
+    if comment.date is .Some(date) && !is_date(date) {
+        problems.push("`$date` is not a date such as `2026-10-05`")
+    }
+    let place: Option<u64> = .None
+    if comment.at is .Some(at) {
+        if comment.at_line() is .Some(line) {
+            place = found.places.get_cloned(doc.body_line(line))
+            if place.is_none() { problems.push("no block starts on line $line of the body") }
+        } else {
+            problems.push("`$at` is not a line of the body")
+        }
+    }
+    if comment.quote is .Some(quote) {
+        if place is .Some(at) {
+            if quote_problem(quote, found.blocks[at]) is .Some(problem) { problems.push(problem.clone()) }
+        } else if comment.at.is_none() {
+            problems.push("a `quote` needs `at`, the line of its block")
+        }
+    }
+    if comment.re is .Some(re) {
+        if comment.at.is_some() || comment.quote.is_some() {
+            problems.push("a reply has no `at` and no `quote`")
+        }
+        if !ids.contains(re) || comment.id == .Some(re.clone()) {
+            problems.push("no other comment has the id `$re`")
+        }
+    }
+    problems
+}
+
+/// What is wrong with a comment's quote of `block`.
+priv fn quote_problem(quote: str, block: Block) -> Option<str> {
+    if quote.is_empty() || quote.contains(OBJECT) { return .Some("a `quote` is text, and not empty") }
+    let held = match block.kind {
+        .Paragraph(content) | .Heading { content, .. } => text_of(content).contains(quote)
+        .Table { head, rows, .. } => has_cell_with(head, quote) || has_cell_with(rows, quote)
+        _ => return .Some("a `quote` needs a paragraph, a heading or a table")
+    }
+    if held { .None } else { .Some("the block does not have the text `$quote`") }
+}
+
+priv fn has_cell_with(rows: [TableRow], quote: str) -> bool {
+    rows.any { row => row.cells.any { cell => text_of(cell.content).contains(quote) } }
+}
+
+/// Section 3.4: `:page{of=<id>}`.
+priv fn Checker.page_reference(mut checker: Checker, attrs: Attrs, content: [Inline], line: u64) {
+    if content.is_empty() && attrs.value("of") is .Some(id) {
+        if checker.ids.contains(id) { return }
+        checker.report(line, "unknown-id", "nothing in the document has the id `$id`")
+    } else {
+        let message = "a page reference is written `:page{of=<id>}`, with no content"
+        checker.report(line, "bad-directive", message)
+    }
+}
+
+/// Checks what a link leads to, or what an image shows.
+priv fn Checker.target(mut checker: Checker, target: str, image: bool, line: u64) {
+    if target.starts_with("asset:") {
+        let id: view str = target["asset:".len()..]
+        if checker.assets.contains(id) { return }
+        checker.report(line, "unknown-asset", "no asset has the id `$id`")
+    } else if image {
+        let message = "images must be embedded: `$target` is not an `asset:<id>` target"
+        checker.report(line, "external-image", message)
+    } else if target.starts_with("#") {
+        let id: view str = target[1..]
+        if checker.ids.contains(id) { return }
+        checker.report(line, "unknown-id", "nothing in the document has the id `$id`")
+    } else if !target_has_scheme(target) {
+        let message = "`$target` is a relative link; a PMD file has nothing to resolve it against"
+        checker.report(line, "relative-link", message)
+    }
+}
+
 /// Whether `tag` is written as a language tag is, such as `en` or `pt-BR`. It
 /// is checked for its shape only: two or three letters, then parts of one to
 /// eight letters or digits, each after a hyphen.
@@ -57,4 +575,11 @@ priv fn is_date(value: str) -> bool {
 /// The number that the two digits at `at` are.
 priv fn two_digits(text: [u8], at: u64) -> u64 {
     (text[at] - '0').to_u64() * 10 + (text[at + 1] - '0').to_u64()
+}
+
+/// Whether `target` starts with the scheme of an address, such as `mailto:`.
+priv fn target_has_scheme(target: str) -> bool {
+    let scheme: [u8] = target[..target.find(":") ?? 0]
+    !scheme.is_empty() && std.text.is_ascii_alpha(scheme[0])
+        && scheme.all { b => std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-' }
 }
