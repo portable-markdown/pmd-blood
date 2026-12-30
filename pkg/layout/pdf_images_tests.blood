@@ -1,0 +1,153 @@
+namespace pmd.layout
+
+priv fn png_image(name: str) -> Image needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = pmd.testing.read("pkg/layout/images/$name.png")?
+    Image { id: name.clone(), media_type: "image/png", bytes, width: 0, height: 0 }
+}
+
+/// A PDF file with an image in it.
+priv struct WrittenImage {
+    /// The file as text: its dictionaries can be read.
+    text: str
+    /// Its streams as they were before they were compressed.
+    streams: Vec<Vec<u8>>
+}
+
+priv fn written_image(image: Image) -> WrittenImage fails { pmd.Error, std.NotFound } {
+    let objects = PdfObjects {}
+    let id = write_image(mut objects, image)?
+    // The image comes after its mask.
+    assert id == objects.bodies.len()
+    let pdf = pdf_finish(move objects, 1, 1)
+    WrittenImage { text: std.text.from_utf8_lossy(pdf), streams: pdf_streams(pdf)? }
+}
+
+/// One number for each pixel of an image, row after row.
+priv fn of_pixels(width: u64, height: u64, of: (u64, u64) -> u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for y in 0..height {
+        for x in 0..width { out.push(of(x, y)) }
+    }
+    out
+}
+
+/// How opaque the pixels of the test images are.
+priv fn image_opacity() -> Vec<u8> {
+    [part.to_u8() for part in of_pixels(11, 9, { x, y => x * 40 + y * 20 })]
+}
+
+/// The colours of the pixels of the test images.
+priv fn image_colors() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0u64..9 {
+        for x in 0u64..11 {
+            out.push((x * 29 + y * 3).to_u8())
+            out.push((y * 31 + x).to_u8())
+            out.push((x * y * 7).to_u8())
+        }
+    }
+    out
+}
+
+/// Numbers of two bytes.
+priv fn wide_numbers(numbers: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for number in numbers { out.push_u16_be(number.to_u16()) }
+    out
+}
+
+/// Rows of pixels that are smaller than a byte, each row from a whole byte.
+priv fn small_pixels(width: u64, height: u64, bits: u64, of: (u64, u64) -> u64) -> Vec<u8> {
+    let stride = (width * bits + 7) / 8
+    let rows: Vec<u8> = Vec.filled(stride * height, 0)
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * stride + x * bits / 8
+            rows[at] = rows[at] | (of(x, y) << (8 - bits - x * bits % 8)).to_u8()
+        }
+    }
+    rows
+}
+
+test "a png image keeps how opaque its pixels are" {
+    provide { std.sys.SystemFs } {
+        for name in ["rgba", "rgba-interlaced"] {
+            let pdf = written_image(png_image(name)?)?
+            assert pdf.text.contains("/Width 11 /Height 9 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 1 0 R")
+            assert pdf.text.contains("/Width 11 /Height 9 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter")
+            assert pdf.streams == [image_opacity(), image_colors()]
+        }
+
+        // Numbers of two bytes stay as they are.
+        let pdf = written_image(png_image("graya16-interlaced")?)?
+        assert pdf.text.count("/ColorSpace /DeviceGray /BitsPerComponent 16") == 2
+        let gray = wide_numbers(of_pixels(5, 6, { x, y => x * 4099 + y * 257 }))
+        let opacity = wide_numbers(of_pixels(5, 6, { x, y => x * 9000 + y * 5000 }))
+        assert pdf.streams == [opacity, gray]
+
+        // The colours of a palette are opaque or not, one by one.
+        for name in ["palette", "palette-interlaced"] {
+            let pdf = written_image(png_image(name)?)?
+            assert pdf.text.contains("/ColorSpace [/Indexed /DeviceRGB 3 <FF000000FF000000FFFFFFFF>] /BitsPerComponent 2 /SMask 1 0 R")
+            assert pdf.text.contains("/ColorSpace /DeviceGray /BitsPerComponent 8 ")
+            let shown: [u8; 4] = [0, 128, 255, 255]
+            let opacity = [shown[index] for index in of_pixels(7, 5, { x, y => (x + 2 * y) % 4 })]
+            let indexes = small_pixels(7, 5, 2, { x, y => (x + 2 * y) % 4 })
+            assert pdf.streams == [opacity, indexes]
+        }
+
+        // One colour that is see-through is named, and the rows stay as the
+        // PNG file compressed them.
+        let pdf = written_image(png_image("rgb-key")?)?
+        assert pdf.text.contains("/Mask [32 32 32 32 7 7 ] /Filter /FlateDecode /DecodeParms << /Predictor 15 ")
+        assert pdf.streams.len() == 1
+    }
+}
+
+test "an interlaced png image is put back in rows" {
+    provide { std.sys.SystemFs } {
+        let pdf = written_image(png_image("rgb-interlaced")?)?
+        assert !pdf.text.contains("/SMask") && !pdf.text.contains("/Predictor")
+        assert pdf.streams == [image_colors()]
+        let pdf = written_image(png_image("gray1-interlaced")?)?
+        assert pdf.text.contains("/Width 13 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter")
+        assert pdf.streams == [small_pixels(13, 10, 1, { x, y => (x ^ y) & 1 })]
+    }
+}
+
+/// The code of the error, if a PNG image with these bytes is not written.
+priv fn refusal_of(move bytes: Vec<u8>) -> Option<str> {
+    let image = Image { id: "picture", media_type: "image/png", bytes, width: 0, height: 0 }
+    let objects = PdfObjects {}
+    match try write_image(mut objects, image) {
+        .Ok(_) => .None
+        .Err(error) => .Some(error.code.clone())
+    }
+}
+
+test "a png image that cannot be read is an error" {
+    provide { std.sys.SystemFs } {
+        let good = png_image("rgba")?
+        assert refusal_of(good.bytes.clone()) == .None
+        // A kind of pixel that PNG does not have, a taller image than the
+        // file has rows for, and rows that are damaged.
+        let kind = good.bytes.clone()
+        kind[25] = 5
+        assert refusal_of(kind) == .Some("bad-image")
+        let taller = good.bytes.clone()
+        taller[23] = 10
+        assert refusal_of(taller) == .Some("bad-image")
+        let damaged = good.bytes.clone()
+        damaged[60] = damaged[60] ^ 0x55
+        assert refusal_of(damaged) == .Some("bad-image")
+        assert refusal_of(good.bytes[..40].to_vec()) == .Some("bad-image")
+    }
+}
+
+test "a jpeg says how many colours it has" {
+    // Start of image, an application segment, then a frame of three components.
+    let jpeg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0, 0, 4, 1, 2]
+    jpeg.push_bytes([0xff, 0xc0, 0, 17, 8, 0, 16, 0, 32, 3])
+    assert jpeg_components(jpeg) == .Some(3)
+    assert jpeg_components(jpeg[..12]) == .None
+}

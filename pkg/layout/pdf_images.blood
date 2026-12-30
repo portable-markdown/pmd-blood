@@ -1,0 +1,320 @@
+/// The images of a PDF file. JPEG and PNG images are written as they are,
+/// and the shapes of an SVG image are drawn.
+namespace pmd.layout
+
+priv fn not_in_pdf(what: str) -> pmd.Error {
+    pmd.Error.new(0, "not-implemented", "PDF export: $what")
+}
+
+/// The size of a PNG image and what its pixels are made of.
+priv struct PngFile {
+    width: u32
+    height: u32
+    depth: u8
+    color_type: u8
+    interlaced: bool
+    palette: [u8]
+    /// The `tRNS` chunk: how opaque each colour of the palette is, or the one
+    /// colour that is see-through.
+    transparency: Option<[u8]>
+    /// The compressed rows, from every `IDAT` chunk.
+    data: Vec<u8>
+}
+
+priv fn read_png(bytes: [u8]) -> Option<PngFile> from { bytes } {
+    if bytes.len() < 33 { return .None }
+    let palette = bytes[..0]
+    let transparency: Option<[u8]> = .None
+    let data: Vec<u8> = []
+    let at: u64 = 8
+    while at + 4 <= bytes.len() {
+        let from = at + 8
+        let to = from + std.bytes.load_u32_be(bytes, at).to_u64()
+        if to > bytes.len() { return .None }
+        let kind = bytes[at + 4..from]
+        if kind == b"PLTE" { palette = bytes[from..to] }
+        if kind == b"tRNS" { transparency = .Some(bytes[from..to]) }
+        if kind == b"IDAT" { data.push_bytes(bytes[from..to]) }
+        at = to + 4
+    }
+    .Some(PngFile {
+        width: std.bytes.load_u32_be(bytes, 16)
+        height: std.bytes.load_u32_be(bytes, 20)
+        depth: bytes[24]
+        color_type: bytes[25]
+        interlaced: bytes[28] != 0
+        palette
+        transparency
+        data
+    })
+}
+
+/// A pass of an interlaced image: where its first pixel is, and how far
+/// apart its pixels are, across and down.
+@derive(Copy)
+priv struct PngPass { x: u64, y: u64, across: u64, down: u64 }
+
+priv const PNG_PASSES: [PngPass; 7] = [
+    PngPass { x: 0, y: 0, across: 8, down: 8 },
+    PngPass { x: 4, y: 0, across: 8, down: 8 },
+    PngPass { x: 0, y: 4, across: 4, down: 8 },
+    PngPass { x: 2, y: 0, across: 4, down: 4 },
+    PngPass { x: 0, y: 2, across: 2, down: 4 },
+    PngPass { x: 1, y: 0, across: 2, down: 2 },
+    PngPass { x: 0, y: 1, across: 1, down: 2 },
+]
+
+/// Takes the filter off a row of a PNG image. `step` is how many bytes
+/// before a byte the same part of the pixel before is. Gives `false` if
+/// there is no such filter.
+priv fn unfilter(filter: u8, mut row: [u8], above: [u8], step: u64) -> bool {
+    for at in 0..row.len() {
+        let up = above[at]
+        let left: u8 = 0
+        let corner: u8 = 0
+        if at >= step {
+            left = row[at - step]
+            corner = above[at - step]
+        }
+        let guess: u8 = match filter {
+            0 => 0
+            1 => left
+            2 => up
+            3 => ((left.to_u32() + up.to_u32()) / 2).to_u8()
+            4 => nearest(left, up, corner)
+            _ => return false
+        }
+        row[at] = row[at].wrapping_add(guess)
+    }
+    true
+}
+
+/// Which of the three is nearest to `left + up - corner`.
+priv fn nearest(left: u8, up: u8, corner: u8) -> u8 {
+    let (a, b, c) = (left.to_i32(), up.to_i32(), corner.to_i32())
+    let (pa, pb, pc) = ((b - c).abs(), (a - c).abs(), (a + b - 2 * c).abs())
+    if pa <= pb && pa <= pc { return left }
+    if pb <= pc { up } else { corner }
+}
+
+/// How many numbers make a pixel. `None` if the image has a kind of pixel
+/// that PNG does not have.
+priv fn PngFile.channels(png: PngFile) -> Option<u64> {
+    match png.color_type {
+        0 => if png.depth is 1 | 2 | 4 | 8 | 16 { .Some(1) } else { .None }
+        2 => if png.depth is 8 | 16 { .Some(3) } else { .None }
+        3 => if png.depth is 1 | 2 | 4 | 8 { .Some(1) } else { .None }
+        4 => if png.depth is 8 | 16 { .Some(2) } else { .None }
+        6 => if png.depth is 8 | 16 { .Some(4) } else { .None }
+        _ => .None
+    }
+}
+
+/// The pixels, row after row from the top: with no filter, with no
+/// interlacing, and each row from a whole byte.
+priv fn PngFile.rows(png: PngFile) -> Option<Vec<u8>> {
+    let bits = png.channels()? * png.depth.to_u64()
+    let (width, height) = (png.width.to_u64(), png.height.to_u64())
+    let stride = (width * bits + 7) / 8
+    let packed = pmd.flate.inflate(png.data)?
+    // An image cannot hold many more pixels than it has bytes for.
+    let size = (try stride.checked_mul(height)).ok()?
+    if size / 8 > packed.len() { return .None }
+    let out: Vec<u8> = Vec.filled(size, 0)
+    let step = std.num.max(bits / 8, 1)
+    let passes: Vec<PngPass> = if png.interlaced {
+        PNG_PASSES.to_vec()
+    } else {
+        [PngPass { x: 0, y: 0, across: 1, down: 1 }]
+    }
+    let at: u64 = 0
+    for pass in passes {
+        if pass.x >= width { continue }
+        let across = (width - pass.x + pass.across - 1) / pass.across
+        let length = (across * bits + 7) / 8
+        let above: Vec<u8> = Vec.filled(length, 0)
+        let y = pass.y
+        while y < height {
+            if at + 1 + length > packed.len() { return .None }
+            let row = packed[at + 1..at + 1 + length].to_vec()
+            if !unfilter(packed[at], mut row, above, step) { return .None }
+            at += 1 + length
+            let to = y * stride
+            if pass.across == 1 {
+                std.slice.copy_bytes(mut out[to..to + stride], row)
+            } else {
+                spread_pixels(mut out[to..to + stride], row, pass, across, bits)
+            }
+            above = move row
+            y += pass.down
+        }
+    }
+    if at == packed.len() { .Some(out) } else { .None }
+}
+
+/// Puts the pixels of a row of a pass in their places in a row of the image.
+priv fn spread_pixels(mut to: [u8], row: [u8], pass: PngPass, across: u64, bits: u64) {
+    let step = bits / 8
+    if step > 0 {
+        for index in 0..across {
+            let x = (pass.x + index * pass.across) * step
+            for part in 0..step { to[x + part] = row[index * step + part] }
+        }
+        return
+    }
+    for index in 0..across {
+        let from = index * bits
+        let pixel = row[from / 8].to_u64() >> (8 - bits - from % 8) & ((1 << bits) - 1)
+        let x = (pass.x + index * pass.across) * bits
+        to[x / 8] = to[x / 8] | (pixel << (8 - bits - x % 8)).to_u8()
+    }
+}
+
+/// How many colour components a JPEG image has: from its frame header.
+priv fn jpeg_components(bytes: [u8]) -> Option<u8> {
+    let at: u64 = 2
+    while at + 4 <= bytes.len() && bytes[at] == 0xff {
+        let marker = bytes[at + 1]
+        // A start of frame, but not the tables that share its range of markers.
+        if marker >= 0xc0 && marker <= 0xcf && !(marker is 0xc4 | 0xc8 | 0xcc) {
+            return if at + 9 < bytes.len() { .Some(bytes[at + 9]) } else { .None }
+        }
+        at += 2 + std.bytes.load_u16_be(bytes, at + 2).to_u64()
+    }
+    .None
+}
+
+/// Reads the shapes of an SVG image.
+priv fn read_drawing(image: Image) -> Drawing fails { pmd.Error } {
+    let id = image.id
+    let why = ""
+    match try std.bytes.to_str(image.bytes) {
+        .Err(_) => why = "it is not text"
+        .Ok(text) => match try read_svg(text) {
+            .Ok(drawing) => return drawing
+            .Err(.Bad(reason)) => why = reason
+            .Err(.Unsupported(what)) => fail not_in_pdf(
+                "asset `$id` is an SVG image with $what, and only shapes with plain colours are drawn",
+            )
+        }
+    }
+    fail pmd.Error.new(0, "bad-image", "asset `$id` cannot be read: $why")
+}
+
+/// Writes the shapes of an SVG image as an object the pages can paint.
+priv fn write_drawing(mut objects: PdfObjects, drawing: Drawing) -> u64 {
+    let states = ""
+    for index in 0..drawing.opacities.len() {
+        let opacity = drawing.opacities[index]
+        states.push("/G$index << /ca ${opacity.fill} /CA ${opacity.stroke} >> ")
+    }
+    let size = "${number_text(drawing.width, 4)} ${number_text(drawing.height, 4)}"
+    let entries = "/Type /XObject /Subtype /Form /BBox [0 0 $size]"
+    let dict = "$entries /Resources << /ExtGState << $states>> >>"
+    pdf_packed(mut objects, dict, without_space_after(drawing.content))
+}
+
+/// Writes an image of pixels as an object the pages can paint.
+priv fn write_image(mut objects: PdfObjects, image: Image) -> u64 fails { pmd.Error } {
+    let written = match image.media_type {
+        "image/jpeg" => write_jpeg(mut objects, image)
+        "image/png" => write_png(mut objects, image.bytes)
+        other => fail not_in_pdf(
+            "asset `${image.id}` is `$other`, and only JPEG, PNG and SVG images are written",
+        )
+    }
+    let .Some(id) = written else {
+        fail pmd.Error.new(0, "bad-image", "asset `${image.id}` cannot be read")
+    }
+    id
+}
+
+priv fn write_jpeg(mut objects: PdfObjects, image: Image) -> Option<u64> {
+    let space = match jpeg_components(image.bytes)? {
+        1 => "/DeviceGray"
+        3 => "/DeviceRGB"
+        // Four-colour JPEG files store their colours inverted.
+        4 => "/DeviceCMYK /Decode [1 0 1 0 1 0 1 0]"
+        _ => return .None
+    }
+    let size = "/Width ${image.width / 750} /Height ${image.height / 750}"
+    let entries = "/Type /XObject /Subtype /Image $size /ColorSpace $space"
+    let dict = "$entries /BitsPerComponent 8 /Filter /DCTDecode"
+    .Some(pdf_stream(mut objects, dict, image.bytes))
+}
+
+priv fn write_png(mut objects: PdfObjects, bytes: [u8]) -> Option<u64> {
+    let png = read_png(bytes)?
+    let channels = png.channels()?
+    let (width, height, depth) = (png.width.to_u64(), png.height.to_u64(), png.depth.to_u64())
+    let colors: u64 = if png.color_type is 2 | 6 { 3 } else { 1 }
+    let space = if colors == 3 { "/DeviceRGB" } else { "/DeviceGray" }
+    if png.color_type == 3 {
+        let last = std.num.max(png.palette.len() / 3, 1) - 1
+        space = "[/Indexed /DeviceRGB $last <${hex_bytes(png.palette)}>]"
+    }
+    let size = "/Type /XObject /Subtype /Image /Width $width /Height $height"
+    let dict = "$size /ColorSpace $space /BitsPerComponent $depth"
+    let opacity: Option<[u8]> = .None
+    if png.transparency is .Some(transparency) {
+        if png.color_type == 3 { opacity = .Some(transparency) }
+        // One colour is see-through, and the PDF names it.
+        if png.color_type is 0 | 2 {
+            dict.push(" /Mask [")
+            for part in 0..std.num.min(transparency.len() / 2, colors) {
+                let value = std.bytes.load_u16_be(transparency, 2 * part).to_u64()
+                value = value & ((1 << depth) - 1)
+                dict.push("$value $value ")
+            }
+            dict.push("]")
+        }
+    }
+    if !png.interlaced && channels == colors && opacity.is_none() {
+        // The rows are stored in the PDF as the PNG file compressed them.
+        let parms = "/Predictor 15 /Colors $colors /BitsPerComponent $depth /Columns $width"
+        dict.push(" /Filter /FlateDecode /DecodeParms << $parms >>")
+        return .Some(pdf_stream(mut objects, dict, png.data))
+    }
+    let rows = png.rows()?
+    // How opaque each pixel is goes in an image of its own.
+    let mask: Vec<u8> = []
+    let mask_depth = depth
+    if channels > colors {
+        let (color, pixel) = (colors * depth / 8, channels * depth / 8)
+        let kept: Vec<u8> = Vec.with_capacity(rows.len() / channels * colors)
+        mask.reserve(rows.len() / channels)
+        let at: u64 = 0
+        while at < rows.len() {
+            for part in at..at + color { kept.push(rows[part]) }
+            for part in at + color..at + pixel { mask.push(rows[part]) }
+            at += pixel
+        }
+        rows = kept
+    }
+    if opacity is .Some(opacity) {
+        let stride = (width * depth + 7) / 8
+        let row: u64 = 0
+        while row < rows.len() {
+            for x in 0..width {
+                let bit = x * depth
+                let index = rows[row + bit / 8].to_u64() >> (8 - depth - bit % 8)
+                index = index & ((1 << depth) - 1)
+                mask.push(if index < opacity.len() { opacity[index] } else { 255 })
+            }
+            row += stride
+        }
+        mask_depth = 8
+    }
+    if !mask.is_empty() {
+        let entries = "$size /ColorSpace /DeviceGray /BitsPerComponent $mask_depth"
+        dict.push(" /SMask ${pdf_packed(mut objects, entries, mask)} 0 R")
+    }
+    .Some(pdf_packed(mut objects, dict, rows))
+}
+
+/// The bytes as two hexadecimal digits each.
+priv fn hex_bytes(bytes: [u8]) -> str {
+    let out = std.text.Builder.with_capacity(2 * bytes.len())
+    for byte in bytes { out.push_hex(byte.to_u64(), 2, .Upper) }
+    out.finish()
+}
