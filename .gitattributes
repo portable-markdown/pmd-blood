@@ -3,3 +3,4 @@
 *.otf binary
 *.png binary
 *.jpg binary
+pkg/pmd/entity_names.blood linguist-generated

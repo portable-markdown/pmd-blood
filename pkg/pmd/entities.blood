@@ -1,0 +1,108 @@
+/// Characters written by name or by number, as `&copy;`, `&#169;` and
+/// `&#xA9;` are: section 3.3 of `SPEC.md`.
+///
+/// `entities.txt` holds the named characters of HTML, those whose name ends
+/// with a semicolon: on each line a name, then the code points that it stands
+/// for in hexadecimal. The lines are in the order of the bytes of the names.
+///
+/// They are from the HTML Standard,
+/// <https://html.spec.whatwg.org/multipage/named-characters.html>,
+/// copyright © WHATWG (Apple, Google, Mozilla, Microsoft), under the Creative
+/// Commons Attribution 4.0 International License.
+namespace pmd
+
+/// The longest name has this many characters.
+priv const LONGEST_NAME: u64 = 31
+
+/// The text that a character reference stands for, and the length of the
+/// reference in bytes.
+@derive(Eq, Show)
+priv struct Reference { text: str, len: u64 }
+
+/// The character reference that `s` starts with, where `s` starts with `&`.
+priv fn reference(s: str) -> Option<Reference> {
+    let b: [u8] = s
+    let len = b.len()
+    if len > 1 && b[1] == '#' {
+        // One to seven digits, or an `x` and one to six hexadecimal digits.
+        let hex = len > 2 && (b[2] == 'x' || b[2] == 'X')
+        let start: u64 = if hex { 3 } else { 2 }
+        let most: u64 = if hex { 6 } else { 7 }
+        let end = start
+        while end < len && end - start <= most
+            && (if hex { std.text.is_ascii_hexdigit(b[end]) } else { std.text.is_ascii_digit(b[end]) }) {
+            end += 1
+        }
+        if end == start || end - start > most || end >= len || b[end] != ';' { return .None }
+        let code = std.num.parse_u64_radix(s[start..end], if hex { 16 } else { 10 }) ?? 0
+        return .Some(Reference { text: std.text.from_scalar(scalar_or_replacement(code)), len: end + 1 })
+    }
+    let end: u64 = 1
+    while end < len && end <= LONGEST_NAME + 1 && std.text.is_ascii_alnum(b[end]) { end += 1 }
+    if end == 1 || end >= len || b[end] != ';' { return .None }
+    let text = named_character(s[1..end])?
+    .Some(Reference { text, len: end + 1 })
+}
+
+/// What is no character, and the character zero, are U+FFFD.
+priv fn scalar_or_replacement(code: u64) -> u32 {
+    if code == 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { return 0xfffd }
+    code.to_u32()
+}
+
+/// What the name stands for, if it is the name of a character of HTML.
+pub fn named_character(name: str) -> Option<str> {
+    let all: [u8] = ENTITY_NAMES
+    // Both are starts of lines.
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let start = low + (high - low) / 2
+        while start > low && all[start - 1] != '\n' { start -= 1 }
+        let space = start
+        while all[space] != ' ' { space += 1 }
+        let end = space
+        while all[end] != '\n' { end += 1 }
+        let key: view str = ENTITY_NAMES[start..space]
+        if key == name {
+            let text = ""
+            let codes = ENTITY_NAMES[space + 1..end].clone()
+            for code in codes.split(" ") {
+                std.text.push_scalar(mut text, (std.num.parse_u64_radix(code, 16) ?? 0).to_u32())
+            }
+            return .Some(text)
+        }
+        if key < name { low = end + 1 } else { high = start }
+    }
+    .None
+}
+
+/// `s` with each backslash escape and each character reference replaced by
+/// what it stands for, as in the info string of a code block.
+priv fn unescaped(s: str) -> str {
+    let b: [u8] = s
+    let out = std.text.Builder.new()
+    let at: u64 = 0
+    while at < b.len() {
+        let from = at
+        while at < b.len() && b[at] != '\\' && b[at] != '&' { at += 1 }
+        out.push_str(s[from..at])
+        if at >= b.len() { break }
+        if b[at] == '\\' {
+            if at + 1 < b.len() && is_ascii_punctuation(b[at + 1]) {
+                out.push_byte(b[at + 1])
+                at += 2
+            } else {
+                out.push_byte('\\')
+                at += 1
+            }
+        } else if reference(s[at..]) is .Some(found) {
+            out.push_str(found.text)
+            at += found.len
+        } else {
+            out.push_byte('&')
+            at += 1
+        }
+    }
+    out.finish()
+}

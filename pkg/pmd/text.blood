@@ -66,3 +66,7 @@ priv fn collect_text(inlines: [Inline], mut out: std.text.Builder) {
         }
     }
 }
+
+/// Whether `b` is a character of ASCII that is no letter, digit or white space
+/// and can be seen.
+priv fn is_ascii_punctuation(b: u8) -> bool { b > ' ' && b < 127 && !std.text.is_ascii_alnum(b) }

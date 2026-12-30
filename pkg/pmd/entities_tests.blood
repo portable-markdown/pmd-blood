@@ -1,0 +1,59 @@
+namespace pmd
+
+/// What a whole text that is one reference stands for.
+priv fn referred(s: str) -> Option<str> {
+    let found = reference(s)?
+    assert found.len == s.len()
+    .Some(found.text.clone())
+}
+
+test "the names are in order and each stands for text" {
+    let last = ""
+    let longest: u64 = 0
+    let count: u64 = 0
+    for line in std.text.lines(ENTITY_NAMES) {
+        let name = line[..line.find(" ") ?? 0].clone()
+        assert last < name
+        longest = std.num.max(longest, name.len())
+        let text = named_character(name) ?? ""
+        let chars = std.text.char_count(text)
+        assert chars == 1 || chars == 2
+        last = name
+        count += 1
+    }
+    assert count == 2125
+    assert longest == LONGEST_NAME
+    assert ENTITY_NAMES.ends_with("\n")
+}
+
+test "a character is written by name" {
+    assert referred("&copy;") == .Some("©")
+    assert referred("&amp;") == .Some("&")
+    assert referred("&nbsp;") == .Some("\u{a0}")
+    assert referred("&AElig;") == .Some("Æ")
+    assert referred("&zwnj;") == .Some("\u{200c}")
+    assert referred("&NotEqualTilde;") == .Some("\u{2242}\u{338}")
+    assert referred("&CounterClockwiseContourIntegral;") == .Some("∳")
+    // The case of a name counts, and so does its semicolon.
+    for none in ["&Copy;", "&copy", "&;", "&", "&x;", "&MadeUpEntity;", "&amp ;"] {
+        assert reference(none) == .None
+    }
+}
+
+test "a character is written by number" {
+    assert referred("&#169;") == .Some("©")
+    assert referred("&#xA9;") == .Some("©")
+    assert referred("&#Xa9;") == .Some("©")
+    assert referred("&#1234567;") == .Some("\u{fffd}")
+    assert referred("&#x10FFFF;") == .Some("\u{10ffff}")
+    assert referred("&#0;") == .Some("\u{fffd}")
+    assert referred("&#xD800;") == .Some("\u{fffd}")
+    for none in ["&#;", "&#x;", "&#12345678;", "&#x1234567;", "&#12", "&#abc;", "&#"] {
+        assert reference(none) == .None
+    }
+}
+
+test "escapes and references are replaced" {
+    assert unescaped(r"a\+b &amp; c\d &x; \") == r"a+b & c\d &x; \"
+    assert unescaped("f&ouml;&ouml;") == "föö"
+}
