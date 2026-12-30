@@ -815,7 +815,7 @@ test "many lines deep in or far in are read once" {
 }
 
 test "many attribute blocks that fail do not slow a row down" {
-    for piece in ["| {a=\"", "| {.a ", "| {a=\"x\" ", "| {"] {
+    for piece in ["| {a=\"", "| {.a ", "| {a=\"x\" ", "| {", "|{"] {
         let part = piece.clone()
         assert blocks_in_line(5_000, { n => "| a |\n|---|\n${part.repeat(n)}\n" })? == 1
     }

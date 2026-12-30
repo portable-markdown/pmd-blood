@@ -1,8 +1,8 @@
 namespace pmd
 
-priv fn is_attr_name(s: [u8]) -> bool {
-    !s.is_empty() && s.all { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' }
-}
+priv fn is_attr_name(s: [u8]) -> bool { !s.is_empty() && s.all { b => is_attr_name_byte(b) } }
+
+priv fn is_attr_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' }
 
 priv fn is_attr_key(s: [u8]) -> bool {
     !s.is_empty() && std.text.is_ascii_alpha(s[0])
@@ -32,9 +32,11 @@ priv fn parse_attrs_at(s: str) -> Option<AttrsAt> {
         while i < len && b[i] == ' ' { i += 1 }
         if i >= len { return .None }
         if b[i] == '}' { break }
+        // A word ends before the first character that no word has.
         let start = i
-        while i < len && b[i] != ' ' && b[i] != '=' && b[i] != '}' && b[i] != '\n' { i += 1 }
-        if i >= len { return .None }
+        if b[i] == '#' || b[i] == '.' { i += 1 }
+        while i < len && is_attr_name_byte(b[i]) { i += 1 }
+        if i >= len || (b[i] != ' ' && b[i] != '=' && b[i] != '}') { return .None }
         if b[i] == '=' {
             if !is_attr_key(b[start..i]) { return .None }
             let key = s[start..i].clone()
