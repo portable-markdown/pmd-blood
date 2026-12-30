@@ -6,6 +6,8 @@ namespace pmd.shape
 
 @derive(Default)
 priv struct ShapingData {
+    /// How far the pen moves for each glyph.
+    widths: PenMoves = PenMoves { start: 0, pairs: 0, bearings: 0 }
     /// The glyphs for characters with a selector in `cmap`, and those in `DMAP`
     /// that come before them.
     selectors: SelectorMap = SelectorMap {}
@@ -16,7 +18,8 @@ priv struct ShapingData {
 }
 
 priv fn shaping_data(font: Font) -> ShapingData {
-    let shaping = ShapingData.default()
+    let widths = pen_moves(font, b"HMTX", b"HHEA", b"hmtx", b"hhea")
+    let shaping = ShapingData { widths }
     if table_range(font, b"cmap") is .Some(range) {
         shaping.selectors = selector_map(font.data, range)
     }

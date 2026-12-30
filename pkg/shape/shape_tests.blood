@@ -1,0 +1,95 @@
+namespace pmd.shape
+
+/// A font that is built into the program.
+priv fn built_in_font(name: str) -> Font needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    Font.read(pmd.testing.read("pkg/compile/fonts/$name.ttf")?).get()?
+}
+
+/// The glyphs of a text, each as `glyph:cluster:advance:x:y`. The script is `-`
+/// for none, and the features are written as in a style.
+priv fn shaped(font: Font, script: str, features: str, text: str) -> str {
+    let b: [u8] = script
+    let tag: Option<[u8; 4]> = if script == "-" { .None } else { .Some([b[0], b[1], b[2], b[3]]) }
+    let out = ""
+    for g in shape(font, text, tag, features_in(features)) {
+        if out != "" { out.push(" ") }
+        out.push("${g.glyph}:${g.cluster}:${g.advance}:${g.x_offset}:${g.y_offset}")
+    }
+    out
+}
+
+test "characters become glyphs with their widths" {
+    provide { std.sys.SystemFs } {
+        let serif = built_in_font("serif-regular")?
+        assert shaped(serif, "Latn", "", "a b") == "66:0:563:0:0 1:1:260:0:0 67:2:614:0:0"
+        assert shaped(serif, "Latn", "", "") == ""
+        // A character without a glyph, of four bytes.
+        assert shaped(serif, "-", "", "\u{1d49c}a") == "0:0:600:0:0 66:4:563:0:0"
+    }
+}
+
+test "characters that belong together are one cluster" {
+    provide { std.sys.SystemFs } {
+        let mono = built_in_font("mono-regular")?
+        // A letter with two marks, of which the font has one with the letter.
+        assert shaped(mono, "-", "", "e\u{301}\u{323}x") == "168:0:600:0:0 0:0:600:0:0 89:5:600:0:0"
+        // The flag of a country, and half of one.
+        assert shaped(mono, "-", "", "\u{1f1ee}\u{1f1f9}\u{1f1eb}")
+            == "0:0:600:0:0 0:0:600:0:0 0:8:600:0:0"
+        // An emoji made of two, and one with a skin colour.
+        assert shaped(mono, "-", "", "\u{1f469}\u{200d}\u{1f4bb}a")
+            == "0:0:600:0:0 1:0:0:0:0 0:0:600:0:0 66:11:600:0:0"
+        assert shaped(mono, "-", "", "a\u{1f3fd}b") == "66:0:600:0:0 0:0:600:0:0 67:5:600:0:0"
+        assert shaped(mono, "-", "", "\u{ff76}\u{ff9e}") == "0:0:600:0:0 0:0:600:0:0"
+    }
+}
+
+test "spaces that a font does not have get their widths" {
+    provide { std.sys.SystemFs } {
+        // An em, a space of a digit, of a full stop, and a narrow one.
+        let serif = built_in_font("serif-regular")?
+        assert shaped(serif, "Latn", "", "a\u{2003}b\u{2007}c\u{2008}d\u{202f}")
+            == "66:0:563:0:0 1:1:1000:0:0 67:4:614:0:0 1:5:559:0:0 68:8:492:0:0 1:9:250:0:0 69:12:614:0:0 1:13:130:0:0"
+    }
+}
+
+test "characters that show nothing take no room" {
+    provide { std.sys.SystemFs } {
+        let serif = built_in_font("serif-regular")?
+        assert shaped(serif, "Latn", "", "a\u{ad}b\u{200b}c")
+            == "66:0:563:0:0 1:1:0:0:0 67:3:614:0:0 1:4:0:0:0 68:7:492:0:0"
+    }
+    // Without a space to show in their place they are left out.
+    assert shaped(font_of_chars("ab")?, "-", "", "a\u{200b}b") == "1:0:500:0:0 2:4:500:0:0"
+}
+
+/// Which of the features for fractions are on for each character: `f` for the
+/// whole, with `n` for the numerator, `d` for the denominator and `b` for both.
+priv fn fraction_parts(text: str) -> str {
+    let plan = ShapePlan { fraction_mask: 1, numerator_mask: 2, denominator_mask: 4 }
+    let b = shape_buffer(text)
+    read_text(mut b, 0)
+    mark_fractions(mut b, plan)
+    let out = ""
+    for info in b.info { out.push(match info.mask { 0 => "-", 1 => "f", 3 => "n", 5 => "d", _ => "b" }) }
+    out
+}
+
+test "digits on both sides of a slash are a fraction" {
+    assert fraction_parts("a12\u{2044}345 6") == "-nnfddd--"
+    assert fraction_parts("1\u{2044}2\u{2044}3") == "nfbfd"
+    assert fraction_parts("1\u{2044}a\u{2044}2") == "-----"
+    assert fraction_parts("1/2") == "---"
+}
+
+test "marks lose their widths" {
+    // Without tables a mark that has a width moves back by it.
+    let font = font_of_chars("a\u{489}\u{300}")?
+    let plan = shape_plan(font, .None, [])
+    let b = shape_buffer("a\u{300}\u{489}")
+    read_text(mut b, plan.global_mask)
+    classify_glyphs(mut b, font)
+    place_glyphs(mut b, font, plan)
+    let places = [(position.advance, position.x) for position in b.positions]
+    assert places == [(500, 0), (0, -500), (500, 0)]
+}

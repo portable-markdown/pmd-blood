@@ -1,0 +1,42 @@
+/// The widths of the spaces that a font does not have.
+///
+/// Unicode has spaces of many widths. A font that lacks one shows it with the
+/// glyph of the usual space, which then gets the width that it should have.
+namespace pmd.shape
+
+priv fn widen_missing_spaces(mut b: ShapeBuffer, font: Font) {
+    let em = font.units_per_em().to_i32()
+    for i in 0..b.info.len() {
+        let info = b.info[i]
+        if !(info.kind is .Space) || info.glyph_flags & GLYPH_LIGATED != 0 { continue }
+        match info.detail {
+            NO_SPACE | SPACE_PLAIN => {}
+            SPACE_FOUR_EIGHTEENTHS => b.positions[i].advance = em * 4 / 18
+            // As wide as a digit, or as a full stop.
+            SPACE_OF_DIGIT => {
+                if first_glyph_of(font, "0123456789") is .Some(glyph) {
+                    b.positions[i].advance = glyph_advance(font, glyph)
+                }
+            }
+            SPACE_OF_POINT => {
+                if first_glyph_of(font, ".,") is .Some(glyph) {
+                    b.positions[i].advance = glyph_advance(font, glyph)
+                }
+            }
+            SPACE_NARROW => b.positions[i].advance /= 2
+            // A part of an em, such as a third.
+            parts => {
+                let parts = parts.to_i32()
+                b.positions[i].advance = (em + parts / 2) / parts
+            }
+        }
+    }
+}
+
+/// The glyph of the first of these characters that the font has.
+priv fn first_glyph_of(font: Font, chars: str) -> Option<u32> {
+    for ch in chars.chars() {
+        if font.glyph(ch) is .Some(glyph) { return .Some(glyph) }
+    }
+    .None
+}

@@ -1,0 +1,10 @@
+/// How much room the glyphs take, in font units.
+namespace pmd.shape
+
+/// How far the pen moves on after a glyph.
+priv fn glyph_advance(font: Font, glyph: u32) -> i32 {
+    // Without widths every glyph has half an em.
+    if font.shaping.widths.pairs == 0 { return (font.units_per_em() / 2).to_i32() }
+    let (advance, _) = pen_move(font.data, font.shaping.widths, font.outlines.count, glyph)
+    advance
+}

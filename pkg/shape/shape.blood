@@ -1,0 +1,183 @@
+/// Turns a text into glyphs.
+///
+/// First the characters are made ready: what belongs together becomes one
+/// cluster, and each character is written in the way that the font knows. Then
+/// the font chooses other glyphs for some of them, and at last it places them.
+namespace pmd.shape
+
+/// One glyph of shaped text, in font units.
+@derive(Copy, Eq, Show)
+pub struct ShapedGlyph {
+    pub glyph: u32
+    /// The byte offset of the text that the glyph stands for.
+    pub cluster: u32
+    /// How far the pen moves on after the glyph.
+    pub advance: i32
+    /// Where the glyph is drawn, from the pen.
+    pub x_offset: i32
+    pub y_offset: i32
+}
+
+/// Shapes left-to-right text in one font. `script` is the four letters of
+/// ISO 15924 for the script of the text, if it has one.
+pub fn shape(font: Font, text: str, script: Option<[u8; 4]>, features: [Feature]) -> Vec<ShapedGlyph> {
+    let b = shape_buffer(text)
+    if b.info.len() == 0 { return [] }
+    let plan = shape_plan(font, script, features)
+    read_text(mut b, plan.global_mask)
+    normalize(mut b, font, !plan.shapes_jamo)
+    mark_fractions(mut b, plan)
+    classify_glyphs(mut b, font)
+    place_glyphs(mut b, font, plan)
+    hide_ignorables(mut b, font)
+    [shaped_glyph(b.info[i], b.positions[i]) for i in 0..b.info.len()]
+}
+
+priv fn shaped_glyph(info: GlyphInfo, position: GlyphPosition) -> ShapedGlyph {
+    ShapedGlyph {
+        glyph: info.glyph
+        cluster: info.cluster
+        advance: position.advance
+        x_offset: position.x
+        y_offset: position.y
+    }
+}
+
+/// Works out what the characters are, and makes one cluster of those that
+/// belong together, such as a letter and its marks.
+priv fn read_text(mut b: ShapeBuffer, mask: u32) {
+    let len = b.info.len()
+    let i: u64 = 0
+    while i < len {
+        let info = read_char(mut b, GlyphInfo { mask, ..b.info[i] })
+        let ch = info.ch
+        let continues = false
+        if ch < 0x80 {
+            // No character of ASCII continues another one.
+        } else if ch == 0x200d {
+            continues = true
+        } else if is_region_letter(ch) {
+            // The flag of a country is made of two letters.
+            continues = i > 0 && is_region_letter(b.info[i - 1].ch) && b.info[i - 1].char_flags & CHAR_CONTINUES == 0
+        } else {
+            continues = is_emoji_part(ch)
+        }
+        if ch == FRACTION_SLASH { b.has_fraction_slash = true }
+        b.info[i] = info
+        if continues { continue_char(mut b, i) }
+        i += 1
+        // A joiner makes one of the emoji before and after it.
+        if ch == 0x200d && i < len && is_pictograph(b.info[i].ch) {
+            b.info[i] = read_char(mut b, GlyphInfo { mask, ..b.info[i] })
+            continue_char(mut b, i)
+            i += 1
+        }
+    }
+    if !b.has_continuations { return }
+    let start: u64 = 0
+    while start < len {
+        let end = grapheme_end(b, start)
+        merge_clusters(mut b, start, end)
+        start = end
+    }
+}
+
+priv fn continue_char(mut b: ShapeBuffer, i: u64) {
+    b.info[i].char_flags |= CHAR_CONTINUES
+    b.has_continuations = true
+}
+
+priv const FRACTION_SLASH: u32 = 0x2044
+
+/// The letters that flags are written with.
+priv fn is_region_letter(ch: u32) -> bool { ch >= 0x1f1e6 && ch <= 0x1f1ff }
+
+/// Whether the character changes the one before it: the skin colours, the tags
+/// for the flags of regions, and the narrow voice marks of Katakana.
+priv fn is_emoji_part(ch: u32) -> bool {
+    ch >= 0x1f3fb && ch <= 0x1f3ff || ch >= 0xe0020 && ch <= 0xe007f || ch == 0xff9e || ch == 0xff9f
+}
+
+/// Turns on the features for fractions where digits stand on both sides of a
+/// fraction slash.
+priv fn mark_fractions(mut b: ShapeBuffer, plan: ShapePlan) {
+    let before = plan.numerator_mask | plan.fraction_mask
+    let after = plan.denominator_mask | plan.fraction_mask
+    if !b.has_fraction_slash || before == 0 || after == 0 { return }
+    let len = b.info.len()
+    let slash: u64 = 0
+    while slash < len {
+        if b.info[slash].ch != FRACTION_SLASH {
+            slash += 1
+            continue
+        }
+        let start = slash
+        while start > 0 && b.info[start - 1].kind is .Digit { start -= 1 }
+        let end = slash + 1
+        while end < len && b.info[end].kind is .Digit { end += 1 }
+        if start == slash || end == slash + 1 {
+            slash += 1
+            continue
+        }
+        count_joined(mut b, start, end)
+        for i in start..slash { b.info[i].mask |= before }
+        b.info[slash].mask |= plan.fraction_mask
+        for i in slash + 1..end { b.info[i].mask |= after }
+        slash = end
+    }
+}
+
+/// Works out which glyphs are letters, ligatures and marks. If the font does
+/// not say it, the characters tell.
+priv fn classify_glyphs(mut b: ShapeBuffer, font: Font) {
+    let has_classes = has_glyph_classes(font)
+    for i in 0..b.info.len() {
+        let info = b.info[i]
+        let props = glyph_props(font, info.glyph)
+        if !has_classes {
+            // Lookups pass over marks, but should see those that show nothing.
+            let is_mark = info.kind is .NonspacingMark && !is_ignorable(info)
+            props.flags = if is_mark { GLYPH_MARK } else { GLYPH_BASE }
+        }
+        info.glyph_flags = props.flags
+        info.mark_class = props.mark_class
+        info.ligature = 0
+        b.info[i] = info
+    }
+}
+
+priv fn place_glyphs(mut b: ShapeBuffer, font: Font, plan: ShapePlan) {
+    b.is_apart = false
+    b.positions = [GlyphPosition { advance: glyph_advance(font, info.glyph) } for info in b.info]
+    if b.has_missing_spaces { widen_missing_spaces(mut b, font) }
+    zero_widths(mut b, plan)
+}
+
+/// Takes the widths away from marks, and from glyphs that show nothing.
+priv fn zero_widths(mut b: ShapeBuffer, plan: ShapePlan) {
+    for i in 0..b.info.len() {
+        let info = b.info[i]
+        let position = b.positions[i]
+        if plan.zeroes_marks && is_mark_glyph(info) {
+            // Without a table that places marks, one stands over what is before
+            // it if it moves back by its width.
+            if plan.moves_zeroed_marks { position.x = position.x.saturating_sub(position.advance) }
+            position.advance = 0
+        }
+        if is_ignorable(info) {
+            position.advance = 0
+            position.x = 0
+        }
+        b.positions[i] = position
+    }
+}
+
+/// Shows the glyph of a space in place of characters that show nothing, or
+/// leaves them out if the font has no space.
+priv fn hide_ignorables(mut b: ShapeBuffer, font: Font) {
+    if !b.has_ignorables { return }
+    let .Some(space) = font.glyph(0x20) else { return delete_glyphs(mut b, is_ignorable) }
+    for i in 0..b.info.len() {
+        if is_ignorable(b.info[i]) { b.info[i].glyph = space }
+    }
+}
