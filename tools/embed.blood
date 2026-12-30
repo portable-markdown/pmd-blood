@@ -1,0 +1,67 @@
+/// Writes files as constants of a Blood file, since Blood has no way to
+/// include a file:
+///
+/// ```sh
+/// blood run tools/embed.blood -- OUT NAMESPACE text|bytes NAME=FILE...
+/// ```
+///
+/// With `text` a file is a `str`, and with `bytes` an array of `u8`. A name
+/// is private to its package if it starts with `priv:`.
+priv const HEX: str = "0123456789abcdef"
+
+priv fn write_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    let hex: [u8] = HEX
+    out.push_str("b\"")
+    for b in data {
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b >= ' ' && b < 127 {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\x")
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15).to_u64()])
+        }
+    }
+    out.push_str("\"")
+}
+
+/// A raw string keeps the text as it is, between marks that it does not hold.
+priv fn write_text(mut out: std.bytes.Bytes, text: str) {
+    let marks = "#"
+    while text.contains("\"$marks") { marks.push("#") }
+    out.push_str("r$marks\"")
+    out.push_str(text)
+    out.push_str("\"$marks")
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.eprintln("usage: embed.blood OUT NAMESPACE text|bytes NAME=FILE...")
+        return
+    }
+    let text = args[2] == "text"
+    let out = std.bytes.Bytes.new()
+    out.push_str("// Written by tools/embed.blood. Do not edit it: edit the files it names.\n")
+    out.push_str("namespace ${args[1]}\n")
+    for i in 3..args.len() {
+        let equals = args[i].find("=") ?? 0
+        let name: view str = args[i][..equals]
+        let path: view str = args[i][equals + 1..]
+        let hidden = name.starts_with("priv:")
+        let bare: view str = if hidden { name[5..] } else { name }
+        let data = std.sys.Fs.read(path)?
+        out.push_str("\n/// `$path`\n${if hidden { "priv" } else { "pub" }} const $bare: ")
+        if text {
+            out.push_str("str = ")
+            write_text(mut out, std.bytes.to_str(data)?)
+        } else {
+            out.push_str("[u8; ${data.len()}] = ")
+            write_bytes(mut out, data)
+        }
+        out.push_str("\n")
+    }
+    std.sys.Fs.write_atomic(args[0], out)?
+}
