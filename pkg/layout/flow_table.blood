@@ -1,0 +1,358 @@
+/// Tables: section 7.2 and 7.3 of `LAYOUT.md`.
+namespace pmd.layout
+
+/// One cell of a table, with its text shaped but not yet broken into lines.
+priv struct TableCell {
+    style: pmd.style.Style
+    text: Prepared
+    /// The least and the greatest width the cell wants, with its padding and borders.
+    min: i64
+    max: i64
+    /// How many columns and rows the cell takes.
+    columns: u64
+    rows: u64
+}
+
+/// One row of a table.
+priv struct GridRow {
+    /// The line of the file it is on.
+    line: u64
+    id: Option<str>
+    background: Option<pmd.Rgb>
+    /// One place for each column. A place that is part of another cell has none.
+    cells: Vec<Option<TableCell>>
+}
+
+/// Lays out a table. Each of its rows is one row of the column. `line` is
+/// where the table's element starts: its first row, or the directive around it.
+@overflow(wrap)
+priv fn flow_table(
+    mut flow: Flow,
+    line: u64,
+    style: pmd.style.Style,
+    area: Area,
+    table: pmd.Table,
+) fails { pmd.Error } {
+    if style.direction == .Rtl { fail right_to_left(line) }
+    // Comments about the rows, where a directive has its own on another line.
+    let pinned: Vec<u64> = []
+    if table.line != line {
+        let waiting = std.mem.take(mut flow.pinned)
+        take_notes(mut flow, table.line, true)?
+        pinned = std.mem.replace(mut flow.pinned, move waiting)
+    }
+    let limit = content_width(style, area)
+
+    let grid: Vec<GridRow> = Vec.with_capacity(table.head.len() + table.rows.len())
+    // What each cell covers, row by row, if any cell is joined to another.
+    match move table.spans()? {
+        .Some(spans) => {
+            for index in 0..table.head.len() {
+                grid.push(prepare_row(mut flow, table, "th", table.head[index], spans.head[index], limit)?)
+            }
+            for index in 0..table.rows.len() {
+                grid.push(prepare_row(mut flow, table, "td", table.rows[index], spans.rows[index], limit)?)
+            }
+        }
+        .None => {
+            for row in table.head { grid.push(prepare_row(mut flow, table, "th", row, [], limit)?) }
+            for row in table.rows { grid.push(prepare_row(mut flow, table, "td", row, [], limit)?) }
+        }
+    }
+    let found = grid_widths(grid, table.align.len(), limit, style.width != .Auto)
+    if found.overfull {
+        flow.warnings.push(pmd.Error.new(line, "overfull-line", "a table is wider than its block"))
+    }
+    if table.line != line { quotes_found(flow)? }
+
+    // The table's box is as wide as its columns. Its margins, and what it
+    // says about breaks, are around it and its caption together.
+    let columns_width: i64 = 0
+    for width in found.widths { columns_width += width }
+    let (start_edge, end_edge) = side_edges(style)
+    let around = style.clone()
+    around.width = .Length(start_edge + columns_width + end_edge)
+    around.padding = pmd.style.Sides.all(0i64)
+    around.border = pmd.style.Sides.all(Option<pmd.style.Border>.None)
+    around.background = .None
+    let sized = style.clone()
+    sized.width = .Length(columns_width)
+    sized.margin.start = .Some(0)
+    sized.margin.end = .Some(0)
+    sized.break_before = .Auto
+    sized.break_after = .Auto
+    sized.break_inside_avoid = false
+    sized.page_label = .None
+    // Section 8.5: a table has no columns of this kind.
+    around.column_count = 1
+    sized.column_count = 1
+
+    let open = open_box(mut flow, line, around, area)?
+    // Section 8.1: no cut falls between a caption and its table.
+    if table.caption is .Some(caption) && caption.above {
+        let above = flow_caption(mut flow, caption, open.inner)?
+        flow.margin = above.margin.bottom ?? 0
+        flow.after = std.num.max(flow.after, .Avoid)
+    }
+    flow.pinned.append_move(move pinned)
+    flow_grid(mut flow, table.line, sized, open.inner, table.head.len(), grid, found.widths)?
+    if table.caption is .Some(caption) && !caption.above {
+        let below = enter_plain(mut flow, "caption")
+        flow.cascade.leave()
+        flow.margin = below.margin.top ?? 0
+        flow.before = std.num.max(flow.before, .Avoid)
+        flow_caption(mut flow, caption, open.inner)?
+    }
+    close_box(mut flow, around, move open)
+}
+
+/// Lays out the caption of a table, in the element `caption`. Gives its style.
+priv fn flow_caption(mut flow: Flow, caption: pmd.Caption, area: Area) -> pmd.style.Style fails { pmd.Error } {
+    let line = caption.line
+    let style = enter_plain(mut flow, "caption")
+    take_notes(mut flow, line, true)?
+    let open = open_box(mut flow, line, style, area)?
+    flow_text(mut flow, line, style, open.inner, caption.content)?
+    close_box(mut flow, style, move open)
+    flow.cascade.leave()
+    quotes_found(flow)?
+    style
+}
+
+/// Prepares the cells of one row. `name` is the element of its cells, and
+/// `spans` what each covers, or empty if no cell of the table is joined to
+/// another.
+priv fn prepare_row(
+    mut flow: Flow,
+    table: pmd.Table,
+    name: str,
+    source: pmd.TableRow,
+    spans: [pmd.Span],
+    limit: i64,
+) -> GridRow fails { pmd.Error } {
+    let style = enter_element(mut flow, "tr", source.attrs)
+    let cells: Vec<Option<TableCell>> = Vec.with_capacity(source.cells.len())
+    for column in 0..source.cells.len() {
+        let span = if spans.is_empty() { pmd.Span { columns: 1, rows: 1 } } else { spans[column] }
+        if span.columns == 0 {
+            // The place is part of another cell.
+            cells.push(.None)
+            continue
+        }
+        let content: view pmd.Cell = source.cells[column]
+        let align = table.align[column]
+        let element = pmd.style.Element {
+            name: if column < table.header_columns { "th" } else { name }
+            id: .None
+            classes: []
+        }
+        let number: Option<view str> = .None
+        if column < table.columns.len() {
+            let declared: view pmd.Column = table.columns[column]
+            // A column of numbers aligns to the end unless the rows say otherwise.
+            if align == .None && declared.kind is .Number { .. } { align = .Right }
+            element.classes = declared.classes
+            // Header rows are text in every column.
+            if name == "td" { number = declared.number(content) }
+        }
+        let cell = try {
+            prepare_cell(mut flow, source.line, element, align, content.content, number, limit)?
+        } catch {
+            problem => fail problem_at(source.line, move problem)
+        }
+        cell.columns = span.columns.to_u64()
+        cell.rows = span.rows.to_u64()
+        cells.push(.Some(cell))
+    }
+    flow.cascade.leave()
+    GridRow { line: source.line, id: source.attrs.id.clone(), background: style.background, cells }
+}
+
+/// Prepares one cell: its text is shaped and measured, but not yet broken.
+@overflow(wrap)
+priv fn prepare_cell(
+    mut flow: Flow,
+    line: u64,
+    element: pmd.style.Element,
+    align: pmd.Align,
+    inlines: [pmd.Inline],
+    number: Option<view str>,
+    table_width: i64,
+) -> TableCell fails { Problem } {
+    // The column's alignment is a default that the style can override.
+    let hint: Option<pmd.style.TextAlign> = match align {
+        .None => .None
+        .Left => .Some(.Start)
+        .Center => .Some(.Center)
+        .Right => .Some(.End)
+    }
+    let style = flow.cascade.enter_aligned(element, hint)
+    flow.line = line
+    let (start, end) = side_edges(style)
+    let builder = new_para(false)
+    let root = add_span(mut builder, style, false, flow.fonts)
+    // Section 7.3: a number is shown with the marks of the cell's style.
+    let as_shown: Option<view str> = .None
+    let shown = ""
+    if number is .Some(written) {
+        shown = style.number_marks.show(written)
+        if shown != written { as_shown = number }
+    }
+    if as_shown.is_some() {
+        add_generated(mut builder, root, shown)
+    } else {
+        // Column widths are not known yet, so an image is sized against the table.
+        flow_inlines(mut flow, inlines, root, mut builder, table_width - start - end)?
+    }
+    let para = finish_para(move builder)
+    mark_quotes(mut flow, mut para, as_shown)?
+    flow.cascade.leave()
+    let text = prepare_para(move para, flow.fonts, mut flow.shaper)?
+    let wants = para_min_max(text, style.text_indent)
+    TableCell {
+        min: wants.min + start + end
+        max: std.num.max(wants.max, wants.min) + start + end
+        style
+        text
+        columns: 1
+        rows: 1
+    }
+}
+
+/// The widths of the columns of a table. Cells of one column say what it
+/// wants. Cells of several then widen their columns, in the order of the rows.
+priv fn grid_widths(grid: [GridRow], columns: u64, limit: i64, fill: bool) -> TableWidths {
+    let min: Vec<i64> = Vec.filled(columns, 0)
+    let max: Vec<i64> = Vec.filled(columns, 0)
+    for row in grid {
+        for column in 0..row.cells.len() {
+            if row.cells[column] is .Some(cell) && cell.columns == 1 {
+                min[column] = std.num.max(min[column], cell.min)
+                max[column] = std.num.max(max[column], cell.max)
+            }
+        }
+    }
+    for row in grid {
+        for column in 0..row.cells.len() {
+            if row.cells[column] is .Some(cell) && cell.columns > 1 {
+                widen_columns(mut min, column, cell.columns, cell.min)
+            }
+        }
+    }
+    for column in 0..columns { max[column] = std.num.max(max[column], min[column]) }
+    for row in grid {
+        for column in 0..row.cells.len() {
+            if row.cells[column] is .Some(cell) && cell.columns > 1 {
+                widen_columns(mut max, column, cell.columns, cell.max)
+            }
+        }
+    }
+    column_widths(min, max, limit, fill)
+}
+
+/// A cell of a table with its lines, before its rows have their heights.
+priv struct LaidCell {
+    /// The row and the column it starts in.
+    row: u64
+    column: u64
+    x: i64
+    width: i64
+    /// Its border and padding above its lines.
+    top: i64
+    height: i64
+    lines: Vec<LineBox>
+}
+
+/// Adds the rows of a table, in the table's own box.
+@overflow(wrap)
+priv fn flow_grid(
+    mut flow: Flow,
+    line: u64,
+    style: pmd.style.Style,
+    area: Area,
+    header_rows: u64,
+    grid: [GridRow],
+    widths: [i64],
+) fails { pmd.Error } {
+    let open = open_box(mut flow, line, style, area)?
+    // Each cell's lines, and the height of each row. A cell of one row
+    // makes its row as tall as it is. A cell of several rows then
+    // makes the last of them taller, if they are not tall enough.
+    let heights: Vec<i64> = Vec.filled(grid.len(), 0)
+    // The cells that end in each row, in the order of their columns.
+    let ending: Vec<Vec<LaidCell>> = [[] for _ in grid]
+    // Whether a cell takes both this row and the one before it.
+    let tied: Vec<bool> = Vec.filled(grid.len(), false)
+    for index in 0..grid.len() {
+        let x = open.inner.x
+        for column in 0..grid[index].cells.len() {
+            let start = x
+            x += widths[column]
+            let .Some(cell) = grid[index].cells[column] else { continue }
+            let width: i64 = 0
+            for each in widths[column..column + cell.columns] { width += each }
+            let (before, after) = side_edges(cell.style)
+            let top = border_width(cell.style.border.top) + cell.style.padding.top
+            let bottom = cell.style.padding.bottom + border_width(cell.style.border.bottom)
+            let room = width - before - after
+            let block = try {
+                para_lines(cell.text, cell.style, start + before, room, flow.fonts, flow.shaper)?
+            } catch {
+                problem => fail problem_at(grid[index].line, move problem)
+            }
+            let height = top + bottom
+            for text_line in block.lines { height += text_line.height }
+            if cell.rows == 1 { heights[index] = std.num.max(heights[index], height) }
+            let last = index + cell.rows - 1
+            for row in index + 1..last + 1 { tied[row] = true }
+            ending[last].push(LaidCell { row: index, column, x: start, width, top, height, lines: move block.lines })
+        }
+    }
+    for last in 0..grid.len() {
+        ending[last].sort_by_key { cell => cell.column }
+        for cell in ending[last] {
+            if cell.row < last {
+                let missing = cell.height
+                for row in cell.row..last + 1 { missing -= heights[row] }
+                heights[last] += std.num.max(missing, 0)
+            }
+        }
+    }
+
+    let header = RowRange { start: flow.rows.len(), end: flow.rows.len() + header_rows }
+    for index in 0..grid.len() {
+        let height = heights[index]
+        // A cell is painted with the last of its rows, over the rows
+        // above that one. Boxes go under all the text.
+        let items: Vec<Item> = []
+        if grid[index].id is .Some(id) {
+            // Section 4.1: a row's anchor is its top start corner.
+            items.push(.Anchor { x: open.inner.x, y: 0, id: id.clone() })
+        }
+        paint_box(mut items, open.inner, 0, height, grid[index].background, Borders {})
+        for cell in ending[index] {
+            let top: i64 = 0
+            for row in cell.row..index { top -= heights[row] }
+            if grid[cell.row].cells[cell.column] is .Some(source) {
+                let across = Area { x: cell.x, width: cell.width }
+                paint_box(mut items, across, top, height, source.style.background, borders_of(source.style))
+            }
+        }
+        for cell in move std.mem.take(mut ending[index]) {
+            let y = cell.top
+            for row in cell.row..index { y -= heights[row] }
+            items.push(.Part(.Cell { line: line_in_body(flow, grid[cell.row].line), cell: cell.column }))
+            for text_line in move cell.lines {
+                for item in move text_line.items { items.push(moved_item(move item, 0, y)) }
+                y += text_line.height
+            }
+        }
+
+        // A cut may fall between rows, but not between the header rows,
+        // between the last of them and the row after it, or inside a cell.
+        let inside: Option<bool> = if index > 0 { .Some(index > header_rows && !tied[index]) } else { .None }
+        let row = emit_row(mut flow, height, move items, inside)
+        if row < header.end { flow.rows[row].header = true } else { flow.rows[row].repeat = .Some(header) }
+    }
+    close_box(mut flow, style, move open)
+}
