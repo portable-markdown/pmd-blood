@@ -221,8 +221,11 @@ test "the parts of an accented glyph go by their names" {
     assert accented_with([2, 0, 34, 0, 0, 0, 125, 0, 0], "1000 charset")? == both
     // The letter has another name.
     assert accented_with([0, 0, 35, 0, 125], "1000 charset")? == ""
-    // Without a list the glyphs have the usual names, from the space on.
+    // Without a list the glyphs have the usual names, from the space on. The
+    // list is not looked at either after a wrong place for the programs.
     assert accented_with([], "")? == ""
+    let wrong = "30000 CharStrings 1000 charset"
+    assert accented_with([0, 0, 34, 0, 125], wrong)? == ""
 }
 
 test "a list has places of one to four bytes" {

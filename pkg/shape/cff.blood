@@ -121,6 +121,7 @@ priv fn program_glyphs(
     let programs: Option<CffIndex> = .None
     let names: u64 = 0
     let is_numbered = false
+    let has_names = true
     let private = TableRange { start: 0, end: 0 }
     let matrix: Option<ScaledMatrix> = .None
     let dicts: Option<CffIndex> = .None
@@ -128,9 +129,16 @@ priv fn program_glyphs(
     let reader = DictReader.default()
     while next_dict_entry(cff[top.start..top.end], mut reader) is .Some(entry) {
         match entry {
-            .Programs(at) => programs = last_cff_index(cff, at)
+            .Programs(at) => {
+                programs = last_cff_index(cff, at)
+                // Even if the programs are found later, the names are not.
+                if programs.is_none() { has_names = false }
+            }
             .Charset(at) => names = at
-            .Numbered => is_numbered = true
+            .Numbered => {
+                is_numbered = true
+                has_names = false
+            }
             .Private(range) => {
                 if range.end > cff.len() { return .None }
                 private = range
@@ -147,7 +155,7 @@ priv fn program_glyphs(
         table,
         programs: programs?,
         shared,
-        names: if is_numbered { 0 } else { usable_names(cff, names) },
+        names: if has_names { usable_names(cff, names) } else { 0 },
         matrix,
         units_per_em: units_per_em ?? own_units,
         dicts,
