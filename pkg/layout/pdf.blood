@@ -1,0 +1,525 @@
+/// Writes a layout as a PDF file, for readers who have no PMD viewer. The
+/// PDF is a copy of the pages, not part of the format.
+///
+/// The file is PDF 1.7. Its streams are compressed, and so are its other
+/// objects, which are packed into streams of objects: a program reads them
+/// through the table at the end of the file, and they are not text to look
+/// at.
+/// Text is set in the document's own fonts, glyph by glyph as layout placed
+/// them. Of each font the PDF holds the outlines of the glyphs in use, and
+/// the text those glyphs stand for, so the PDF can be searched and copied
+/// from.
+/// JPEG and PNG images are written as they are, and the shapes of an SVG
+/// image are drawn: see `drawing.blood` for the part of SVG that is read.
+/// Links work: one to an id goes to the place of that id, and one to a URL
+/// opens it. The headings of the body are the outline of the PDF, and the
+/// comments are its notes.
+/// The form fields can be filled in: each is a field of the PDF with the
+/// value of the form section, and it paints its value as the page would.
+/// Text that is typed into a field is in Helvetica, at the size and in the
+/// colour of the field.
+/// The PDF is tagged: it holds the body as a tree of headings, paragraphs,
+/// lists, tables, figures and links, and every piece of a page says which
+/// of these it is part of, or that it is decoration. See `tags.blood`.
+/// A passage in another language than the text around it says so, and the
+/// note of a comment is in the tree where the comment starts.
+namespace pmd.layout
+
+/// The pages of a PDF file while they are written, with what they tell of
+/// the rest of the file.
+priv struct PdfPages {
+    objects: PdfObjects
+    /// The height of a page: places are measured down it.
+    height: i64
+    /// The object that lists the fonts and images, for all pages.
+    resources: u64
+    fonts: Vec<FontUse>
+    /// The shapes of the images that are drawings.
+    drawings: Vec<Option<Drawing>>
+    tagger: Tagger
+    written: Vec<WrittenPage> = []
+    /// The place of each id of the body.
+    places: std.BTreeMap<str, str>
+    headings: Vec<HeadingPlace> = []
+    comments: Vec<pmd.Comment>
+    /// The first note of each comment.
+    noted: Vec<Option<FirstNote>>
+    /// What a note that paints nothing is drawn with.
+    blank: u64
+    /// The form fields in the order of their first boxes, and where each
+    /// name is among them.
+    form: Vec<FormField> = []
+    named: Map<str, u64>
+    /// What kind of field each name is, as the body says.
+    kinds: Map<str, str>
+    /// What paints the checks and choices of each size and colour.
+    marks: Map<(i64, i64, str), u64>
+}
+
+/// A page with its content and its links and notes, to be written when all
+/// the notes are known.
+priv struct WrittenPage { object: u64, content: u64, links: str }
+
+/// The first note of a comment, and the page it is on.
+priv struct FirstNote { page: u64, note: PdfNote }
+
+/// The page that is being written.
+priv struct OpenPage {
+    object: u64
+    content: PdfContent
+    links: str = ""
+    /// The places that the page has shown of each comment so far.
+    marked: std.BTreeMap<u64, Vec<PageBox>>
+    /// The items that a form field paints, and the page does not: what a
+    /// field shows of its value.
+    taken: Vec<bool>
+}
+
+/// Writes the pages as a PDF file. `doc` is the document that was laid out:
+/// its meta section gives the PDF its title, authors and language, and its
+/// assets give the fonts.
+pub fn Layout.pdf(layout: Layout, doc: pmd.Document) -> Vec<u8> fails { pmd.Error } {
+    let fonts = read_pdf_fonts(layout.fonts, doc)?
+    // The shapes of the images that are drawings, which say how large
+    // their units are on the page.
+    let drawings: Vec<Option<Drawing>> = Vec.with_capacity(layout.images.len())
+    for image in layout.images {
+        let is_drawing = image.media_type == "image/svg+xml"
+        drawings.push(if is_drawing { .Some(read_drawing(image)?) } else { .None })
+    }
+
+    let objects = PdfObjects {}
+    let catalog = pdf_reserve(mut objects)
+    let list = pdf_reserve(mut objects)
+    let info = pdf_reserve(mut objects)
+    let resources = pdf_reserve(mut objects)
+
+    // The pages come first, since they say which glyphs are in use.
+    let comments = doc.comment_list()
+    let blank: u64 = 0
+    if !comments.is_empty() {
+        blank = pdf_stream(mut objects, "/Type /XObject /Subtype /Form /BBox [0 0 0 0]", [])
+    }
+    let kinds: Map<str, str> = Map.new()
+    for field in doc.field_list() { kinds.insert(field.name.clone(), field.kind.clone()) }
+    let noted: Vec<Option<FirstNote>> = Vec.with_capacity(comments.len())
+    for _ in comments { noted.push(.None) }
+    let pages = PdfPages {
+        objects
+        height: layout.page.height
+        resources
+        fonts
+        drawings
+        tagger: Tagger {
+            tree: new_tag_tree(doc)
+            on: says_parts(layout.pages)
+            pages: layout.pages.len()
+            notes: std.BTreeMap.new()
+        }
+        places: std.BTreeMap.new()
+        comments
+        noted
+        blank
+        named: Map.new()
+        kinds
+        marks: Map.new()
+    }
+    for items in layout.pages { write_page(mut pages, doc, items) }
+    write_loose_notes(mut pages)
+    // The tree of the document, if anything of the pages is in it.
+    let page_objects: Vec<u64> = [page.object for page in pages.written]
+    let tagger = pages.tagger
+    let tree = write_tags(mut pages.objects, tagger.tree, page_objects, tagger.marked, tagger.held)
+    for index in 0..pages.written.len() {
+        let page = pages.written[index]
+        let size = "${pt(layout.page.width)} ${pt(layout.page.height)}"
+        let body = "<< /Type /Page /Parent $list 0 R /MediaBox [0 0 $size]"
+        body.push(" /Resources $resources 0 R /Contents ${page.content} 0 R")
+        if !page.links.is_empty() { body.push(" /Annots [${without_space_after(page.links)}]") }
+        // The content of a page says which element each piece of it is
+        // of, and a reader goes through its fields in that order.
+        if tree.is_some() { body.push(" /StructParents $index /Tabs /S") }
+        body.push(" >>")
+        pdf_set(mut pages.objects, page.object, body)
+    }
+
+    let font_list = ""
+    for index in 0..pages.fonts.len() {
+        // A face that no page uses is left out of the file.
+        if pages.fonts[index].used.is_empty() { continue }
+        let id = write_font(mut pages.objects, pages.fonts[index], layout.fonts.faces[index].asset)
+        font_list.push("/F$index $id 0 R ")
+    }
+    let image_list = ""
+    for index in 0..layout.images.len() {
+        let id = if pages.drawings[index] is .Some(drawing) {
+            write_drawing(mut pages.objects, drawing)
+        } else {
+            write_image(mut pages.objects, layout.images[index])?
+        }
+        image_list.push("/Im$index $id 0 R ")
+    }
+    let shared = "<< /Font << $font_list>> /XObject << $image_list>> >>"
+    pdf_set(mut pages.objects, resources, shared)
+    let kids = std.text.join(["$page 0 R" for page in page_objects], " ")
+    let listed = "<< /Type /Pages /Count ${page_objects.len()} /Kids [$kids] >>"
+    pdf_set(mut pages.objects, list, listed)
+
+    // Each page has its label as the document writes it.
+    let labels = ""
+    for index in 0..layout.labels.len() {
+        labels.push("$index << /P ${text_string(layout.labels[index])} >> ")
+    }
+    // An id of the document is a named destination of the PDF. The
+    // names are in the order of their bytes, as a name tree must be.
+    let names = ""
+    for (id, place) in pages.places.entries_cloned() { names.push("${text_string(id)} $place ") }
+    let entries = "/Type /Catalog /Pages $list 0 R /PageLabels << /Nums [$labels] >>"
+    entries.push(" /Names << /Dests << /Names [$names] >> >>")
+    // The headings of the document are its outline.
+    let headings = doc.heading_list()
+    if write_outline(mut pages.objects, headings, pages.headings) is .Some(root) {
+        entries.push(" /Outlines $root 0 R")
+    }
+    entries.push(write_form(mut pages.objects, pages.form, doc))
+    if tree is .Some(root) {
+        entries.push(" /MarkInfo << /Marked true >> /StructTreeRoot $root 0 R")
+    }
+    // A reader shows the title of a document that has one, not the
+    // name of its file.
+    if doc.meta_value("title").is_some() {
+        entries.push(" /ViewerPreferences << /DisplayDocTitle true >>")
+    }
+    if doc.meta_value("lang") is .Some(lang) { entries.push(" /Lang ${text_string(lang)}") }
+    pdf_set(mut pages.objects, catalog, "<< $entries >>")
+    pdf_set(mut pages.objects, info, "<< ${info_entries(doc)}/Producer (pmd) >>")
+    pdf_finish(move pages.objects, catalog, info)
+}
+
+/// The font of each face, with no glyph in use yet.
+priv fn read_pdf_fonts(fonts: Fonts, doc: pmd.Document) -> Vec<FontUse> fails { pmd.Error } {
+    let read: Vec<FontUse> = Vec.with_capacity(fonts.faces.len())
+    for face in fonts.faces {
+        let .Some(asset) = doc.asset(face.asset) else {
+            fail pmd.Error.new(0, "unknown-asset", "no asset has the id `${face.asset}`")
+        }
+        let font = read_font_use(asset.bytes()?, face.asset)?
+        if face.font.glyph(' ') is .Some(glyph) && glyph <= 0xFFFF {
+            font.space = .Some(glyph.to_u16())
+        }
+        read.push(font)
+    }
+    read
+}
+
+/// Whether the pages say which parts of the body their content is of.
+priv fn says_parts(pages: [Vec<Item>]) -> bool {
+    for items in pages {
+        for item in items {
+            if item is .Part(part) && part != .None { return true }
+        }
+    }
+    false
+}
+
+/// Writes the content of a page, its links and its notes.
+priv fn write_page(mut pages: PdfPages, doc: pmd.Document, items: [Item]) {
+    let page = OpenPage {
+        object: pdf_reserve(mut pages.objects)
+        content: new_content(pages.height)
+        marked: std.BTreeMap.new()
+        taken: Vec.filled(items.len(), false)
+    }
+    start_tagged_page(mut pages.tagger)
+    for index in 0..items.len() {
+        if !page.taken[index] { write_item(mut pages, mut page, doc, items, index) }
+    }
+    end_tagged_page(mut pages.tagger, mut page.content, mut pages.objects)
+    set_in_text(mut page.content, false)
+    let shown = page.content.out.finish()
+    let content = pdf_packed(mut pages.objects, "", without_space_after(shown))
+    let links = page.links.clone()
+    for (number, places) in page.marked.entries_cloned() {
+        if number >= pages.comments.len() { continue }
+        let entries = note_entries(number, pages.comments[number])
+        entries.push(next_key(pages.tagger))
+        let note = write_note(mut pages.objects, entries, places, pages.height, pages.blank)
+        tag_note(mut pages.tagger, number, tagged_page(pages.tagger), note.id)
+        links.push("${note.id} 0 R ")
+        if pages.noted[number].is_none() {
+            pages.noted[number] = .Some(FirstNote { page: pages.written.len(), note })
+        }
+    }
+    pages.written.push(WrittenPage { object: page.object, content, links })
+}
+
+@overflow(wrap)
+priv fn write_item(
+    mut pages: PdfPages,
+    mut page: OpenPage,
+    doc: pmd.Document,
+    items: [Item],
+    index: u64,
+) {
+    match items[index] {
+        .Rect { x, y, width, height, color } => {
+            enter_content(mut pages.tagger, mut page.content, .None)
+            draw_rect(mut page.content, PageBox { x, y, width, height }, color)
+        }
+        .Text(run) => {
+            start_comments(mut pages.tagger, run, mut page.content)
+            let elem = word_tag(mut pages.tagger, run)
+            enter_content(mut pages.tagger, mut page.content, elem)
+            let plain = note_glyphs(mut pages.fonts[run.face], run)
+            let space = space_after_word(mut pages.fonts[run.face], run, items[index + 1..])
+            draw_run(mut page.content, run, pages.fonts[run.face], plain, space)
+        }
+        .Image { x, y, width, height, image } => {
+            let place = PageBox { x, y, width, height }
+            let figure = tag_figure(mut pages.tagger, place, pages.height)
+            enter_content(mut pages.tagger, mut page.content, figure)
+            draw_image(mut page.content, place, image, pages.drawings[image])
+        }
+        .Anchor { x, y, id } => {
+            if pages.places.contains(id) { return }
+            pages.places.insert(id.clone(), pdf_place(page.object, x, pages.height - y))
+        }
+        .Link { x, y, width, height, target } => {
+            let .Some(action) = link_action(target) else { return }
+            // The link is written with its page, when its words are known.
+            let link = pdf_reserve(mut pages.objects)
+            let place = PageBox { x, y, width, height }
+            let rect = page_rect(place, pages.height)
+            let body = "<< /Type /Annot /Subtype /Link /Rect $rect /Border [0 0 0] $action"
+            tag_link(mut pages.tagger, place, target, link, body)
+            page.links.push("$link 0 R ")
+        }
+        .Heading { x, y, heading } => {
+            let place = pdf_place(page.object, x, pages.height - y)
+            pages.headings.push(HeadingPlace { heading, place })
+        }
+        .Comment { x, y, width, height, comment } => {
+            let place = PageBox { x, y, width, height }
+            let places = page.marked.remove(comment) ?? []
+            places.push(place)
+            page.marked.insert(comment, places)
+            await_comment(mut pages.tagger, comment, place)
+        }
+        .Part(part) => pages.tagger.leaf = tag_of_part(mut pages.tagger.tree, part)
+        .Lang(tag) => pages.tagger.lang = tag.clone()
+        .Field(box) => write_field_box(mut pages, mut page, doc, items, index, box)
+    }
+}
+
+/// A place of a page as a link of the PDF names it.
+priv fn pdf_place(page: u64, x: i64, top: i64) -> str {
+    "[$page 0 R /XYZ ${pt(x)} ${pt(top)} null]"
+}
+
+/// Writes the box of a form field. What the items after it show of its
+/// value is not on the page: the field paints it.
+priv fn write_field_box(
+    mut pages: PdfPages,
+    mut page: OpenPage,
+    doc: pmd.Document,
+    items: [Item],
+    index: u64,
+    box: FieldBox,
+) {
+    let place = PageBox { x: box.x, y: box.y, width: box.width, height: box.height }
+    let rect = page_rect(place, pages.height)
+    let object = pdf_reserve(mut pages.objects)
+    page.links.push("$object 0 R ")
+    let entries = "/Type /Annot /Subtype /Widget /Rect $rect /F 4 /P ${page.object} 0 R"
+    if pages.tagger.leaf is .Some(leaf) {
+        let elem = tag_child(mut pages.tagger.tree, leaf, "Form", "")
+        entries.push(" /StructParent ${hold_object(mut pages.tagger, elem, object)}")
+        pages.tagger.span = .None
+    }
+    let kind = if box.value.is_some() { "choice" } else { "field" }
+    if pages.kinds.get_view(box.name) is .Some(known) { kind = known.to_owned() }
+    let marks: Option<BoxMarks> = .None
+    if kind == "field" {
+        let painted = write_field_value(mut pages, mut page, doc, items, index, rect)
+        entries.push(" /AP << /N $painted 0 R >>")
+    } else {
+        if square_after(items, index, box) is .Some(at) { page.taken[at] = true }
+        // A reader that paints the box again draws a square: the letter
+        // `n` of its font of signs.
+        entries.push(" /MK << /CA (n) >>")
+        let filled = shared_mark(mut pages, box, .Some(box.color))
+        let empty = shared_mark(mut pages, box, .None)
+        marks = .Some(BoxMarks { filled, empty })
+    }
+    let field = pages.named.get_cloned(box.name) ?? pages.form.len()
+    if field == pages.form.len() {
+        let color = rgb_numbers(box.color)
+        let typed = if kind == "field" { "/Helv ${pt(box.size)}" } else { "/ZaDb 0" }
+        pages.named.insert(box.name.clone(), field)
+        pages.form.push(FormField {
+            kind
+            name: box.name.clone()
+            typed: "$typed Tf $color rg"
+            widgets: []
+        })
+    }
+    pages.form[field].widgets.push(Widget { object, entries, marks, option: box.value.clone() })
+}
+
+/// Writes what a `field` shows, from the words after its box.
+priv fn write_field_value(
+    mut pages: PdfPages,
+    mut page: OpenPage,
+    doc: pmd.Document,
+    items: [Item],
+    index: u64,
+    rect: str,
+) -> u64 {
+    let .Field(box) = items[index] else { return 0 }
+    let shown = new_content(pages.height)
+    for at in value_words(items[index + 1..], doc.form_value(box.name) ?? "") {
+        let .Text(run) = items[index + 1 + at] else { continue }
+        let plain = note_glyphs(mut pages.fonts[run.face], run)
+        draw_run(mut shown, run, pages.fonts[run.face], plain, .None)
+        page.taken[index + 1 + at] = true
+    }
+    set_in_text(mut shown, false)
+    let dict = "/Type /XObject /Subtype /Form /BBox $rect /Resources ${pages.resources} 0 R"
+    pdf_packed(mut pages.objects, dict, "/Tx BMC\nq\n${shown.out.finish()}Q\nEMC")
+}
+
+/// The square that fills in a check or a choice: the last of the rectangles
+/// after the box that is where the square is.
+@overflow(wrap)
+priv fn square_after(items: [Item], index: u64, box: FieldBox) -> Option<u64> {
+    let inset = pmd.style.mul_div_round(box.width, 1, 4)
+    let side = box.width - 2 * inset
+    let (x, y) = (box.x + inset, box.y + inset)
+    let square: Item = .Rect { x, y, width: side, height: side, color: box.color }
+    let found: Option<u64> = .None
+    for at in index + 1..items.len() {
+        if !(items[at] is .Rect { .. }) { break }
+        if items[at] == square { found = .Some(at) }
+    }
+    found
+}
+
+/// What paints the checks and choices of the size of this one, in a colour
+/// or as empty.
+priv fn shared_mark(mut pages: PdfPages, box: FieldBox, color: Option<pmd.Rgb>) -> u64 {
+    let key = (box.width, box.height, if color is .Some(rgb) { hex_color(rgb) } else { "" })
+    if pages.marks.get_cloned(key) is .Some(mark) { return mark }
+    let mark = write_mark(mut pages.objects, box.width, box.height, color)
+    pages.marks.insert(key, mark)
+    mark
+}
+
+/// Writes the comments that have no place of their own: a reply goes with
+/// the note it answers, and any other is a note at the top of the first page.
+@overflow(wrap)
+priv fn write_loose_notes(mut pages: PdfPages) {
+    // Without a page there is no place for a note.
+    if pages.written.is_empty() { return }
+    // The first comment with each id.
+    let ids: Map<str, u64> = Map.new()
+    for number in 0..pages.comments.len() {
+        if pages.comments[number].id is .Some(id) && !ids.contains(id) {
+            ids.insert(id.clone(), number)
+        }
+    }
+    let loose: i64 = 0
+    for number in loose_order(pages.comments, ids, pages.noted) {
+        let on: u64 = 0
+        let rect = ""
+        let looks = ""
+        if pages.comments[number].re is .Some(id) {
+            let .Some(answered) = ids.get_cloned(id) else { continue }
+            let .Some(first) = pages.noted[answered] else { continue }
+            on = first.page
+            rect = first.note.rect.clone()
+            looks = "/IRT ${first.note.id} 0 R /AP << /N ${pages.blank} 0 R >>"
+            tag_reply(mut pages.tagger, number, answered)
+        } else {
+            let top = pages.height - 8000 - 22_000 * loose
+            loose += 1
+            rect = "[8 ${pt(top - 20_000)} 28 ${pt(top)}]"
+            looks = "/Name /Comment $NOTE_COLOR"
+        }
+        let entries = note_entries(number, pages.comments[number])
+        entries.push(next_key(pages.tagger))
+        let body = "<< /Type /Annot /Subtype /Text /Rect $rect $looks$entries >>"
+        let id = pdf_add(mut pages.objects, body)
+        tag_note(mut pages.tagger, number, on, id)
+        pages.written[on].links.push("$id 0 R ")
+        pages.noted[number] = .Some(FirstNote { page: on, note: PdfNote { id, rect } })
+    }
+}
+
+/// The comments that no page shows, in the order in which their notes are
+/// written. A reply comes after the comment it answers, wherever that is in
+/// the document: the comments are gone through in turns, and a reply to a
+/// comment further down has to wait for the next turn. Replies that answer
+/// each other in a circle have no turn.
+priv fn loose_order(
+    comments: [pmd.Comment],
+    ids: Map<str, u64>,
+    noted: [Option<FirstNote>],
+) -> Vec<u64> {
+    let replies: Vec<Vec<u64>> = Vec.filled(comments.len(), [])
+    // The turn and the number of each comment that has a turn. Those that a
+    // page shows have a note before the first one.
+    let turns: Vec<(u64, u64)> = []
+    for number in 0..comments.len() {
+        if noted[number].is_some() {
+            turns.push((0, number))
+        } else if comments[number].re is .Some(id) {
+            if ids.get_cloned(id) is .Some(answered) { replies[answered].push(number) }
+        } else {
+            turns.push((1, number))
+        }
+    }
+    let at: u64 = 0
+    while at < turns.len() {
+        let (turn, number) = turns[at]
+        for reply in replies[number] {
+            let waits = turn == 0 || reply < number
+            turns.push((if waits { turn + 1 } else { turn }, reply))
+        }
+        at += 1
+    }
+    turns.sort()
+    [number for (turn, number) in turns if turn > 0]
+}
+
+/// Writes the form, if the pages have one, and gives what the catalog says
+/// of it. Text that is typed into a field is in a font every reader has,
+/// since the fonts of the file have only the glyphs of its pages.
+priv fn write_form(mut objects: PdfObjects, fields: [FormField], doc: pmd.Document) -> str {
+    let roots = write_fields(mut objects, fields, doc)
+    if roots.is_empty() { return "" }
+    let font = "/Type /Font /Subtype /Type1 /BaseFont"
+    let typed = pdf_add(mut objects, "<< $font /Helvetica /Encoding /WinAnsiEncoding >>")
+    let signs = pdf_add(mut objects, "<< $font /ZapfDingbats >>")
+    let fonts = "<< /Font << /Helv $typed 0 R /ZaDb $signs 0 R >> >>"
+    let list = without_space_after(roots)
+    " /AcroForm << /Fields [$list] /DR $fonts /DA (/Helv 0 Tf 0 g) >>"
+}
+
+/// What the PDF says of the document, from its meta section.
+priv fn info_entries(doc: pmd.Document) -> str {
+    let entries = ""
+    for (key, name) in [
+        ("title", "Title"),
+        ("author", "Author"),
+        ("subject", "Subject"),
+        ("keyword", "Keywords"),
+    ] {
+        let values: Vec<str> = [pair.value.clone() for pair in doc.meta if pair.key == key]
+        if values.is_empty() { continue }
+        entries.push("/$name ${text_string(std.text.join(values, ", "))} ")
+    }
+    if doc.meta_value("date") is .Some(date) {
+        entries.push("/CreationDate (${pdf_date(date)}) ")
+    }
+    entries
+}

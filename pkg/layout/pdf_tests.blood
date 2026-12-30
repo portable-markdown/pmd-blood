@@ -1,0 +1,183 @@
+namespace pmd.layout
+
+test "streams are compressed and read back as they were" {
+    provide { std.sys.SystemFs } {
+        let doc = pmd.parse(pmd.testing.read_text("spec/samples/invoice.pmd")?)?
+        let laid_out = layout(doc)?
+        let pdf = laid_out.pdf(doc)?
+        let streams = pdf_streams(pdf)?
+        // What the page paints, then a font file and a map to text for each
+        // of three fonts.
+        assert streams.len() == 1 + 3 * 2
+        let content = streams[0][..].to_str()?
+        assert content.contains(" Tf\n") && content.ends_with("ET\nEMC")
+        let fonts: u64 = 0
+        let maps: u64 = 0
+        let ligature = false
+        let held: u64 = 0
+        for stream in streams {
+            held += stream.len()
+            if stream[..].starts_with([0, 1, 0, 0]) {
+                fonts += 1
+                assert text_place(pdf, "/Length1 ${stream.len()} ").is_some()
+            }
+            let .Ok(text) = try stream[..].to_str() else { continue }
+            if !text.contains("beginbfchar\n") { continue }
+            maps += 1
+            // A ligature stands for its letters.
+            if text.contains("> <00660069>\n") { ligature = true }
+        }
+        assert fonts == 3 && maps == 3 && ligature
+        // The file is smaller than what its streams hold.
+        assert pdf.len() * 10 < held * 6
+    }
+}
+
+test "the content of a page is marked with what it is" {
+    provide { std.sys.SystemFs } {
+        let doc = pmd.parse(pmd.testing.read_text("spec/samples/report.pmd")?)?
+        let laid_out = layout(doc)?
+        let streams = pdf_streams(laid_out.pdf(doc)?)?
+        let first = streams.find_index({ stream => stream[..].starts_with(b"/Artifact") }).get()?
+        let page = streams[first][..].to_str()?
+        for part in [
+            // The first thing of the page is the title, and what is painted
+            // before it says nothing.
+            "/Artifact BMC\n",
+            "/H1 << /MCID 0 >> BDC\nBT\n",
+            "/P << /MCID 1 >> BDC\n",
+            // The paragraph goes on after the note of a comment on it.
+            "/P << /MCID 2 >> BDC\n",
+            "/Link << /MCID 3 >> BDC\n",
+            "/TH << /MCID ",
+            "/TD << /MCID ",
+            "/Lbl << /MCID ",
+            "/Figure << /MCID ",
+        ] {
+            assert page.contains(part)
+        }
+        // Everything that is painted is in marked content, and a piece of
+        // marked content is whole inside a text object or whole outside one.
+        let depth: i64 = 0
+        let text: Option<i64> = .None
+        for line in std.text.lines(page) {
+            if line == "BT" {
+                text = .Some(depth)
+            } else if line == "ET" {
+                assert text == .Some(depth)
+                text = .None
+            } else if line == "EMC" {
+                depth -= 1
+            } else if line.ends_with(" BDC") || line.ends_with(" BMC") {
+                depth += 1
+            } else {
+                assert depth > 0
+            }
+            assert depth > 0 || line == "EMC"
+        }
+        assert depth == 0 && text == .None
+        // The numbers of a page count up from zero.
+        let marks = page.count(" << /MCID ")
+        assert page.contains("<< /MCID ${marks - 1} >> BDC")
+        assert !page.contains("<< /MCID $marks >> BDC")
+    }
+}
+
+test "the value of a field is painted by the field and not by the page" {
+    provide { std.sys.SystemFs } {
+        let doc = pmd.parse(pmd.testing.read_text("spec/samples/form.pmd")?)?
+        let laid_out = layout(doc)?
+        let streams: Vec<str> = [
+            std.text.from_utf8_lossy(stream) for stream in pdf_streams(laid_out.pdf(doc)?)?
+        ]
+        // The four fields of text: two have a value, of three words in all.
+        let fields: Vec<u64> = []
+        for stream in streams {
+            if !stream.starts_with("/Tx BMC\nq\n") { continue }
+            assert stream.ends_with("Q\nEMC")
+            fields.push(stream.count("] TJ\n"))
+        }
+        assert fields == [2, 1, 0, 0]
+        // Every other word is on the page, and no word is in both places.
+        let runs: u64 = 0
+        for items in laid_out.pages {
+            for item in items {
+                if item is .Text(_) { runs += 1 }
+            }
+        }
+        let first = streams.find_index({ stream =>
+            stream.contains("BT\n") && !stream.starts_with("/Tx BMC\nq\n")
+        }).get()?
+        assert streams[first].count("] TJ\n") == runs - 3
+        // The square of the check and of the choice that are filled in is
+        // one drawing, which the page does not paint itself.
+        let square = "0.102 0.31 0.545 rg 2.25 2.25 4.5 4.5 re f"
+        let squares: Vec<u64> = [1 for stream in streams if stream == square]
+        assert squares.len() == 1
+        assert !streams[first].contains("4.5 4.5 re f")
+    }
+}
+
+/// The numbers of four comments in the order in which their notes are written.
+/// `answers` has the number of the comment that each one answers, if any, and
+/// 4 for one that is nowhere. `shown` says which of them a page shows.
+priv fn order_of_replies(answers: [Option<u64>], shown: [bool]) -> Vec<u64> {
+    let comments: Vec<pmd.Comment> = []
+    let ids: Map<str, u64> = Map.new()
+    let noted: Vec<Option<FirstNote>> = []
+    for number in 0..4 {
+        ids.insert("c$number", number)
+        comments.push(pmd.Comment {
+            line: 0
+            id: .Some("c$number")
+            by: .None
+            date: .None
+            at: .None
+            quote: .None
+            re: if answers[number] is .Some(other) { .Some("c$other") } else { .None }
+            content: []
+        })
+        let first = FirstNote { page: 0, note: PdfNote { id: 1, rect: "" } }
+        noted.push(if shown[number] { .Some(first) } else { .None })
+    }
+    loose_order(comments, ids, noted)
+}
+
+test "a reply is written after the comment it answers" {
+    let none = [false, false, false, false]
+    assert order_of_replies([.Some(1), .Some(2), .Some(3), .None], none) == [3, 2, 1, 0]
+    // The second is written in the same turn as the first, which it answers.
+    assert order_of_replies([.Some(3), .Some(0), .None, .Some(2)], none) == [2, 3, 0, 1]
+    // Two answer each other, and one itself.
+    assert order_of_replies([.Some(1), .Some(0), .Some(2), .None], none) == [3]
+
+    // The order is that of going through the comments until none is left to
+    // write, whatever they answer and wherever they are shown.
+    for case in 0..6 * 6 * 6 * 6 * 16 {
+        let answers: Vec<Option<u64>> = []
+        let done: Vec<bool> = []
+        let rest: u64 = case
+        for _ in 0..4 {
+            answers.push(if rest % 6 == 5 { .None } else { .Some(rest % 6) })
+            rest /= 6
+        }
+        for _ in 0..4 {
+            done.push(rest % 2 == 1)
+            rest /= 2
+        }
+        let order = order_of_replies(answers, done)
+        let expected: Vec<u64> = []
+        let found = true
+        while found {
+            found = false
+            for number in 0..4 {
+                if done[number] { continue }
+                if answers[number] is .Some(other) && (other == 4 || !done[other]) { continue }
+                done[number] = true
+                expected.push(number)
+                found = true
+            }
+        }
+        assert order == expected
+    }
+}
