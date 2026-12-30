@@ -29,14 +29,27 @@ priv fn table_of_lists(glyphs: [u32], lists: [str]) -> str {
 }
 
 /// A lookup for a made table: its type, its flags, the number of its set of
-/// marks and its one subtable.
-priv struct MadeLookup { lookup_type: u64, flags: u64 = 0, mark_set: u64 = 0, subtable: str }
+/// marks and its subtable, after which there can be another one.
+priv struct MadeLookup {
+    lookup_type: u64
+    flags: u64 = 0
+    mark_set: u64 = 0
+    subtable: str
+    other: str = ""
+}
 
 priv fn lookup_list(lookups: [MadeLookup]) -> str {
-    let parts = [
-        "${made.lookup_type} ${made.flags} 1 10 ${made.mark_set} | ${made.subtable}" for made in lookups
-    ]
-    set_of(parts)
+    let lists: Vec<str> = []
+    for made in lookups {
+        let start = "${made.lookup_type} ${made.flags}"
+        lists.push(if made.other == "" {
+            with_parts("$start 1 @0 ${made.mark_set}", [made.subtable.clone()])
+        } else {
+            let subtables = [made.subtable.clone(), made.other.clone()]
+            with_parts("$start 2 @0 @1 ${made.mark_set}", subtables)
+        })
+    }
+    set_of(lists)
 }
 
 /// A font with the lookups `gsub` and `gpos`, and with a table `GDEF` if there

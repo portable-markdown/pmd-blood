@@ -139,10 +139,12 @@ priv fn apply_rules(
         ahead[i] = .Some(numbers_ahead(table, numbers, info.glyph))
         place = next
     }
-    let least: u64 = if is_chained { 8 } else { 4 }
+    if !is_sure && numbers.kind is .Classes && ahead[0] is .Some(first) {
+        if !may_want(table, set, offsets, first.input, is_chained) { return false }
+    }
     for i in 0..offsets.count {
         let at = set + std.bytes.load_u16_be(table, offsets.at + 2 * i).to_u64()
-        if at + least > table.len() { continue }
+        if at + least_rule_len(is_chained) > table.len() { continue }
         let rule = context_rule(table, at, is_chained)
         if is_sure && ahead[0] is .Some(first) {
             if !fits_ahead(table, rule, first, ahead[1]) { continue }
@@ -157,6 +159,30 @@ priv fn apply_rules(
             after: row_of_numbers(numbers.kind, numbers.after, rule.after)
         }
         if apply_rule(source, mut b, mut state, rows, rule.records, is_chained) { return true }
+    }
+    false
+}
+
+/// How long a rule is that has no numbers and no records.
+priv fn least_rule_len(is_chained: bool) -> u64 { if is_chained { 8 } else { 4 } }
+
+/// Whether one of the rules may want the next glyph to be of this class. Of the
+/// classes only the last six bits are compared. That matters for a rule that is
+/// not whole, which does nothing for any glyphs once its set is in use.
+priv fn may_want(
+    table: [u8],
+    set: u64,
+    offsets: NumberList,
+    class: u32,
+    is_chained: bool,
+) -> bool {
+    for i in 0..offsets.count {
+        let at = set + std.bytes.load_u16_be(table, offsets.at + 2 * i).to_u64()
+        if at + least_rule_len(is_chained) > table.len() { return true }
+        let input = context_rule(table, at, is_chained).input
+        if input.count == 0 { return true }
+        let .Some(wanted) = number_at(table, input.at) else { return true }
+        if wanted & 63 == class.to_u64() & 63 { return true }
     }
     false
 }
