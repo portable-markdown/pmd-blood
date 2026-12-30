@@ -6,6 +6,7 @@ Package {
         Dep { name: "pmd.flate" }
         Dep { name: "pmd.shape" }
         Dep { name: "pmd.style" }
+        Dep { name: "pmd.unicode" }
     ]
     test_deps: [
         Dep { name: "pmd.testing" }

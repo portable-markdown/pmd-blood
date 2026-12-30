@@ -313,3 +313,406 @@ priv fn has_object(para: Para, range: TextRange) -> bool {
     let at = para.objects.view_of().partition_point({ object => object.at < range.start })
     at < para.objects.len() && para.objects[at].at < range.end
 }
+
+/// A string that was shaped.
+@derive(Copy)
+priv struct ShapedText {
+    face: u64
+    /// Where its glyphs start and end in the list of the shaper.
+    from: u64
+    to: u64
+    /// How far the pen has come after it, in font units.
+    advance: i64
+}
+
+/// A glyph of a string that was shaped, in font units.
+@derive(Copy)
+priv struct FontGlyph {
+    id: u32
+    /// Its position relative to the start of the string, `y` up.
+    x: i64
+    y: i64
+    /// The byte offset of the text it starts at, and how far the pen has
+    /// come when it is reached.
+    cluster: u32
+    pen: i64
+}
+
+/// The strings that were shaped with the same features, for text that looks
+/// for its characters in the same faces.
+priv struct TextFont {
+    features: Vec<pmd.shape.Feature>
+    /// For each string, its place in the list of the shaper.
+    strings: Map<str, u64>
+}
+
+/// Shapes strings and remembers the results, since words repeat. What was
+/// shaped stays in a list, and a [[pmd.layout.Prepared]] names it by its place.
+priv struct Shaper {
+    fonts: Vec<TextFont>
+    /// For the faces and the features of each font, its place in the list.
+    font_places: Map<str, u64>
+    shaped: Vec<ShapedText>
+    glyphs: Vec<FontGlyph>
+}
+
+priv fn new_shaper() -> Shaper { Shaper { fonts: [], font_places: Map.new(), shaped: [], glyphs: [] } }
+
+/// The script that decides how a string is shaped: that of its first letter.
+priv fn strong_script(ch: u32) -> Option<pmd.unicode.Script> {
+    let script = pmd.unicode.script_of(ch)
+    let weak = script == pmd.unicode.COMMON || script == pmd.unicode.INHERITED || script == pmd.unicode.UNKNOWN
+    if weak { .None } else { .Some(script) }
+}
+
+/// The scripts of section 6.2 that are implemented.
+priv const SCRIPTS: [pmd.unicode.Script; 11] = [
+    pmd.unicode.COMMON
+    pmd.unicode.INHERITED
+    pmd.unicode.LATIN
+    pmd.unicode.GREEK
+    pmd.unicode.CYRILLIC
+    pmd.unicode.ARMENIAN
+    pmd.unicode.GEORGIAN
+    pmd.unicode.HAN
+    pmd.unicode.HIRAGANA
+    pmd.unicode.KATAKANA
+    pmd.unicode.HANGUL
+]
+
+/// Checks a character against the scripts of section 6.2.
+priv fn check_script(ch: u32) fails { Problem } {
+    let script = pmd.unicode.script_of(ch)
+    if SCRIPTS.any({ known => known == script }) { return }
+    if script == pmd.unicode.HEBREW {
+        fail Problem { code: "not-implemented", message: "right-to-left text is not implemented yet" }
+    }
+    let shown = std.text.from_scalar(ch)
+    let code = std.text.fmt_hex_u64_upper(ch.to_u64(), 4)
+    let name = script.full_name()
+    fail Problem {
+        code: "unsupported-script"
+        message: "`$shown` (U+$code) is $name, which layout version 1 does not support"
+    }
+}
+
+/// The place in the shaper's list of the font with these faces, in order of
+/// preference, and these features. The characters of a recorded word may have
+/// no glyph in its face, so such words are kept apart.
+priv fn text_font(mut shaper: Shaper, recorded: bool, faces: [u64], features: [pmd.Feature]) -> u64 {
+    let key = std.text.Builder.new()
+    if recorded { key.push_str("recorded ") }
+    for face in faces {
+        key.push_u64(face)
+        key.push_byte(' ')
+    }
+    for feature in features {
+        key.push_byte('/')
+        key.push_u64(std.bytes.load_u32_be(feature.tag, 0).to_u64())
+        key.push_byte(' ')
+        key.push_u64(feature.value.to_u64())
+    }
+    let key = key.finish()
+    if shaper.font_places.lookup_str(key) is .Some(place) { return place }
+    let place = shaper.fonts.len()
+    let set = [pmd.shape.Feature { tag: feature.tag, value: feature.value } for feature in features]
+    shaper.fonts.push(TextFont { features: set, strings: Map.new() })
+    shaper.font_places.insert(key, place)
+    place
+}
+
+/// The place of a string that was shaped before in a font of the shaper.
+priv fn known_text(shaper: Shaper, font: u64, text: str) -> Option<u64> {
+    shaper.fonts[font].strings.lookup_str(text)
+}
+
+/// Shapes a string in a face, and gives its place in the shaper's list.
+priv fn shape_text(mut shaper: Shaper, fonts: Fonts, font: u64, face: u64, text: str) -> u64 {
+    if known_text(shaper, font, text) is .Some(place) { return place }
+    let script: Option<[u8; 4]> = .None
+    for ch in std.text.chars(text) {
+        if strong_script(ch) is .Some(strong) {
+            let name: [u8] = strong.short_name()
+            script = .Some([name[0], name[1], name[2], name[3]])
+            break
+        }
+    }
+    let glyphs = pmd.shape.shape(fonts.faces[face].font, text, script, shaper.fonts[font].features)
+    let from = shaper.glyphs.len()
+    let pen: i64 = 0
+    for glyph in glyphs {
+        shaper.glyphs.push(FontGlyph {
+            id: glyph.glyph
+            x: pen + glyph.x_offset.to_i64()
+            y: glyph.y_offset.to_i64()
+            cluster: glyph.cluster
+            pen
+        })
+        pen += glyph.advance.to_i64()
+    }
+    let place = shaper.shaped.len()
+    shaper.shaped.push(ShapedText { face, from, to: shaper.glyphs.len(), advance: pen })
+    shaper.fonts[font].strings.insert(text[..].clone(), place)
+    place
+}
+
+/// The glyphs of a word that a layout section records, shaped as layout
+/// shaped it.
+priv fn shape_word(mut shaper: Shaper, fonts: Fonts, run: TextRun) -> Vec<Glyph> fails { Problem } {
+    let font = text_font(mut shaper, true, [run.face], run.features)
+    if known_text(shaper, font, run.text) is .Some(place) { return placed_glyphs(shaper, place, run.size, fonts) }
+    for ch in std.text.chars(run.text) { check_script(ch)? }
+    let place = shape_text(mut shaper, fonts, font, run.face, run.text)
+    placed_glyphs(shaper, place, run.size, fonts)
+}
+
+/// The glyphs of a string at a font size, each placed from the start of the
+/// string: section 6.5.
+priv fn placed_glyphs(shaper: Shaper, place: u64, size: i64, fonts: Fonts) -> Vec<Glyph> {
+    let shaped = shaper.shaped[place]
+    let units_per_em = fonts.faces[shaped.face].units_per_em
+    [
+        Glyph {
+            id: glyph.id
+            x: font_length(glyph.x, size, units_per_em)
+            y: font_length(glyph.y, size, units_per_em)
+            cluster: glyph.cluster
+        }
+        for glyph in shaper.glyphs[shaped.from..shaped.to]
+    ]
+}
+
+/// How far along a string, in font units, the text at byte `offset` starts.
+/// An offset inside a ligature or another cluster gives the start of the
+/// next one.
+priv fn pen_at(shaper: Shaper, place: u64, offset: u64) -> i64 {
+    let shaped = shaper.shaped[place]
+    for glyph in shaper.glyphs[shaped.from..shaped.to] {
+        if glyph.cluster.to_u64() >= offset { return glyph.pen }
+    }
+    shaped.advance
+}
+
+/// What a shaping unit shows.
+@derive(Copy)
+priv enum UnitContent {
+    /// A string, by its place in the list of the shaper.
+    Glyphs(u64)
+    /// An inline box, by its place among those of the block.
+    Object(u64)
+}
+
+/// A shaping unit: text in one span, one face and one script. An inline box
+/// is a unit of its own.
+@derive(Copy)
+priv struct TextUnit {
+    span: u64
+    text: TextRange
+    content: UnitContent
+    width: i64
+}
+
+/// The text between two break opportunities.
+priv struct Segment {
+    /// Where the segment's text ends, spaces included.
+    end: u64
+    /// Where the spaces that end the segment start.
+    gap_at: u64
+    /// Where its units start and end in the list of the block.
+    from: u64
+    to: u64
+    /// Width without the trailing spaces.
+    width: i64
+    spaces: u64
+    space_width: i64
+    space_span: u64
+    /// The line must end after this segment.
+    forced: bool
+    /// Shown at the end of the line if it breaks at this segment's soft
+    /// hyphen.
+    hyphen: Option<TextUnit>
+}
+
+/// A block's text, shaped and cut into segments, ready to be measured and
+/// broken into lines of any width.
+priv struct Prepared {
+    para: Para
+    segments: Vec<Segment>
+    /// The units of all segments, in order.
+    units: Vec<TextUnit>
+}
+
+priv fn prepare_para(move para: Para, fonts: Fonts, mut shaper: Shaper) -> Prepared fails { Problem } {
+    let units: Vec<TextUnit> = []
+    let segments = cut_segments(para, fonts, mut shaper, mut units)?
+    Prepared { para, segments, units }
+}
+
+/// Cuts the text of a block where a line may end, and shapes it.
+@overflow(wrap)
+priv fn cut_segments(
+    para: Para,
+    fonts: Fonts,
+    mut shaper: Shaper,
+    mut units: Vec<TextUnit>,
+) -> Vec<Segment> fails { Problem } {
+    let segments: Vec<Segment> = []
+    let text: view str = para.text
+    let b: [u8] = text
+    // For each span, the place of its font in the list of the shaper.
+    let span_fonts: Vec<u64> = []
+    for span in para.spans { span_fonts.push(text_font(mut shaper, false, span.candidates, span.features)) }
+    let start: u64 = 0
+    // Text that layout makes is never broken (section 6.6).
+    let made: u64 = 0
+    for opportunity in pmd.unicode.line_breaks(text) {
+        let end = opportunity.at
+        while made < para.generated.len() && para.generated[made].end <= end { made += 1 }
+        let inside = made < para.generated.len() && para.generated[made].start < end
+        if inside && !opportunity.mandatory { continue }
+        let line_end = b[end - 1] == '\n'
+        let space_end = if line_end { end - 1 } else { end }
+        let gap_at = space_end
+        while gap_at > start && b[gap_at - 1] == ' ' { gap_at -= 1 }
+        let spaces = space_end - gap_at
+        let content: view str = text[start..gap_at]
+        let soft_hyphen = content.ends_with(SOFT_HYPHEN)
+        let content_end = if soft_hyphen { gap_at - SOFT_HYPHEN.len() } else { gap_at }
+
+        let from = units.len()
+        cut_units(para, TextRange { start, end: content_end }, span_fonts, fonts, mut shaper, mut units)?
+        let to = units.len()
+
+        let space_span = span_at(para, std.num.min(content_end, end - 1))
+        let space_width: i64 = 0
+        if spaces > 0 {
+            let shown = " ".repeat(spaces)
+            space_width = repeated_unit(para, space_span, shown, span_fonts, fonts, mut shaper)?.width
+        }
+        let hyphen: Option<TextUnit> = .None
+        if soft_hyphen {
+            let span = if to > from { units[to - 1].span } else { space_span }
+            hyphen = .Some(repeated_unit(para, span, "-", span_fonts, fonts, mut shaper)?)
+        }
+
+        let width: i64 = 0
+        for unit in units[from..to] { width += unit.width }
+        let forced = line_end || opportunity.mandatory
+        segments.push(Segment { end, gap_at, from, to, width, spaces, space_width, space_span, forced, hyphen })
+        start = end
+    }
+    segments
+}
+
+/// Cuts text that no line break is in into shaping units, and adds them to
+/// `units`.
+priv fn cut_units(
+    para: Para,
+    range: TextRange,
+    span_fonts: [u64],
+    fonts: Fonts,
+    mut shaper: Shaper,
+    mut units: Vec<TextUnit>,
+) fails { Problem } {
+    let text: view str = para.text
+    if range.start == range.end { return }
+    let change = change_at(para, range.start)
+    // Most words are in one span and were shaped before. Then they are one
+    // unit, and their characters are known to be in the font.
+    if change_end(para, change) >= range.end && !has_object(para, range) {
+        let span = para.changes[change].span
+        if known_text(shaper, span_fonts[span], text[range.start..range.end]) is .Some(place) {
+            units.push(glyph_unit(para, span, range, place, fonts, shaper))
+            return
+        }
+    }
+    // The unit being gathered.
+    let current: Option<OpenUnit> = .None
+    let at = range.start
+    while at < range.end {
+        let next = std.text.decode_char(text, at)
+        let after = at + next.len
+        let span = span_at(para, at)
+        if text.matches_at(at, OBJECT) && object_at(para, at) is .Some(object) {
+            if current is .Some(open) { units.push(close_unit(para, open, at, span_fonts, fonts, mut shaper)) }
+            current = .None
+            let width = para.objects[object].placed.width
+            units.push(TextUnit { span, text: TextRange { start: at, end: after }, content: .Object(object), width })
+            at = after
+            continue
+        }
+        check_script(next.c)?
+        let face = face_for_char(fonts, para.spans[span].candidates, para.spans[span].style, next.c)?
+        let script = strong_script(next.c)
+        let same = false
+        if current is .Some(open) {
+            same = open.span == span && open.face == face && (script == .None || open.script == .None || open.script == script)
+            if same {
+                if open.script == .None { current = .Some(OpenUnit { script, ..open }) }
+            } else {
+                units.push(close_unit(para, open, at, span_fonts, fonts, mut shaper))
+            }
+        }
+        if !same { current = .Some(OpenUnit { span, face, script, start: at }) }
+        at = after
+    }
+    if current is .Some(open) { units.push(close_unit(para, open, range.end, span_fonts, fonts, mut shaper)) }
+}
+
+/// A shaping unit being gathered: where it starts, and the script that its
+/// letters are in, if it has one yet.
+@derive(Copy)
+priv struct OpenUnit { span: u64, face: u64, script: Option<pmd.unicode.Script>, start: u64 }
+
+/// Shapes the text of a unit that ends at `end`.
+priv fn close_unit(
+    para: Para,
+    open: OpenUnit,
+    end: u64,
+    span_fonts: [u64],
+    fonts: Fonts,
+    mut shaper: Shaper,
+) -> TextUnit {
+    let range = TextRange { start: open.start, end }
+    let place = shape_text(mut shaper, fonts, span_fonts[open.span], open.face, shown_text(para, range))
+    glyph_unit(para, open.span, range, place, fonts, shaper)
+}
+
+/// Shapes `text`, which repeats one character, as a unit in a span.
+priv fn repeated_unit(
+    para: Para,
+    span: u64,
+    text: str,
+    span_fonts: [u64],
+    fonts: Fonts,
+    mut shaper: Shaper,
+) -> TextUnit fails { Problem } {
+    let nowhere = TextRange { start: 0, end: 0 }
+    let font = span_fonts[span]
+    if known_text(shaper, font, text) is .Some(place) { return glyph_unit(para, span, nowhere, place, fonts, shaper) }
+    let face = face_for_char(fonts, para.spans[span].candidates, para.spans[span].style, text.byte(0).to_u32())?
+    let place = shape_text(mut shaper, fonts, font, face, text)
+    glyph_unit(para, span, nowhere, place, fonts, shaper)
+}
+
+/// The unit that shows a string that was shaped.
+priv fn glyph_unit(para: Para, span: u64, text: TextRange, place: u64, fonts: Fonts, shaper: Shaper) -> TextUnit {
+    let shaped = shaper.shaped[place]
+    let units_per_em = fonts.faces[shaped.face].units_per_em
+    let width = font_length(shaped.advance, para.spans[span].style.font_size, units_per_em)
+    TextUnit { span, text, content: .Glyphs(place), width }
+}
+
+/// The text of a part of a block as it is shown: without its soft hyphens.
+priv fn shown_text(para: Para, range: TextRange) -> str {
+    let text: view str = para.text[range.start..range.end]
+    if !text.contains(SOFT_HYPHEN) { return text.to_owned() }
+    let shown = std.text.Builder.with_capacity(text.len())
+    let from: u64 = 0
+    while text.find_sub_in(from, text.len(), SOFT_HYPHEN) is .Some(at) {
+        shown.push_str(text[from..at])
+        from = at + SOFT_HYPHEN.len()
+    }
+    shown.push_str(text[from..])
+    shown.finish()
+}
