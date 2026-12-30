@@ -1,0 +1,38 @@
+namespace pmd.markdown
+
+/// A definition that links and images by reference name.
+@derive(Eq, Show)
+pub struct Definition {
+    /// The label as it is written.
+    pub label: str
+    pub target: str
+    pub title: Option<str>
+    /// The bytes of the source that it is written in.
+    pub start: u64
+    pub end: u64
+}
+
+/// The first definition of each label.
+@derive(Default)
+pub struct Definitions {
+    priv list: Vec<Definition> = []
+    /// The index in `list` of the definition of each folded label.
+    priv by_label: std.BTreeMap<str, u64> = std.BTreeMap.new()
+}
+
+/// The definition of a label. Labels that differ only in case are the same.
+pub fn Definitions.get(definitions: Definitions, label: str) -> Option<view Definition> {
+    let at = definitions.by_label.get_view(fold_label(label))?
+    .Some(definitions.list[at])
+}
+
+/// The definitions, in the order they are written.
+pub fn Definitions.items(definitions: Definitions) -> [Definition] { definitions.list }
+
+/// Adds a definition, unless there is one for its label.
+priv fn add_definition(mut definitions: Definitions, move definition: Definition) {
+    let label = fold_label(definition.label)
+    if definitions.by_label.contains(label) { return }
+    definitions.by_label.insert(label, definitions.list.len())
+    definitions.list.push(definition)
+}

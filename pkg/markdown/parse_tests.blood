@@ -1,0 +1,13 @@
+namespace pmd.markdown
+
+test "labels that differ in case are one label" {
+    let definitions = Definitions {}
+    for label in ["B", "a", "b", "ẞ", "SS", "A"] {
+        let target = "/$label"
+        add_definition(mut definitions, Definition { label: label.clone(), target, title: .None, start: 0, end: 0 })
+    }
+    assert [definition.target.clone() for definition in definitions.items()] == ["/B", "/a", "/ẞ"]
+    assert definitions.get("b") is .Some(found) && found.target == "/B"
+    assert definitions.get("ss") is .Some(found) && found.target == "/ẞ"
+    assert definitions.get("c").is_none()
+}
