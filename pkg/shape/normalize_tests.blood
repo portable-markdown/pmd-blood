@@ -1,0 +1,112 @@
+namespace pmd.shape
+
+/// A font that has these characters, given in order. Their glyphs are numbered
+/// from 1.
+priv fn font_of_chars(chars: str) -> Font fails { std.NotFound } {
+    let tables: Vec<MadeTable> = [map_of_chars(chars)]
+    Font.read(made_font(tables)).get()?
+}
+
+/// The table that gives glyphs to these characters.
+priv fn map_of_chars(chars: str) -> MadeTable {
+    let groups: Vec<u32> = []
+    let count: u32 = 0
+    for (_, ch) in chars.char_indices() {
+        let code: u32 = ch
+        count += 1
+        for n in [code >> 16, code & 0xffff, code >> 16, code & 0xffff, 0, count] { groups.push(n) }
+    }
+    let subtable: Vec<u32> = [12, 0, 0, 16 + 12 * count, 0, 0, 0, count]
+    for n in groups { subtable.push(n) }
+    MadeTable { name: "cmap", bytes: made_char_map(3, 10, subtable) }
+}
+
+/// The characters of a text after they got their glyphs, each with its glyph
+/// and its cluster. Characters above U+007F are written as their codes.
+priv fn normalized_text(font: Font, text: str, composes: bool) -> str {
+    let b = shape_buffer(text)
+    for i in 0..b.info.len() { b.info[i] = read_char(mut b, b.info[i]) }
+    normalize(mut b, font, composes)
+    chars_with_glyphs(b)
+}
+
+priv fn chars_with_glyphs(b: ShapeBuffer) -> str {
+    let out = std.text.Builder.new()
+    for info in b.info {
+        if out.len() > 0 { out.push_str(" ") }
+        if info.ch < 0x80 { out.push_scalar(info.ch) } else { out.push_hex(info.ch.to_u64(), 0, .Lower) }
+        out.push_str(":${info.glyph}:${info.cluster}")
+    }
+    out.finish()
+}
+
+test "a character that the font has is left alone" {
+    let font = font_of_chars("eé\u{301}")?
+    assert normalized_text(font, "", true) == ""
+    assert normalized_text(font, "eé", true) == "e:1:0 e9:2:1"
+}
+
+test "a character that the font does not have is taken apart" {
+    let font = font_of_chars("eu\u{301}\u{304}\u{308}")?
+    assert normalized_text(font, "eé", true) == "e:1:0 e:1:1 301:3:1"
+    // The parts may have parts themselves.
+    assert normalized_text(font, "ǖ", true) == "u:2:0 308:5:0 304:4:0"
+    // Without a glyph for the mark the whole is missing.
+    assert normalized_text(font, "ê", true) == "ea:0:0"
+    let short = font_of_chars("uü\u{304}\u{308}")?
+    assert normalized_text(short, "ǖ", true) == "fc:2:0 304:3:0"
+}
+
+test "a letter and its mark become one character if the font has it" {
+    let font = font_of_chars("aeé\u{301}")?
+    assert normalized_text(font, "ae\u{301}a", true) == "a:1:0 e9:3:1 a:1:4"
+    assert normalized_text(font, "a\u{301}", true) == "a:1:0 301:4:1"
+    assert normalized_text(font, "e\u{301}", false) == "e:2:0 301:4:1"
+}
+
+test "the marks of a letter are sorted" {
+    let font = font_of_chars("eé\u{301}\u{304}\u{323}ẹ")?
+    // The dot below goes first, and then it is one with the letter.
+    assert normalized_text(font, "e\u{301}\u{323}", true) == "1eb9:6:0 301:3:0"
+    assert normalized_text(font, "é\u{323}", true) == "1eb9:6:0 301:3:0"
+    assert normalized_text(font, "é\u{323}", false) == "e9:2:0 323:5:2"
+    // Marks of one class stay in their order, and the first one is in the way.
+    assert normalized_text(font, "e\u{304}\u{301}", true) == "e:1:0 304:4:1 301:3:3"
+    // So many marks are not on a real letter.
+    let many = "\u{301}".repeat(32)
+    assert normalized_text(font, "a${many}\u{323}", true).starts_with("a:0:0 301:3:1 301:3:3")
+}
+
+test "a font with one kind of space has them all" {
+    let font = font_of_chars(" \u{2010}")?
+    let b = shape_buffer(" \u{2003}\u{202f}\u{2011}")
+    for i in 0..b.info.len() { b.info[i] = read_char(mut b, b.info[i]) }
+    normalize(mut b, font, true)
+    assert chars_with_glyphs(b) == " :1:0 2003:1:1 202f:1:4 2011:2:7"
+    assert b.has_missing_spaces
+    let widths: Vec<u8> = [info.detail for info in b.info]
+    assert widths == [0, 1, SPACE_NARROW, 0]
+    assert normalized_text(font_of_chars("a")?, "\u{2003}\u{2011}", true) == "2003:0:0 2011:0:3"
+}
+
+test "a grapheme joiner is hidden only where it keeps marks in order" {
+    let font = font_of_chars("a")?
+    let b = shape_buffer("a\u{34f}b\u{301}\u{34f}\u{323}\u{34f}\u{301}\u{34f}")
+    for i in 0..b.info.len() { b.info[i] = read_char(mut b, b.info[i]) }
+    normalize(mut b, font, true)
+    let hidden: Vec<u64> = [i for i in 0..b.info.len() if is_hidden(b.info[i])]
+    assert hidden == [4, 8]
+    assert normalized_text(font, "\u{34f}", true) == "34f:0:0"
+}
+
+test "a selector that the font does not know stays in the text" {
+    let font = font_of_chars("aé\u{301}\u{2708}\u{fe0f}")?
+    let text = "a\u{2708}\u{fe0f}\u{fe0f}é\u{301}\u{fe01}"
+    assert normalized_text(font, text, true)
+        == "a:1:0 2708:4:1 fe0f:5:4 fe0f:5:7 e9:2:10 301:3:12 fe01:0:14"
+}
+
+test "characters and their selectors become one glyph" {
+    let font = font_with_selectors(14, 2)?
+    assert normalized_text(font, "A\u{fe0f}\u{fe00}B\u{fe0f}", true) == "A:9:0 fe00:0:4 B:4:7 fe0f:0:8"
+}

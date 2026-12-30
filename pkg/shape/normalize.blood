@@ -1,0 +1,229 @@
+/// Text can write the same letter in several ways: `é` is one character, or an
+/// `e` with a mark after it. A font often knows only one of them, or shows it
+/// best. So letters are taken apart, their marks are sorted, and what the font
+/// has a glyph for is put together again.
+///
+/// This is like the normalization of Unicode, but what the font has decides. A
+/// character that stands by itself and has a glyph is left alone.
+namespace pmd.shape
+
+/// Gives each character its glyph, and changes characters to others that mean
+/// the same where the font needs it. With `composes` a letter and its marks
+/// become one character if the font has it.
+priv fn normalize(mut b: ShapeBuffer, font: Font, composes: bool) {
+    if b.info.is_empty() { return }
+    let all_simple = take_apart(mut b, font, !composes)
+    if !all_simple { sort_marks(mut b) }
+    if b.has_grapheme_joiner { show_idle_joiners(mut b) }
+    if !all_simple && b.ok && composes { put_together(mut b, font) }
+}
+
+/// Finds the glyph of every character, and takes apart those that the font does
+/// not have. A letter with marks is always taken apart as far as it can be,
+/// unless `stays_short` says that a glyph for the whole is enough. Gives
+/// whether there are no marks.
+priv fn take_apart(mut b: ShapeBuffer, font: Font, stays_short: bool) -> bool {
+    let count = b.info.len()
+    let all_simple = true
+    start_output(mut b)
+    loop {
+        let end = b.idx + 1
+        while end < count && !is_mark_kind(b.info[end].kind) { end += 1 }
+        // The last character before the marks goes with them.
+        if end < count { end -= 1 }
+        let known = b.idx
+        while known < end {
+            let .Some(glyph) = font.glyph(b.info[known].ch) else { break }
+            b.info[known].glyph = glyph
+            known += 1
+        }
+        let ready = known - b.idx
+        next_glyphs(mut b, ready)
+        while b.idx < end && b.ok { split_char(mut b, font, true) }
+        if b.idx == count || !b.ok { break }
+
+        all_simple = false
+        end = b.idx + 1
+        while end < count && is_mark_kind(b.info[end].kind) { end += 1 }
+        split_cluster(mut b, font, end, stays_short)
+        if b.idx >= count || !b.ok { break }
+    }
+    // Characters that were taken apart may have brought marks.
+    if b.ok && b.out_len != count { all_simple = false }
+    end_output(mut b)
+    all_simple
+}
+
+/// Takes apart a letter with its marks, which end at `end`.
+priv fn split_cluster(mut b: ShapeBuffer, font: Font, end: u64, stays_short: bool) {
+    for i in b.idx..end {
+        if is_variation_selector(b.info[i].ch) { return pass_selectors(mut b, font, end) }
+    }
+    while b.idx < end && b.ok { split_char(mut b, font, stays_short) }
+}
+
+/// Finds the glyphs of characters with variation selectors. Nothing else is
+/// done to such a letter.
+priv fn pass_selectors(mut b: ShapeBuffer, font: Font, end: u64) {
+    while b.idx + 1 < end && b.ok {
+        let ch = b.info[b.idx].ch
+        let selector = b.info[b.idx + 1].ch
+        if !is_variation_selector(selector) {
+            pass_char(mut b, font)
+            continue
+        }
+        if glyph_with_selector(font, ch, selector) is .Some(glyph) {
+            b.info[b.idx].glyph = glyph
+            replace_chars(mut b, 2, [ch])
+        } else {
+            // A lookup of the font may know what to do with the two.
+            pass_char(mut b, font)
+            b.info[b.idx].kind = .Other
+            b.info[b.idx].detail = 0
+            pass_char(mut b, font)
+        }
+        // More than one selector makes no sense.
+        while b.idx < end && is_variation_selector(b.info[b.idx].ch) { pass_char(mut b, font) }
+    }
+    if b.idx < end { pass_char(mut b, font) }
+}
+
+/// Goes on to the next character, and gives the current one its glyph, or 0.
+priv fn pass_char(mut b: ShapeBuffer, font: Font) {
+    b.info[b.idx].glyph = font.glyph(b.info[b.idx].ch) ?? 0
+    next_glyph(mut b)
+}
+
+/// Finds the glyphs of the current character, of its parts, or of another that
+/// can stand for it. With `stays_short` the glyph for the whole is best.
+priv fn split_char(mut b: ShapeBuffer, font: Font, stays_short: bool) {
+    let ch = b.info[b.idx].ch
+    let glyph = font.glyph(ch)
+    if !(stays_short && glyph.is_some()) {
+        if output_parts(mut b, font, ch, stays_short) {
+            b.idx += 1
+            return
+        }
+        if glyph.is_none() && b.info[b.idx].kind is .Space {
+            let width = space_width_code(ch)
+            if width != NO_SPACE {
+                glyph = font.glyph(' ')
+                if glyph.is_some() {
+                    b.info[b.idx].detail = width
+                    b.has_missing_spaces = true
+                }
+            }
+        }
+        // The hyphen at which lines do not break looks like the other one.
+        if glyph.is_none() && ch == 0x2011 { glyph = font.glyph(0x2010) }
+    }
+    b.info[b.idx].glyph = glyph ?? 0
+    next_glyph(mut b)
+}
+
+/// Puts out the parts of a character if the font has glyphs for them. The first
+/// part may have parts too: with `stays_short` they are used only if it has no
+/// glyph itself.
+priv fn output_parts(mut b: ShapeBuffer, font: Font, ch: u32, stays_short: bool) -> bool {
+    let .Some(parts) = char_parts(ch) else { return false }
+    let glyph = font.glyph(parts.a)
+    let mark_glyph: Option<u32> = .None
+    if parts.b is .Some(mark) {
+        mark_glyph = font.glyph(mark)
+        if mark_glyph.is_none() { return false }
+    }
+    let is_split = !(stays_short && glyph.is_some())
+        && output_parts(mut b, font, parts.a, stays_short)
+    if !is_split {
+        let .Some(glyph) = glyph else { return false }
+        output_char(mut b, parts.a, glyph)
+    }
+    if parts.b is .Some(mark) && mark_glyph is .Some(glyph) { output_char(mut b, mark, glyph) }
+    true
+}
+
+/// How many marks in a row are sorted. A letter with more is not a real one,
+/// and sorting them would take too long.
+priv const SORTED_MARKS: u64 = 32
+
+/// Sorts the marks of each letter by their classes. Marks of the same class
+/// stay in their order.
+priv fn sort_marks(mut b: ShapeBuffer) {
+    let count = b.info.len()
+    let i: u64 = 0
+    while i < count {
+        if mark_order(b.info[i]) == 0 {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < count && mark_order(b.info[end]) != 0 { end += 1 }
+        if end - i <= SORTED_MARKS { sort_marks_between(mut b, i, end) }
+        i = end + 1
+    }
+}
+
+priv fn sort_marks_between(mut b: ShapeBuffer, start: u64, end: u64) {
+    for i in start + 1..end {
+        let order = mark_order(b.info[i])
+        let to = i
+        while to > start && mark_order(b.info[to - 1]) > order { to -= 1 }
+        if to == i { continue }
+        merge_clusters(mut b, to, i + 1)
+        let moved = b.info[i]
+        b.info.copy_within(to + 1, to, i - to)
+        b.info[to] = moved
+    }
+}
+
+/// A grapheme joiner between two marks keeps them from being sorted. One that
+/// did not have to do so may be passed over by lookups like other characters
+/// that show nothing.
+priv fn show_idle_joiners(mut b: ShapeBuffer) {
+    for i in 2..b.info.len() {
+        if b.info[i - 1].ch != 0x34f { continue }
+        let next = mark_order(b.info[i])
+        if next == 0 || mark_order(b.info[i - 2]) <= next {
+            b.info[i - 1].char_flags &= ~CHAR_HIDDEN
+        }
+    }
+}
+
+/// Makes one character of a letter and a mark wherever the font has a glyph
+/// for it.
+priv fn put_together(mut b: ShapeBuffer, font: Font) {
+    let count = b.info.len()
+    // Where the letter is that the next marks belong to.
+    let letter: u64 = 0
+    start_output(mut b)
+    next_glyph(mut b)
+    while b.idx < count && b.ok {
+        let info = b.info[b.idx]
+        // A mark of the same class in between would have to go first.
+        let is_near = is_mark_kind(info.kind) && (letter == b.out_len - 1
+            || mark_order(output_at(b, b.out_len - 1)) < mark_order(info))
+        if is_near && composed_glyph(font, output_at(b, letter).ch, info.ch) is .Some(whole) {
+            next_glyph(mut b)
+            if !b.ok { return }
+            merge_output_clusters(mut b, letter, b.out_len)
+            b.out_len -= 1
+            let changed = GlyphInfo { ch: whole.ch, glyph: whole.glyph, ..output_at(b, letter) }
+            changed = read_char(mut b, changed)
+            set_output(mut b, letter, changed)
+            continue
+        }
+        next_glyph(mut b)
+        if mark_order(output_at(b, b.out_len - 1)) == 0 { letter = b.out_len - 1 }
+    }
+    end_output(mut b)
+}
+
+/// A character with its glyph.
+@derive(Copy)
+priv struct ComposedGlyph { ch: u32, glyph: u32 }
+
+priv fn composed_glyph(font: Font, letter: u32, mark: u32) -> Option<ComposedGlyph> {
+    let ch = composed_char(letter, mark)?
+    let glyph = font.glyph(ch)?
+    .Some(ComposedGlyph { ch, glyph })
+}
