@@ -44,3 +44,11 @@ priv fn work_to_prepare(font: Font) -> u64 {
         + usable_table_len(font, b"GDEF", DEFINITIONS_HEADER_LEN)
     std.num.min(std.num.max(len * 256, 0x40_0000), 0x800_0000)
 }
+
+/// Takes `amount` of the work that may still be done. Gives whether there was
+/// as much, and takes nothing if not.
+priv fn take_work(mut work: u64, amount: u64) -> bool {
+    if work < amount { return false }
+    work -= amount
+    true
+}

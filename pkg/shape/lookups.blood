@@ -113,12 +113,10 @@ priv fn read_lookup(mut subtables: Vec<Subtable>, table: [u8], at: u64, is_gsub:
         if i == 0 { lookup.is_reversed = is_reversed }
         if is_reversed != lookup.is_reversed { continue }
         let .Some(subtable) = read_subtable(table, place, found, is_gsub) else { continue }
-        let needed = subtable.coverage.count.to_u64() + 1
-        if work < needed {
+        if !take_work(mut work, subtable.coverage.count.to_u64() + 1) {
             subtables.truncate(first)
             return Lookup.default()
         }
-        work -= needed
         subtable.note = note_of_coverage(table, subtable.coverage)
         lookup.note = joined_notes(lookup.note, subtable.note)
         subtables.push(subtable)

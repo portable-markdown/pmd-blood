@@ -121,41 +121,42 @@ priv fn classes_end(table: [u8], classes: GlyphClasses) -> u32 {
 /// The sets of marks of the list at `at`: none if they are too much work.
 priv fn mark_sets_at(table: [u8], at: u64, mut work: u64) -> Vec<MarkSet> {
     let sets: Vec<MarkSet> = []
-    if at + 4 > table.len() { return sets }
-    let count = std.bytes.load_u16_be(table, at + 2).to_u64()
-    if at + 4 + 4 * count > table.len() { return sets }
+    let count = number_at(table, at + 2) ?? 0
+    if at + 4 + 4 * count > table.len() || !take_work(mut work, count) { return sets }
     for i in 0..count {
-        let offset = std.bytes.load_u32_be(table, at + 4 + 4 * i).to_u64()
-        let coverage = if offset == 0 { Coverage.default() } else { coverage_at(table, at + offset) }
-        if work < coverage.count.to_u64() { return [] }
-        work -= coverage.count.to_u64()
-        sets.push(mark_set(table, coverage, mut work))
-        if work == 0 { return [] }
+        let coverage = coverage_of_offset(table, at, at + 4 + 4 * i, 4)
+        let .Some(set) = mark_set(table, coverage, mut work) else { return [] }
+        sets.push(set)
     }
     sets
 }
 
-priv fn mark_set(table: [u8], coverage: Coverage, mut work: u64) -> MarkSet {
+/// The set of the marks of a coverage, or `None` if that is too much work.
+priv fn mark_set(table: [u8], coverage: Coverage, mut work: u64) -> Option<MarkSet> {
     let set = MarkSet { coverage }
     let count = coverage.count.to_u64()
-    if count == 0 { return set }
+    if count == 0 { return .Some(set) }
+    if !take_work(mut work, count) { return .None }
     let (first, _) = glyphs_of_part(table, coverage, 0)
     let (_, end) = glyphs_of_part(table, coverage, count - 1)
-    if end < first || end - first >= 512 { return set }
+    if end < first || end - first >= 512 { return .Some(set) }
     set.first = first
     for i in 0..count {
         let (start, last) = glyphs_of_part(table, coverage, i)
+        let len = last.saturating_sub(start).to_u64() + 1
+        if has_ranges(coverage.kind) && !take_work(mut work, len) { return .None }
         if last < start { continue }
-        // With a mark that is far from the first one, the set is searched.
-        if start < first || last - first >= 512 { return MarkSet { coverage } }
+        if start < first || last - first >= 512 {
+            // With a mark that is far from the first one, the set is searched.
+            return if take_work(mut work, count) { .Some(MarkSet { coverage }) } else { .None }
+        }
         for mark in start..=last {
             let place = (mark - first).to_u64()
             set.bits[place / 64] |= 1 << (place & 63)
         }
-        work = work.saturating_sub((last - start).to_u64())
     }
     set.has_bits = true
-    set
+    .Some(set)
 }
 
 /// Whether the table `GDEF` tells which glyphs are marks. If not, the characters
